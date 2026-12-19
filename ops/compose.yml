@@ -83,6 +83,12 @@ services:
     profiles: ["worker"]
     init: true
     command: ["python", "-m", "budget.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; assert Path('/tmp/budget_worker_heartbeat').is_file()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     env_file:
       - ${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}/worker.env
     secrets:

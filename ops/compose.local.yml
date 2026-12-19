@@ -1,0 +1,38 @@
+# Local development / quick test Docker Compose stack (binds 127.0.0.1:8080, tunnel off, dev login enabled).
+name: budget-local
+
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: local_dev_password
+      POSTGRES_DB: budget
+    ports:
+      - "127.0.0.1:5439:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8080:8000"
+    environment:
+      BUDGET_TUNNEL: "off"
+      BUDGET_BIND_HOST: "0.0.0.0"
+      APP_PUBLIC_ORIGIN: "http://127.0.0.1:8080"
+      APP_SESSION_KEY: "bG9jYWxfZGV2X3Nlc3Npb25fa2V5XzMyX2J5dGVzX29r"
+      AUTH_DEV_LOGIN: "1"
+      AUTH_ALLOWED_EMAILS: "admin@localhost.test,member@localhost.test"
+      AUTH_ADMIN_EMAILS: "admin@localhost.test"
+      DATABASE_URL: "postgresql://postgres:local_dev_password@db:5432/budget"
+      READONLY_DATABASE_URL: "postgresql://postgres:local_dev_password@db:5432/budget"
+      BUDGET_INLINE_WORKER: "1"
+    depends_on:
+      db:
+        condition: service_healthy

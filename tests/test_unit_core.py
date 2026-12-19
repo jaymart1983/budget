@@ -1,0 +1,285 @@
+"""Unit tests for auth-spec compliance, OAuth 2.1 rules, calculators, importers, SimpleFIN, and Gemini."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import httpx
+import jwt
+import openpyxl
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from budget.auth.crypto import decrypt_secret, encrypt_secret, hmac_hash, pkce_s256
+from budget.auth.google_oidc import OidcVerificationError, verify_google_id_token
+from budget.auth.oauth_config import (
+    CLAUDE_CIMD,
+    is_google_redirect,
+    redirect_uri_problem,
+    rotates_refresh,
+)
+from budget.auth.sessions import is_safe_next_path
+from budget.config import Settings
+from budget.services.calculators import (
+    calculate_debt_payoff,
+    calculate_gas_budget,
+    calculate_mortgage_amortization,
+    calculate_retirement_projection,
+    compute_monthly_outgoing_summary,
+)
+from budget.services.gemini_service import parse_bill_document, parse_receipt_image
+from budget.services.importers import parse_csv_transactions, parse_family_budget_xlsx, parse_ofx_qfx
+from budget.services.simplefin import claim_setup_token, fetch_accounts, infer_account_type
+
+
+def test_fail_closed_production_settings() -> None:
+    prod = Settings(
+        app_public_origin="https://budget.example.com",
+        app_session_key="secret-key",
+        auth_dev_login=True,  # Must be ignored for non-localhost HTTPS origin!
+    )
+    assert prod.dev_login_enabled is False
+    assert prod.session_cookie_name == "__Host-budget_session"
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        prod.validate_startup()
+
+    local = Settings(
+        app_public_origin="http://127.0.0.1:8000",
+        app_session_key="secret-key",
+        auth_dev_login=True,
+    )
+    assert local.dev_login_enabled is True
+    assert local.session_cookie_name == "budget_session"
+    local.validate_startup()
+
+
+def test_crypto_and_pkce_rfc7636() -> None:
+    # RFC 7636 Appendix B test vector
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_s256(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    ct = encrypt_secret("super-key", "hello-secret")
+    assert decrypt_secret("super-key", ct) == "hello-secret"
+    assert hmac_hash("k1", "tok") != hmac_hash("k2", "tok")
+
+
+def test_oauth_config_gemini_and_claude_rules() -> None:
+    assert is_google_redirect("https://oauth-redirect.googleusercontent.com/r/my-gemini-app") is True
+    assert is_google_redirect("https://oauth-redirect.googleusercontent.com/a/abc123") is True
+    assert is_google_redirect("https://oauth-redirect.googleusercontent.com/x/bad") is False
+    assert is_google_redirect("https://oauth-redirect.googleusercontent.com/r/bad?q=1") is False
+    assert rotates_refresh(["https://oauth-redirect.googleusercontent.com/r/my-gemini-app"]) is False
+    assert rotates_refresh([CLAUDE_CIMD.redirect_uris[0]]) is True
+    assert redirect_uri_problem("http://evil.example/cb") is not None
+    assert redirect_uri_problem("http://127.0.0.1:9999/cb") is None
+    assert is_safe_next_path("/bills?month=2026-12") is True
+    assert is_safe_next_path("//evil.com") is False
+    assert is_safe_next_path("https://evil.com") is False
+
+
+@pytest.mark.asyncio
+async def test_google_id_token_rs256_verification() -> None:
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(priv.public_key()))
+    pub_jwk["kid"] = "test-kid-1"
+    pub_jwk["use"] = "sig"
+    pub_jwk["alg"] = "RS256"
+
+    async def fake_jwks(force_refresh: bool = False) -> dict:
+        return {"keys": [pub_jwk]}
+
+    now = datetime.now(UTC)
+    payload = {
+        "iss": "https://accounts.google.com",
+        "aud": "client-123",
+        "sub": "google-sub-999",
+        "email": "User@Example.test",
+        "email_verified": True,
+        "name": "Household Admin",
+        "nonce": "nonce-abc",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=5)).timestamp()),
+    }
+    token = jwt.encode(payload, priv, algorithm="RS256", headers={"kid": "test-kid-1"})
+
+    claims = await verify_google_id_token(token, "nonce-abc", "client-123", jwks_fetcher=fake_jwks)
+    assert claims["sub"] == "google-sub-999"
+
+    with pytest.raises(OidcVerificationError):
+        await verify_google_id_token(token, "wrong-nonce", "client-123", jwks_fetcher=fake_jwks)
+
+
+def test_financial_calculators() -> None:
+    ret = calculate_retirement_projection(
+        current_balance=Decimal("100000"),
+        contrib_per_period=Decimal("1000"),
+        periods_per_year=24,
+        years=20,
+        annual_return_rate=Decimal("0.08"),
+    )
+    assert ret["future_value"] > Decimal("1500000")
+    assert ret["monthly_withdrawal"] == (ret["annual_withdrawal"] / Decimal("12")).quantize(Decimal("0.01"))
+
+    mort = calculate_mortgage_amortization(
+        principal=Decimal("500000"),
+        annual_interest_rate=Decimal("0.065"),
+        term_months=360,
+        monthly_escrow=Decimal("650"),
+        extra_monthly_principal=Decimal("300"),
+    )
+    assert mort["monthly_pi"] > Decimal("3100")
+    assert mort["months_saved"] > 40
+    assert mort["interest_saved"] > Decimal("80000")
+
+    debt = calculate_debt_payoff(
+        debts=[
+            {"name": "Card A", "balance": Decimal("3000"), "apr": Decimal("0.22"), "min_payment": Decimal("90")},
+            {"name": "SoFi Loan", "balance": Decimal("18000"), "apr": Decimal("0.065"), "min_payment": Decimal("270")},
+        ],
+        extra_monthly_budget=Decimal("400"),
+        strategy="avalanche",
+    )
+    assert debt["months_to_debt_free"] > 0
+    assert debt["total_interest_paid"] >= Decimal("0")
+
+    assert calculate_gas_budget(Decimal("1000"), Decimal("20"), Decimal("4.00")) == Decimal("200.00")
+
+    summary = compute_monthly_outgoing_summary(
+        monthly_bills=[
+            {"account_label": "WF-J", "expected_amount": Decimal("4000"), "is_paid": True, "actual_amount": Decimal("4000")},
+            {"account_label": "WF-J", "expected_amount": Decimal("100"), "is_paid": False},
+            {"account_label": "CHASE", "expected_amount": Decimal("500"), "is_paid": False},
+        ],
+        annual_bills=[{"account_label": "WF-J", "expected_amount": Decimal("1200")}],
+    )
+    assert summary["total_expected"] == Decimal("4600.00")
+    assert summary["total_paid"] == Decimal("4000.00")
+    assert summary["total_remaining"] == Decimal("600.00")
+    assert summary["annual_monthly_prorated"] == Decimal("100.00")
+    by_acct = {p["account_label"]: p for p in summary["per_account"]}
+    assert by_acct["WF-J"]["remaining"] == Decimal("100.00")
+    assert by_acct["CHASE"]["remaining"] == Decimal("500.00")
+
+
+def test_ofx_csv_and_family_budget_xlsx_importers() -> None:
+    ofx = """
+    <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+    <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261205120000<TRNAMT>-85.84<FITID>TX001<NAME>SPARKLIGHT INTERNET<MEMO>Monthly Fiber</STMTTRN>
+    </BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>
+    """
+    ofx_rows = parse_ofx_qfx(ofx)
+    assert len(ofx_rows) == 1
+    assert ofx_rows[0]["external_id"] == "TX001"
+    assert ofx_rows[0]["amount"] == Decimal("-85.84")
+
+    capone_csv = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n2026-12-03,2026-12-04,1234,COSTCO WHSE #101,Groceries,247.82,\n2026-12-05,2026-12-05,1234,PAYMENT THANK YOU,Payment,,500.00\n"
+    csv_rows = parse_csv_transactions(capone_csv)
+    assert len(csv_rows) == 2
+    assert csv_rows[0]["amount"] == Decimal("-247.82")
+    assert csv_rows[1]["amount"] == Decimal("500.00")
+
+    # Build synthetic Family Budget workbook matching the user's sheet layout
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "BUDGET 2026"
+    ws.append(["Order", "Paid", "Due", "Acct", "Bill", "$$", "NOTES"])
+    ws.append([1, 1, 1, "WF-J", "House Mortgage (PennyMac)", 3200.00, "Fixed"])
+    ws.append([2, None, 11, "WF-J", "House Internet (Sparklight)", 85.84, ""])
+    ws.append([3, None, 1, "WF-CC", "USMobile", 25.00, ""])
+    ws.append([])
+    ws.append([None, "Paid", "Date", "Acct", "Bill", "$$", "Notes"])
+    ws.append([None, None, date(2026, 7, 1), "WF-J", "Geico Insurance", 1800.00, "Auto"])
+    ws.append([None, None, None, None, "Yearly Total", 1800.00, None])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    parsed = parse_family_budget_xlsx(buf.getvalue())
+    assert parsed["sheet_used"] == "BUDGET 2026"
+    assert len(parsed["monthly_bills"]) == 3
+    assert len(parsed["annual_bills"]) == 1
+    assert parsed["annual_bills"][0]["name"] == "Geico Insurance"
+
+
+@pytest.mark.asyncio
+async def test_simplefin_and_gemini_mocked_clients() -> None:
+    assert infer_account_type("Sapphire Reserve", "Chase", Decimal("-1200"), []) == ("credit_card", False)
+    assert infer_account_type("Mortgage Loan", "PennyMac", Decimal("-450000"), []) == ("mortgage", False)
+    assert infer_account_type("Brokerage 401k", "Fidelity", Decimal("150000"), [{"symbol": "FXAIX"}]) == ("retirement", True)
+
+    claim_url = "https://beta-bridge.simplefin.org/simplefin/claim/demo"
+    setup_tok = base64.b64encode(claim_url.encode()).decode()
+
+    def sf_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and str(request.url) == claim_url:
+            return httpx.Response(200, text="https://<username>:<password>@bridge.example.invalid/simplefin")
+        if request.method == "GET" and request.url.path.endswith("/accounts"):
+            return httpx.Response(
+                200,
+                json={
+                    "errors": [],
+                    "accounts": [
+                        {
+                            "id": "acct-wf-1",
+                            "name": "Wells Fargo Checking",
+                            "currency": "USD",
+                            "balance": "5420.50",
+                            "available-balance": "5420.50",
+                            "org": {"domain": "wellsfargo.com", "name": "Wells Fargo", "id": "wf"},
+                            "transactions": [
+                                {"id": "t1", "posted": 1765000000, "amount": "-85.84", "description": "SPARKLIGHT"}
+                            ],
+                            "holdings": [],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sf_handler)) as client:
+        access_url = await claim_setup_token(setup_tok, http_client=client)
+        assert access_url.startswith("https://user:pass@")
+        data = await fetch_accounts(access_url, http_client=client)
+        assert len(data["accounts"]) == 1
+        assert len(data["transactions"]) == 1
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        prompt_text = json.dumps(body)
+        if "receipt" in prompt_text.lower():
+            reply = {
+                "merchant_name": "Costco Wholesale",
+                "receipt_date": "2026-12-10",
+                "subtotal": 22.98,
+                "tax": 1.38,
+                "tip": 0,
+                "total": 24.36,
+                "payment_method": "Visa",
+                "card_last4": "4242",
+                "items": [
+                    {"raw_name": "KS ORG MILK", "normalized_name": "Organic Milk", "quantity": 1, "unit": "ea", "unit_price": 6.49, "line_total": 6.49, "category_hint": "Food & Groceries"},
+                    {"raw_name": "ROTISSERIE CHKN", "normalized_name": "Rotisserie Chicken", "quantity": 1, "unit": "ea", "unit_price": 4.99, "line_total": 4.99, "category_hint": "Food & Groceries"},
+                ],
+            }
+        else:
+            reply = {
+                "provider_name": "T-Mobile",
+                "statement_date": "2026-12-01",
+                "due_date": "2026-12-20",
+                "total_amount": 27.10,
+                "summary": "Home internet backup monthly statement.",
+                "lines": [{"line_label": "Backup Plan", "line_type": "plan", "amount": 25.00, "notes": ""}],
+            }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(reply)}]}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler)) as client:
+        rec = await parse_receipt_image("fake-key", "gemini-2.5-flash", b"\xff\xd8\xff", "image/jpeg", http_client=client)
+        assert rec["merchant_name"] == "Costco Wholesale"
+        assert len(rec["items"]) == 2
+        bill = await parse_bill_document("fake-key", "gemini-2.5-flash", b"T-Mobile bill", "text/plain", http_client=client)
+        assert bill["provider_name"] == "T-Mobile"

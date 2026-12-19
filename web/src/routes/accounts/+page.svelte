@@ -1,0 +1,433 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import {
+		apiFetch,
+		ApiError,
+		fmtDateTime,
+		fmtMoney,
+		fmtPct,
+		type Account,
+		type Holding
+	} from '$lib/api';
+	import { appState } from '$lib/state.svelte';
+
+	let accounts = $state<Account[]>([]);
+	let holdingsByAccount = $state<Record<number, Holding[]>>({});
+	let loading = $state(true);
+	let syncing = $state(false);
+	let errorMsg = $state('');
+
+	// Inline balance editing
+	let editingId = $state<number | null>(null);
+	let editBalanceVal = $state('');
+	let savingBalance = $state(false);
+
+	// Add account modal
+	let showAddModal = $state(false);
+	let accCode = $state('');
+	let accName = $state('');
+	let accType = $state<Account['account_type']>('checking');
+	let accBalance = $state('0');
+	let accCreditLimit = $state('');
+	let accApr = $state('');
+	let accNotes = $state('');
+	let savingAcc = $state(false);
+
+	async function loadAccounts() {
+		loading = true;
+		errorMsg = '';
+		try {
+			const res = await apiFetch<{ items?: Account[] } | Account[]>('/api/accounts');
+			accounts = Array.isArray(res) ? res : (res.items ?? []);
+			const map: Record<number, Holding[]> = {};
+			for (const a of accounts) {
+				if (a.holdings && a.holdings.length > 0) {
+					map[a.id] = a.holdings;
+				}
+			}
+			holdingsByAccount = map;
+		} catch (err) {
+			errorMsg = err instanceof ApiError ? err.detail : 'Failed to load accounts.';
+		} finally {
+			loading = false;
+		}
+	}
+
+	async function loadHoldings(accountId: number) {
+		try {
+			const res = await apiFetch<{ items?: Holding[] } | Holding[]>(
+				`/api/accounts/${accountId}/holdings`
+			);
+			const list = Array.isArray(res) ? res : (res.items ?? []);
+			holdingsByAccount = { ...holdingsByAccount, [accountId]: list };
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Could not load holdings', 'err');
+		}
+	}
+
+	async function syncSimpleFin() {
+		syncing = true;
+		try {
+			await apiFetch('/api/sync/simplefin', { method: 'POST' });
+			appState.notify('SimpleFIN bank sync complete');
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError
+					? err.detail
+					: 'SimpleFIN sync failed. Configure access token in Settings.',
+				'err'
+			);
+		} finally {
+			syncing = false;
+		}
+	}
+
+	function startEditBalance(acc: Account) {
+		editingId = acc.id;
+		editBalanceVal = String(acc.current_balance);
+	}
+
+	async function saveBalance(acc: Account) {
+		const num = Number(editBalanceVal);
+		if (!Number.isFinite(num)) return;
+		savingBalance = true;
+		try {
+			await apiFetch(`/api/accounts/${acc.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ current_balance: num })
+			});
+			editingId = null;
+			appState.notify(`Updated ${acc.code} balance`);
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update balance', 'err');
+		} finally {
+			savingBalance = false;
+		}
+	}
+
+	async function createAccount(e: SubmitEvent) {
+		e.preventDefault();
+		savingAcc = true;
+		const isAsset = !['credit_card', 'mortgage', 'loan'].includes(accType);
+		try {
+			await apiFetch('/api/accounts', {
+				method: 'POST',
+				body: JSON.stringify({
+					code: accCode.trim().toUpperCase(),
+					name: accName.trim(),
+					account_type: accType,
+					current_balance: Number(accBalance) || 0,
+					credit_limit: accCreditLimit ? Number(accCreditLimit) : null,
+					interest_rate: accApr ? Number(accApr) / 100 : null,
+					is_asset: isAsset,
+					include_in_net_worth: true,
+					notes: accNotes.trim()
+				})
+			});
+			showAddModal = false;
+			accCode = '';
+			accName = '';
+			accBalance = '0';
+			accCreditLimit = '';
+			accApr = '';
+			accNotes = '';
+			appState.notify('Account created');
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to create account', 'err');
+		} finally {
+			savingAcc = false;
+		}
+	}
+
+	let cashAccounts = $derived(
+		accounts.filter((a) => ['checking', 'savings', 'cash'].includes(a.account_type))
+	);
+	let investmentAccounts = $derived(
+		accounts.filter((a) => ['investment', 'retirement'].includes(a.account_type))
+	);
+	let creditCards = $derived(accounts.filter((a) => a.account_type === 'credit_card'));
+	let loanAccounts = $derived(
+		accounts.filter((a) => ['mortgage', 'loan'].includes(a.account_type))
+	);
+	let otherAccounts = $derived(accounts.filter((a) => a.account_type === 'other'));
+
+	let totalAssets = $derived(
+		accounts
+			.filter((a) => a.is_asset && a.include_in_net_worth)
+			.reduce((s, a) => s + Number(a.current_balance), 0)
+	);
+	let totalLiabilities = $derived(
+		accounts
+			.filter((a) => !a.is_asset && a.include_in_net_worth)
+			.reduce((s, a) => s + Math.abs(Number(a.current_balance)), 0)
+	);
+	let netWorth = $derived(totalAssets - totalLiabilities);
+	let totalCreditLimit = $derived(
+		creditCards.reduce((s, a) => s + Number(a.credit_limit || 0), 0)
+	);
+	let totalCreditUsed = $derived(
+		creditCards.reduce((s, a) => s + Math.abs(Number(a.current_balance)), 0)
+	);
+	let creditUtilPct = $derived(
+		totalCreditLimit > 0 ? (totalCreditUsed / totalCreditLimit) * 100 : 0
+	);
+
+	onMount(() => {
+		void loadAccounts();
+	});
+</script>
+
+<div class="row-between">
+	<div>
+		<h2 style="margin: 0; font-size: 20px;">Accounts, Investments &amp; Net Worth</h2>
+		<p class="card-subtitle">Checking, savings, Fidelity investments, credit cards, mortgage &amp; student loans</p>
+	</div>
+	<div class="row">
+		<button type="button" class="btn btn-sm" disabled={syncing} onclick={syncSimpleFin}>
+			{syncing ? 'Syncing SimpleFIN…' : 'Sync SimpleFIN Now'}
+		</button>
+		<button type="button" class="btn btn-primary btn-sm" onclick={() => (showAddModal = true)}>
+			+ Add Account
+		</button>
+	</div>
+</div>
+
+{#if errorMsg}
+	<div class="banner banner-red">{errorMsg}</div>
+{/if}
+
+<section class="grid-kpi">
+	<div class="kpi-card accent">
+		<span class="kpi-label">Net Worth</span>
+		<span class="kpi-value num">{fmtMoney(netWorth, true)}</span>
+		<span class="kpi-meta muted">{accounts.length} active accounts</span>
+	</div>
+	<div class="kpi-card">
+		<span class="kpi-label">Total Assets</span>
+		<span class="kpi-value num pos">{fmtMoney(totalAssets, true)}</span>
+		<span class="kpi-meta muted">Cash + Investments</span>
+	</div>
+	<div class="kpi-card">
+		<span class="kpi-label">Total Liabilities</span>
+		<span class="kpi-value num neg">{fmtMoney(totalLiabilities, true)}</span>
+		<span class="kpi-meta muted">Cards + Mortgage + Loans</span>
+	</div>
+	<div class="kpi-card">
+		<span class="kpi-label">Credit Utilization</span>
+		<span class="kpi-value num">{fmtPct(creditUtilPct, 1)}</span>
+		<span class="kpi-meta muted num">
+			{fmtMoney(totalCreditUsed, true)} / {fmtMoney(totalCreditLimit, true)}
+		</span>
+	</div>
+</section>
+
+{#if loading && accounts.length === 0}
+	<div class="card"><p class="muted" style="margin: 0;">Loading accounts…</p></div>
+{:else}
+	{#each [
+		{ title: 'Checking & Savings (Assets)', list: cashAccounts, isLiability: false },
+		{ title: 'Investments & Retirement (Fidelity / 401k / 529)', list: investmentAccounts, isLiability: false },
+		{ title: 'Credit Cards (Chase / Capital One)', list: creditCards, isLiability: true },
+		{ title: 'Mortgage & Student Loans (PennyMac / SoFi / Aidvantage)', list: loanAccounts, isLiability: true },
+		...(otherAccounts.length ? [{ title: 'Other Accounts', list: otherAccounts, isLiability: false }] : [])
+	] as group (group.title)}
+		<section class="card">
+			<div class="card-header">
+				<h3 class="card-title">{group.title}</h3>
+				<strong class="num" class:pos={!group.isLiability} class:neg={group.isLiability}>
+					{fmtMoney(
+						group.list.reduce((s, a) => s + Math.abs(Number(a.current_balance)), 0)
+					)}
+				</strong>
+			</div>
+
+			{#if group.list.length === 0}
+				<div class="empty-state">No accounts in this group yet.</div>
+			{:else}
+				<div class="stack" style="gap: 10px;">
+					{#each group.list as acc (acc.id)}
+						{@const holdings = holdingsByAccount[acc.id] ?? []}
+						<div class="acct-row">
+							<div class="row-between">
+								<div>
+									<div class="row" style="gap: 8px;">
+										<span class="badge badge-sky">{acc.code}</span>
+										<strong>{acc.name}</strong>
+										{#if acc.institution_name}
+											<span class="dim" style="font-size: 12px;">{acc.institution_name}</span>
+										{/if}
+										{#if acc.interest_rate}
+											<span class="badge badge-amber num">
+												{fmtPct(Number(acc.interest_rate) * 100, 2)} APR
+											</span>
+										{/if}
+									</div>
+									<div class="dim" style="font-size: 12px; margin-top: 3px;">
+										Last synced: {fmtDateTime(acc.last_synced_at)}
+										{#if acc.credit_limit}
+											· Limit <span class="num">{fmtMoney(acc.credit_limit, true)}</span>
+										{/if}
+									</div>
+								</div>
+
+								<div class="row">
+									{#if editingId === acc.id}
+										<input
+											type="number"
+											step="0.01"
+											class="num"
+											style="width: 130px; text-align: right;"
+											bind:value={editBalanceVal}
+										/>
+										<button
+											type="button"
+											class="btn btn-primary btn-xs"
+											disabled={savingBalance}
+											onclick={() => saveBalance(acc)}
+										>
+											Save
+										</button>
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs"
+											onclick={() => (editingId = null)}
+										>
+											Cancel
+										</button>
+									{:else}
+										<strong
+											class="num"
+											style="font-size: 17px;"
+											class:pos={acc.is_asset}
+											class:neg={!acc.is_asset}
+										>
+											{fmtMoney(Math.abs(acc.current_balance))}
+										</strong>
+										<button
+											type="button"
+											class="btn btn-xs"
+											onclick={() => startEditBalance(acc)}
+										>
+											Update Balance
+										</button>
+										{#if ['investment', 'retirement'].includes(acc.account_type)}
+											<button
+												type="button"
+												class="btn btn-xs"
+												onclick={() => loadHoldings(acc.id)}
+											>
+												Holdings ({holdings.length})
+											</button>
+										{/if}
+									{/if}
+								</div>
+							</div>
+
+							{#if holdings.length > 0}
+								<div class="table-wrap" style="margin-top: 10px;">
+									<table>
+										<thead>
+											<tr>
+												<th>Symbol</th>
+												<th>Description</th>
+												<th class="right">Shares</th>
+												<th class="right">Cost Basis</th>
+												<th class="right">Market Value</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each holdings as h (h.id)}
+												<tr>
+													<td class="mono"><strong>{h.symbol}</strong></td>
+													<td class="muted">{h.description}</td>
+													<td class="right num">{Number(h.shares).toFixed(4)}</td>
+													<td class="right num muted">
+														{h.cost_basis != null ? fmtMoney(h.cost_basis) : '—'}
+													</td>
+													<td class="right num pos" style="font-weight: 700;">
+														{fmtMoney(h.market_value)}
+													</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</section>
+	{/each}
+{/if}
+
+{#if showAddModal}
+	<div class="modal-backdrop" role="dialog" aria-modal="true">
+		<form class="modal" onsubmit={createAccount}>
+			<div class="modal-header">
+				<h3 class="modal-title">Add Account</h3>
+				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (showAddModal = false)}>✕</button>
+			</div>
+			<div class="form-row">
+				<div class="field">
+					<label for="a-code">Short Code</label>
+					<input id="a-code" type="text" required placeholder="e.g. WF-J, CHASE, FID-401K" bind:value={accCode} />
+				</div>
+				<div class="field">
+					<label for="a-type">Account Type</label>
+					<select id="a-type" bind:value={accType}>
+						<option value="checking">Checking</option>
+						<option value="savings">Savings</option>
+						<option value="credit_card">Credit Card</option>
+						<option value="investment">Investment</option>
+						<option value="retirement">Retirement / 401(k)</option>
+						<option value="mortgage">Mortgage</option>
+						<option value="loan">Student / Auto Loan</option>
+						<option value="cash">Cash</option>
+						<option value="other">Other</option>
+					</select>
+				</div>
+			</div>
+			<div class="field">
+				<label for="a-name">Account Name</label>
+				<input id="a-name" type="text" required placeholder="e.g. Wells Fargo Joint Checking" bind:value={accName} />
+			</div>
+			<div class="form-row-3">
+				<div class="field">
+					<label for="a-bal">Current Balance ($)</label>
+					<input id="a-bal" type="number" step="0.01" required bind:value={accBalance} />
+				</div>
+				<div class="field">
+					<label for="a-lim">Credit Limit ($)</label>
+					<input id="a-lim" type="number" step="0.01" bind:value={accCreditLimit} />
+				</div>
+				<div class="field">
+					<label for="a-apr">APR (%)</label>
+					<input id="a-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={accApr} />
+				</div>
+			</div>
+			<div class="field">
+				<label for="a-notes">Notes</label>
+				<input id="a-notes" type="text" bind:value={accNotes} />
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn" onclick={() => (showAddModal = false)}>Cancel</button>
+				<button type="submit" class="btn btn-primary" disabled={savingAcc}>
+					{savingAcc ? 'Creating…' : 'Create Account'}
+				</button>
+			</div>
+		</form>
+	</div>
+{/if}
+
+<style>
+	.acct-row {
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 12px;
+		padding: 13px 15px;
+	}
+</style>

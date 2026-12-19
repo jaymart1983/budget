@@ -1,0 +1,120 @@
+# Budget Management stack for Unraid (modeled after scout/ops/compose.yml).
+# - Zero open host ports in production: cloudflared connects out to Cloudflare Tunnel from inside app.
+# - Separate least-privilege env files live on Unraid under /mnt/user/appdata/budget/env (chmod 600).
+# - One-shot migrate runs with budget_owner; app never holds DDL credentials.
+
+name: budget
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  db:
+    image: ${BUDGET_DB_IMAGE:-postgres:16-bookworm}
+    env_file:
+      - ${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}/db.env
+    volumes:
+      - ${BUDGET_PGDATA:-/mnt/cache/appdata/budget/pgdata}:/var/lib/postgresql/data
+    networks:
+      - data
+    shm_size: 256m
+    stop_grace_period: 60s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -p 5432 -U $${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    <<: *logging
+
+  app:
+    image: ${BUDGET_APP_IMAGE:-budget-app:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    init: true
+    command: ["/opt/budget/ops/app-entry.sh"]
+    env_file:
+      - ${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}/app.env
+    volumes:
+      - ${BUDGET_UPLOADS_DIR:-/mnt/user/appdata/budget/uploads}:/data/uploads
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    read_only: true
+    networks:
+      - edge
+      - data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    <<: [*hardening, *logging]
+
+  migrate:
+    image: ${BUDGET_APP_IMAGE:-budget-app:local}
+    profiles: ["tools"]
+    entrypoint: ["dbmate", "--no-dump-schema", "--migrations-dir", "/opt/budget/db/migrations", "--wait", "--wait-timeout", "60s"]
+    command: ["migrate", "--strict"]
+    env_file:
+      - ${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}/migrate.env
+    networks:
+      - data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    read_only: true
+    <<: [*hardening, *logging]
+
+  worker:
+    image: ${BUDGET_APP_IMAGE:-budget-app:local}
+    profiles: ["worker"]
+    init: true
+    command: ["python", "-m", "budget.worker"]
+    env_file:
+      - ${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}/worker.env
+    secrets:
+      - gemini_api_key
+      - simplefin_access_url
+      - backup_passphrase
+    volumes:
+      - ${BUDGET_BACKUPS_DIR:-/mnt/main/budget-backups}:/backups
+      - ${BUDGET_UPLOADS_DIR:-/mnt/user/appdata/budget/uploads}:/data/uploads
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    read_only: true
+    networks:
+      - data
+      - egress
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 45s
+    <<: [*hardening, *logging]
+
+secrets:
+  gemini_api_key:
+    file: ${BUDGET_SECRETS_DIR:-/mnt/user/appdata/budget/secrets}/gemini_api_key
+  simplefin_access_url:
+    file: ${BUDGET_SECRETS_DIR:-/mnt/user/appdata/budget/secrets}/simplefin_access_url
+  backup_passphrase:
+    file: ${BUDGET_SECRETS_DIR:-/mnt/user/appdata/budget/secrets}/backup_passphrase
+
+networks:
+  data:
+    internal: true
+  edge: {}
+  egress: {}

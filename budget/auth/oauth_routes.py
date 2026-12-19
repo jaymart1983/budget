@@ -16,21 +16,29 @@ from budget.auth import oauth_config as cfg
 from budget.auth.crypto import constant_time_eq, hmac_hash
 from budget.auth.deps import get_db, get_optional_user, get_settings, require_admin, require_user
 from budget.auth.oauth_store import (
+    MCP_DEVICE_LIFETIME,
+    MCP_DEVICE_POLL_INTERVAL,
     VALID_CLIENT_STATUSES,
     add_oauth_client,
+    approve_mcp_device_request,
     close_registration_window,
     consume_registration_slot,
     create_authorization_code,
+    create_mcp_device_request,
     create_pat,
     delete_client,
+    deny_mcp_device_request,
     exchange_authorization_code,
+    get_mcp_device_request_by_user_code,
     get_oauth_client,
     get_registration_window,
     is_redirect_allowed,
     list_oauth_clients,
     list_pats,
+    list_pending_mcp_device_requests,
     oauth_rate_limiter,
     open_registration_window,
+    poll_mcp_device_token,
     record_client_redirect_uri,
     refresh_oauth_tokens,
     reset_client_secret,
@@ -46,6 +54,7 @@ _AUTHORIZE_IP_LIMIT = 60
 _TOKEN_CLIENT_IP_LIMIT = 30
 _TOKEN_IP_LIMIT = 120
 _REGISTER_IP_LIMIT = 20
+_DEVICE_IP_LIMIT = 30
 _RATE_WINDOW_SECONDS = 900
 
 _NO_STORE_HEADERS = {
@@ -112,6 +121,11 @@ def _consent_csrf_token(
     return hmac_hash(settings.app_session_key, payload)
 
 
+def _device_csrf_token(settings: Settings, raw_session_token: str, user_code: str) -> str:
+    payload = f"mcp-device-approve:{raw_session_token}:{user_code}"
+    return hmac_hash(settings.app_session_key, payload)
+
+
 def _render_oauth_error_page(title: str, message: str, status_code: int = 400) -> HTMLResponse:
     safe_title = html.escape(title, quote=True)
     safe_msg = html.escape(message, quote=True)
@@ -155,6 +169,7 @@ def _render_consent_page(
     resource: str,
     csrf_token: str,
     error_banner: str = "",
+    is_pending_client: bool = False,
 ) -> HTMLResponse:
     redirect_host = urlsplit(redirect_uri).netloc
     safe_app = html.escape(app_name, quote=True)
@@ -179,6 +194,12 @@ def _render_consent_page(
         )
     checkboxes_html = "\n".join(checkbox_rows)
     banner_html = f'<div class="banner">{html.escape(error_banner, quote=True)}</div>' if error_banner else ""
+    pending_html = (
+        '<div class="pending-note">New MCP client — clicking <strong>Approve</strong> will activate this client '
+        "and issue its access keys in one click.</div>"
+        if is_pending_client
+        else ""
+    )
 
     hidden_fields = {
         "csrf_token": csrf_token,
@@ -220,6 +241,8 @@ def _render_consent_page(
     .scope input {{ margin-top: .25rem; }}
     .banner {{ background: #7f1d1d; border: 1px solid #ef4444; color: #fecaca; border-radius: 8px;
                padding: .7rem .9rem; margin-bottom: 1rem; font-size: .9rem; }}
+    .pending-note {{ background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4);
+                     color: #fde68a; border-radius: 8px; padding: .7rem .9rem; margin-bottom: 1rem; font-size: .88rem; }}
     .actions {{ display: flex; gap: .75rem; margin-top: 1.5rem; }}
     button {{ flex: 1; padding: .75rem 1rem; border-radius: 8px; border: none; font-size: .95rem;
               font-weight: 600; cursor: pointer; }}
@@ -232,6 +255,7 @@ def _render_consent_page(
     <h1>Authorize {safe_client}</h1>
     <p class="sub">Signed in as <strong>{safe_email}</strong></p>
     {banner_html}
+    {pending_html}
     <section class="meta">
       <div><span class="label">Application:</span> {safe_client}</div>
       <div><span class="label">Host receiving code:</span> {safe_host}</div>
@@ -310,8 +334,13 @@ async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
         "issuer": iss,
         "authorization_endpoint": f"{iss}/authorize",
         "token_endpoint": f"{iss}/token",
+        "device_authorization_endpoint": f"{iss}/mcp/device",
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code",
+        ],
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",
@@ -336,6 +365,7 @@ async def _validate_authorize_request(
     conn: Any,
     settings: Settings,
     *,
+    user: UserContext,
     client_id: str,
     redirect_uri: str,
     response_type: str,
@@ -361,7 +391,21 @@ async def _validate_authorize_request(
             "",
             _render_oauth_error_page("Unknown client", "This OAuth client is not registered."),
         )
-    if client_row["status"] != "active":
+    client_status = str(client_row["status"])
+    if client_status == "pending":
+        if user.role != "admin":
+            return (
+                None,
+                None,
+                [],
+                "",
+                _render_oauth_error_page(
+                    "Admin approval required",
+                    "This new MCP client is waiting for admin approval. An admin can approve it in 1 click on this screen or in Settings.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                ),
+            )
+    elif client_status != "active":
         return (
             None,
             None,
@@ -370,8 +414,8 @@ async def _validate_authorize_request(
             _render_oauth_error_page(
                 "Client not active",
                 (
-                    f"This OAuth client is currently {client_row['status']}. "
-                    "An admin must approve it in Settings."
+                    f"This OAuth client is currently {client_status}. "
+                    "An admin must enable it in Settings."
                 ),
                 status_code=status.HTTP_403_FORBIDDEN,
             ),
@@ -505,6 +549,7 @@ async def oauth_authorize_get(request: Request) -> Response:
         client_row, _match_kind, scopes, resource, err_resp = await _validate_authorize_request(
             conn,
             settings,
+            user=user,
             client_id=client_id,
             redirect_uri=redirect_uri,
             response_type=response_type,
@@ -534,6 +579,7 @@ async def oauth_authorize_get(request: Request) -> Response:
         code_challenge_method=code_challenge_method,
         resource=resource,
         csrf_token=csrf_token,
+        is_pending_client=(str(client_row["status"]) == "pending"),
     )
 
 
@@ -592,6 +638,7 @@ async def oauth_authorize_post(request: Request) -> Response:
         client_row, match_kind, requested_scopes, resource, err_resp = await _validate_authorize_request(
             conn,
             settings,
+            user=user,
             client_id=client_id,
             redirect_uri=redirect_uri,
             response_type=response_type,
@@ -605,7 +652,11 @@ async def oauth_authorize_post(request: Request) -> Response:
             await conn.commit()
             return err_resp or _render_oauth_error_page("Invalid request", "Unable to authorize request.")
 
+        was_pending = str(client_row["status"]) == "pending"
+
         if decision != "approve":
+            if was_pending and user.role == "admin":
+                await set_client_status(conn, client_id, "disabled")
             await record_audit(
                 conn,
                 "oauth.authorize.denied",
@@ -639,7 +690,11 @@ async def oauth_authorize_post(request: Request) -> Response:
                 resource=resource,
                 csrf_token=expected_csrf,
                 error_banner="Select at least one permission to approve access.",
+                is_pending_client=was_pending,
             )
+
+        if was_pending and user.role == "admin":
+            await set_client_status(conn, client_id, "active")
 
         if match_kind == "new":
             await record_client_redirect_uri(conn, client_id, redirect_uri)
@@ -662,7 +717,7 @@ async def oauth_authorize_post(request: Request) -> Response:
             actor_email=user.email,
             client_id=client_id,
             ip_address=ip,
-            detail={"scopes": selected_scopes, "redirect_uri": redirect_uri},
+            detail={"scopes": selected_scopes, "redirect_uri": redirect_uri, "activated_pending": was_pending},
         )
         await conn.commit()
 
@@ -709,6 +764,22 @@ async def oauth_token(request: Request) -> JSONResponse:
 
     form = await request.form()
     grant_type = str(form.get("grant_type") or "").strip()
+
+    if grant_type == "urn:ietf:params:oauth:grant-type:device_code":
+        raw_device_code = str(form.get("device_code") or "").strip()
+        db = get_db(request)
+        async with db.connection() as conn:
+            token_resp, err = await poll_mcp_device_token(
+                conn, settings, raw_device_code=raw_device_code
+            )
+            await conn.commit()
+        if err is not None or token_resp is None:
+            return _oauth_error_json(
+                err or "authorization_pending",
+                "Waiting for user approval or device code invalid.",
+            )
+        return JSONResponse(token_resp, status_code=status.HTTP_200_OK, headers=_NO_STORE_HEADERS)
+
     form_client_id = str(form.get("client_id") or "").strip()
     form_client_secret = str(form.get("client_secret") or "")
 
@@ -1282,3 +1353,492 @@ async def settings_revoke_pat(
         await conn.commit()
 
     return JSONResponse({"ok": True, "id": pat_id}, headers=_NO_STORE_HEADERS)
+
+
+# ---------------------------------------------------------------------------
+# RFC 8628 1-Click MCP Device Approval Flow (/mcp/device, /mcp/approve, /mcp/device/token)
+# ---------------------------------------------------------------------------
+
+
+def _render_device_approve_page(
+    *,
+    app_name: str,
+    user: UserContext,
+    device_req: dict[str, Any] | None,
+    pending_list: list[dict[str, Any]],
+    csrf_token: str = "",
+    error_banner: str = "",
+    success_banner: str = "",
+    minted_prefix: str = "",
+) -> HTMLResponse:
+    safe_app = html.escape(app_name, quote=True)
+    safe_email = html.escape(user.email, quote=True)
+    err_html = f'<div class="banner err">{html.escape(error_banner, quote=True)}</div>' if error_banner else ""
+    ok_html = f'<div class="banner ok">{html.escape(success_banner, quote=True)}</div>' if success_banner else ""
+
+    if success_banner:
+        prefix_line = (
+            f'<div class="meta"><div><span class="label">Minted Key Prefix:</span> <code>{html.escape(minted_prefix, quote=True)}…</code></div>'
+            f'<div><span class="label">Revoke Anytime:</span> <a href="/settings" style="color:#34d399;">Settings → Personal Access Tokens</a></div></div>'
+            if minted_prefix
+            else ""
+        )
+        content_html = f"""
+        {ok_html}
+        {prefix_line}
+        <p class="sub" style="margin-top:1rem;">You can close this tab — your MCP client receives its newly created key automatically.</p>
+        <div class="actions">
+          <a href="/settings" class="btn-link">Open Settings</a>
+          <a href="/" class="btn-link primary">Go to Dashboard</a>
+        </div>"""
+    elif device_req is None:
+        pending_items = ""
+        if pending_list:
+            rows = []
+            for p in pending_list:
+                code_esc = html.escape(str(p["user_code"]), quote=True)
+                name_esc = html.escape(str(p["client_name"]), quote=True)
+                rows.append(
+                    f'<a class="pending-item" href="/mcp/approve?code={code_esc}">'
+                    f'<strong>{name_esc}</strong> <code>{code_esc}</code></a>'
+                )
+            pending_items = (
+                '<div style="margin-top:1.25rem;"><div class="label" style="margin-bottom:.5rem;">Pending MCP requests:</div>'
+                + "".join(rows)
+                + "</div>"
+            )
+        content_html = f"""
+        {err_html}
+        <form method="get" action="/mcp/approve" class="code-form">
+          <label class="label" for="code-in">Enter 8-character MCP approval code:</label>
+          <input id="code-in" name="code" type="text" placeholder="ABCD-EFGH" autocomplete="off" required>
+          <button type="submit" class="approve" style="margin-top:.75rem;">Continue</button>
+        </form>
+        {pending_items}"""
+    else:
+        safe_client = html.escape(str(device_req["client_name"]), quote=True)
+        safe_code = html.escape(str(device_req["user_code"]), quote=True)
+        scope_labels = {
+            cfg.SCOPE_READ: "Read accounts, bills, transactions, receipts & scenarios (budget:read)",
+            cfg.SCOPE_WRITE: "Create/update bills, receipts, categories, rules & scenarios (budget:write)",
+        }
+        req_scopes = set(device_req.get("requested_scopes") or cfg.ALL_SCOPES)
+        scope_rows = []
+        for sc in cfg.ALL_SCOPES:
+            checked = " checked" if sc in req_scopes else ""
+            scope_rows.append(
+                f'<label class="scope"><input type="checkbox" name="scopes" value="{html.escape(sc, quote=True)}"{checked}> '
+                f'<span>{html.escape(scope_labels.get(sc, sc), quote=True)}</span></label>'
+            )
+        content_html = f"""
+        {err_html}
+        <section class="meta">
+          <div><span class="label">MCP Client:</span> <strong>{safe_client}</strong></div>
+          <div><span class="label">Verification Code:</span> <code style="font-size:1.05rem;letter-spacing:.08em;">{safe_code}</code></div>
+          <div><span class="label">Key Action:</span> Clicking <strong>Approve</strong> automatically creates a revocable <code>bg_pat_…</code> key and delivers it to the client.</div>
+        </section>
+        <form method="post" action="/mcp/approve">
+          <input type="hidden" name="code" value="{safe_code}">
+          <input type="hidden" name="csrf_token" value="{html.escape(csrf_token, quote=True)}">
+          <fieldset style="border:none; padding:0; margin:0;">
+            <legend class="label" style="margin-bottom:.5rem;">Permissions to grant:</legend>
+            {"".join(scope_rows)}
+          </fieldset>
+          <div class="actions">
+            <button type="submit" name="decision" value="deny" class="deny">Deny</button>
+            <button type="submit" name="decision" value="approve" class="approve">Approve &amp; Create Key</button>
+          </div>
+        </form>"""
+
+    body = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Approve MCP Access — {safe_app}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #070d18; color: #f1f5f9;
+           display: flex; align-items: center; justify-content: center;
+           min-height: 100vh; margin: 0; padding: 1rem; }}
+    .card {{ background: #0f172a; border: 1px solid rgba(148,163,184,.2); border-radius: 16px; padding: 1.75rem;
+             max-width: 520px; width: 100%; box-shadow: 0 14px 36px rgba(0,0,0,.45); }}
+    h1 {{ margin: 0 0 .45rem; font-size: 1.35rem; }}
+    .sub {{ color: #94a3b8; font-size: .92rem; margin: 0 0 1.2rem; }}
+    .meta {{ background: #162033; border: 1px solid rgba(148,163,184,.18); border-radius: 10px;
+             padding: .9rem 1rem; font-size: .88rem; margin-bottom: 1.2rem; }}
+    .meta div {{ margin-bottom: .45rem; }}
+    .meta div:last-child {{ margin-bottom: 0; }}
+    .label {{ color: #94a3b8; font-weight: 600; }}
+    .scope {{ display: flex; gap: .6rem; align-items: flex-start; margin: .65rem 0; font-size: .94rem; cursor: pointer; }}
+    .scope input {{ margin-top: .25rem; }}
+    .banner {{ border-radius: 10px; padding: .8rem 1rem; margin-bottom: 1rem; font-size: .92rem; }}
+    .banner.err {{ background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.4); color: #fecaca; }}
+    .banner.ok {{ background: rgba(16,185,129,.15); border: 1px solid rgba(16,185,129,.45); color: #a7f3d0; }}
+    .code-form input {{ width: 100%; box-sizing: border-box; margin-top: .45rem; padding: .75rem .9rem;
+                        border-radius: 9px; border: 1px solid rgba(148,163,184,.28); background: #162033;
+                        color: #f8fafc; font-size: 1.1rem; letter-spacing: .12em; text-transform: uppercase; }}
+    .pending-item {{ display: flex; justify-content: space-between; align-items: center; padding: .65rem .85rem;
+                     margin-bottom: .5rem; border-radius: 9px; background: #162033; color: #f1f5f9;
+                     border: 1px solid rgba(148,163,184,.18); text-decoration: none; }}
+    .pending-item:hover {{ border-color: #10b981; }}
+    .actions {{ display: flex; gap: .75rem; margin-top: 1.4rem; }}
+    button, .btn-link {{ flex: 1; padding: .78rem 1rem; border-radius: 9px; border: none; font-size: .95rem;
+                         font-weight: 600; cursor: pointer; text-align: center; text-decoration: none; }}
+    .approve, .btn-link.primary {{ background: #10b981; color: #052e16; }}
+    .deny, .btn-link {{ background: #1e293b; color: #e2e8f0; border: 1px solid rgba(148,163,184,.22); }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>1-Click MCP Approval</h1>
+    <p class="sub">Signed in as <strong>{safe_email}</strong></p>
+    {content_html}
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(content=body, status_code=status.HTTP_200_OK, headers=_HTML_SECURITY_HEADERS)
+
+
+@router.post("/mcp/device")
+async def mcp_device_start(request: Request) -> JSONResponse:
+    """Start an RFC 8628 1-click MCP device approval flow (returns clickable /mcp/approve?code=... URL)."""
+    settings = get_settings(request)
+    ip = client_ip(request)
+    if not oauth_rate_limiter.allow(
+        f"device:{ip}", limit=_DEVICE_IP_LIMIT, window_seconds=_RATE_WINDOW_SECONDS
+    ):
+        return _oauth_error_json(
+            "temporarily_unavailable",
+            "Too many device approval requests.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            extra_headers={"Retry-After": str(_RATE_WINDOW_SECONDS)},
+        )
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        data = body if isinstance(body, dict) else {}
+    else:
+        form = await request.form()
+        data = {k: str(v) for k, v in form.items()}
+
+    client_name = str(data.get("client_name") or data.get("name") or "MCP Client").strip()
+    raw_scopes = data.get("scopes") if isinstance(data.get("scopes"), list) else str(data.get("scope") or "")
+    if isinstance(raw_scopes, list):
+        scopes, unknown = cfg.parse_scopes(" ".join(str(s) for s in raw_scopes))
+    else:
+        scopes, unknown = cfg.parse_scopes(raw_scopes)
+    if unknown:
+        return _oauth_error_json("invalid_scope", f"Unsupported scope(s): {' '.join(unknown)}")
+    effective_scopes = scopes or list(cfg.ALL_SCOPES)
+
+    db = get_db(request)
+    async with db.connection() as conn:
+        try:
+            rec, raw_device_code = await create_mcp_device_request(
+                conn,
+                settings,
+                client_name=client_name[: cfg.MAX_CLIENT_NAME_LENGTH],
+                scopes=effective_scopes,
+                client_ip=ip,
+            )
+        except ValueError as exc:
+            return _oauth_error_json("invalid_request", str(exc))
+        await record_audit(
+            conn,
+            "mcp.device.started",
+            client_id=f"device:{rec['id']}",
+            ip_address=ip,
+            detail={"client_name": rec["client_name"], "scopes": rec["requested_scopes"]},
+        )
+        await conn.commit()
+
+    origin = cfg.issuer(settings.app_public_origin)
+    verification_uri = f"{origin}/mcp/approve"
+    verification_uri_complete = f"{verification_uri}?{urlencode({'code': rec['user_code']})}"
+    return JSONResponse(
+        {
+            "device_code": raw_device_code,
+            "user_code": rec["user_code"],
+            "verification_uri": verification_uri,
+            "verification_uri_complete": verification_uri_complete,
+            "expires_in": int(MCP_DEVICE_LIFETIME.total_seconds()),
+            "interval": MCP_DEVICE_POLL_INTERVAL,
+            "scope": " ".join(rec["requested_scopes"]),
+        },
+        status_code=status.HTTP_200_OK,
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/mcp/device/token")
+async def mcp_device_poll_token(request: Request) -> JSONResponse:
+    """Poll for the minted MCP Bearer key once the user clicks Approve on /mcp/approve."""
+    settings = get_settings(request)
+    ip = client_ip(request)
+    if oauth_rate_limiter.is_limited(
+        f"token_ip:{ip}", limit=_TOKEN_IP_LIMIT, window_seconds=_RATE_WINDOW_SECONDS
+    ):
+        return _oauth_error_json(
+            "temporarily_unavailable",
+            "Too many token requests.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            extra_headers={"Retry-After": str(_RATE_WINDOW_SECONDS)},
+        )
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        raw_device_code = str((body if isinstance(body, dict) else {}).get("device_code") or "").strip()
+    else:
+        form = await request.form()
+        raw_device_code = str(form.get("device_code") or "").strip()
+
+    db = get_db(request)
+    async with db.connection() as conn:
+        token_resp, err = await poll_mcp_device_token(conn, settings, raw_device_code=raw_device_code)
+        await conn.commit()
+
+    if err is not None or token_resp is None:
+        return _oauth_error_json(
+            err or "authorization_pending",
+            "Waiting for user approval or device code invalid.",
+        )
+    return JSONResponse(token_resp, status_code=status.HTTP_200_OK, headers=_NO_STORE_HEADERS)
+
+
+@router.get("/mcp/approve", response_model=None)
+async def mcp_device_approve_get(request: Request) -> Response:
+    """1-click Google-authenticated approval page for MCP Device Flow (/mcp/approve?code=...)."""
+    settings = get_settings(request)
+    user = await get_optional_user(request)
+    if user is None:
+        full_next = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        return RedirectResponse(
+            url=f"/auth/google/start?{urlencode({'next': full_next})}",
+            status_code=status.HTTP_302_FOUND,
+            headers=_NO_STORE_HEADERS,
+        )
+
+    code_param = request.query_params.get("code", "").strip()
+    db = get_db(request)
+    async with db.connection() as conn:
+        pending_list = await list_pending_mcp_device_requests(conn)
+        device_req = await get_mcp_device_request_by_user_code(conn, code_param) if code_param else None
+
+    if code_param and device_req is None:
+        return _render_device_approve_page(
+            app_name=settings.app_name,
+            user=user,
+            device_req=None,
+            pending_list=pending_list,
+            error_banner="That approval code was not found. Double-check the code or pick a pending request below.",
+        )
+    if device_req is not None and (device_req["status"] != "pending" or not device_req["is_live"]):
+        return _render_device_approve_page(
+            app_name=settings.app_name,
+            user=user,
+            device_req=None,
+            pending_list=pending_list,
+            error_banner=f"Code {device_req['user_code']} is already {device_req['status'] if device_req['is_live'] else 'expired'}.",
+        )
+
+    raw_session = request.cookies.get(settings.session_cookie_name, "")
+    csrf_token = _device_csrf_token(settings, raw_session, str(device_req["user_code"])) if device_req else ""
+    return _render_device_approve_page(
+        app_name=settings.app_name,
+        user=user,
+        device_req=device_req,
+        pending_list=pending_list,
+        csrf_token=csrf_token,
+    )
+
+
+@router.post("/mcp/approve", response_model=None)
+async def mcp_device_approve_post(request: Request) -> Response:
+    """Process 1-click Approve or Deny on /mcp/approve, minting the scoped bg_pat_... key on Approve."""
+    settings = get_settings(request)
+    user = await get_optional_user(request)
+    if user is None:
+        return RedirectResponse(
+            url="/auth/google/start?next=/mcp/approve",
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers=_NO_STORE_HEADERS,
+        )
+
+    if not validate_csrf_origin(request, settings):
+        return _render_oauth_error_page("Forbidden", "Origin verification failed.", status_code=403)
+
+    form = await request.form()
+    code = str(form.get("code") or "").strip()
+    decision = str(form.get("decision") or "").strip().lower()
+    presented_csrf = str(form.get("csrf_token") or "")
+
+    db = get_db(request)
+    ip = client_ip(request)
+    async with db.connection() as conn:
+        device_req = await get_mcp_device_request_by_user_code(conn, code)
+        pending_list = await list_pending_mcp_device_requests(conn)
+        if device_req is None:
+            return _render_device_approve_page(
+                app_name=settings.app_name,
+                user=user,
+                device_req=None,
+                pending_list=pending_list,
+                error_banner="Approval request not found.",
+            )
+
+        raw_session = request.cookies.get(settings.session_cookie_name, "")
+        expected_csrf = _device_csrf_token(settings, raw_session, str(device_req["user_code"]))
+        if not presented_csrf or not constant_time_eq(presented_csrf, expected_csrf):
+            return _render_oauth_error_page("Forbidden", "Invalid CSRF token. Reload and try again.", status_code=403)
+
+        if decision != "approve":
+            await deny_mcp_device_request(conn, req_id=int(device_req["id"]), user_id=user.id)
+            await record_audit(
+                conn,
+                "mcp.device.denied",
+                user_id=user.id,
+                actor_email=user.email,
+                client_id=f"device:{device_req['id']}",
+                ip_address=ip,
+            )
+            await conn.commit()
+            return _render_device_approve_page(
+                app_name=settings.app_name,
+                user=user,
+                device_req=None,
+                pending_list=[],
+                success_banner=f"Denied MCP access request for {device_req['client_name']}.",
+            )
+
+        selected_scopes = [str(v) for v in form.getlist("scopes")]
+        updated, pat_meta, _raw_token, err_msg = await approve_mcp_device_request(
+            conn,
+            settings,
+            req_id=int(device_req["id"]),
+            user_id=user.id,
+            scopes=selected_scopes or list(device_req["requested_scopes"]),
+        )
+        if err_msg or updated is None or pat_meta is None:
+            await conn.commit()
+            return _render_device_approve_page(
+                app_name=settings.app_name,
+                user=user,
+                device_req=device_req,
+                pending_list=pending_list,
+                csrf_token=expected_csrf,
+                error_banner=err_msg or "Could not approve request.",
+            )
+
+        await record_audit(
+            conn,
+            "mcp.device.approved",
+            user_id=user.id,
+            actor_email=user.email,
+            client_id=f"pat:{pat_meta['id']}",
+            ip_address=ip,
+            detail={"client_name": updated["client_name"], "scopes": pat_meta["scopes"]},
+        )
+        await conn.commit()
+
+    return _render_device_approve_page(
+        app_name=settings.app_name,
+        user=user,
+        device_req=None,
+        pending_list=[],
+        success_banner=f"Approved {updated['client_name']}! Created scoped MCP key automatically.",
+        minted_prefix=str(pat_meta["token_prefix"]),
+    )
+
+
+class ApproveDeviceBody(BaseModel):
+    scopes: list[str] | None = None
+    expires_days: int | None = Field(default=90, ge=1, le=365)
+
+
+@router.get("/api/settings/mcp-approvals")
+async def settings_list_mcp_approvals(
+    request: Request,
+    _user: UserContext = Depends(require_user),
+) -> JSONResponse:
+    """List pending 1-click MCP device approval requests (and pending OAuth clients for admins)."""
+    db = get_db(request)
+    async with db.connection() as conn:
+        pending_devices = await list_pending_mcp_device_requests(conn)
+        pending_oauth = [c for c in await list_oauth_clients(conn) if c["status"] == "pending"]
+    return JSONResponse(
+        {"pending_device_requests": pending_devices, "pending_oauth_clients": pending_oauth},
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/api/settings/mcp-approvals/{req_id}/approve")
+async def settings_approve_mcp_device(
+    req_id: int,
+    request: Request,
+    body: ApproveDeviceBody | None = None,
+    user: UserContext = Depends(require_user),
+) -> JSONResponse:
+    """Approve a pending MCP device request in 1 click from Settings, minting its bg_pat_... key."""
+    settings = get_settings(request)
+    db = get_db(request)
+    ip = client_ip(request)
+    async with db.connection() as conn:
+        updated, pat_meta, raw_token, err_msg = await approve_mcp_device_request(
+            conn,
+            settings,
+            req_id=req_id,
+            user_id=user.id,
+            scopes=body.scopes if body else None,
+            expires_days=body.expires_days if body else 90,
+        )
+        if err_msg or updated is None or pat_meta is None:
+            await conn.commit()
+            raise HTTPException(status_code=400, detail=err_msg or "Approval failed.")
+        await record_audit(
+            conn,
+            "mcp.device.approved",
+            user_id=user.id,
+            actor_email=user.email,
+            client_id=f"pat:{pat_meta['id']}",
+            ip_address=ip,
+            detail={"client_name": updated["client_name"], "scopes": pat_meta["scopes"], "via": "settings"},
+        )
+        await conn.commit()
+    return JSONResponse(
+        {"ok": True, "request": updated, "pat": pat_meta, "token": raw_token},
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/api/settings/mcp-approvals/{req_id}/deny")
+async def settings_deny_mcp_device(
+    req_id: int,
+    request: Request,
+    user: UserContext = Depends(require_user),
+) -> JSONResponse:
+    """Deny a pending MCP device approval request from Settings."""
+    db = get_db(request)
+    ip = client_ip(request)
+    async with db.connection() as conn:
+        denied = await deny_mcp_device_request(conn, req_id=req_id, user_id=user.id)
+        if not denied:
+            raise HTTPException(status_code=404, detail="Pending approval request not found.")
+        await record_audit(
+            conn,
+            "mcp.device.denied",
+            user_id=user.id,
+            actor_email=user.email,
+            client_id=f"device:{req_id}",
+            ip_address=ip,
+            detail={"via": "settings"},
+        )
+        await conn.commit()
+    return JSONResponse({"ok": True, "id": req_id}, headers=_NO_STORE_HEADERS)

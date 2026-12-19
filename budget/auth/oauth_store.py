@@ -941,3 +941,280 @@ async def verify_bearer_token(
         )
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# RFC 8628 1-Click MCP Device Approval Flow (creates scoped bg_pat_... on Approve)
+# ---------------------------------------------------------------------------
+
+MCP_DEVICE_CODE_PREFIX = "bg_dev_"
+MCP_DEVICE_LIFETIME = timedelta(minutes=10)
+MCP_DEVICE_POLL_INTERVAL = 3
+_USER_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def _normalize_user_code(raw: str) -> str:
+    cleaned = "".join(ch for ch in (raw or "").upper() if ch.isalnum())
+    if len(cleaned) == 8:
+        return f"{cleaned[:4]}-{cleaned[4:]}"
+    return (raw or "").strip().upper()
+
+
+def _generate_user_code() -> str:
+    import secrets
+
+    chars = "".join(secrets.choice(_USER_CODE_ALPHABET) for _ in range(8))
+    return f"{chars[:4]}-{chars[4:]}"
+
+
+def _serialize_device_request(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "user_code": str(row["user_code"]),
+        "client_name": str(row["client_name"]),
+        "requested_scopes": list(row.get("requested_scopes") or []),
+        "approved_scopes": list(row.get("approved_scopes") or []) if row.get("approved_scopes") is not None else None,
+        "status": str(row["status"]),
+        "user_id": int(row["user_id"]) if row.get("user_id") is not None else None,
+        "pat_id": int(row["pat_id"]) if row.get("pat_id") is not None else None,
+        "client_ip": str(row.get("client_ip") or ""),
+        "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+        "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
+        "approved_at": row["approved_at"].isoformat() if row.get("approved_at") else None,
+        "consumed_at": row["consumed_at"].isoformat() if row.get("consumed_at") else None,
+        "is_live": bool(row.get("is_live", True)),
+    }
+
+
+async def create_mcp_device_request(
+    conn: Any,
+    settings: Settings,
+    *,
+    client_name: str,
+    scopes: list[str],
+    client_ip: str = "",
+) -> tuple[dict[str, Any], str]:
+    """Start an RFC 8628-compatible 1-click MCP approval session."""
+    cleaned_name = _validate_client_name(client_name or "MCP Client")
+    valid_scopes = [s for s in cfg.ALL_SCOPES if s in set(scopes)] or list(cfg.ALL_SCOPES)
+    raw_device_code = generate_token(MCP_DEVICE_CODE_PREFIX, 32)
+    device_hash = hmac_hash(settings.app_session_key, raw_device_code)
+    user_code = _generate_user_code()
+    expires_at = datetime.now(UTC) + MCP_DEVICE_LIFETIME
+
+    cur = await conn.execute(
+        """
+        INSERT INTO auth.mcp_device_requests (
+            device_code_hash, user_code, client_name, requested_scopes, status, client_ip, expires_at
+        )
+        VALUES (%s, %s, %s, %s, 'pending', %s, %s)
+        RETURNING id, user_code, client_name, requested_scopes, approved_scopes, status,
+                  user_id, pat_id, client_ip, created_at, expires_at, approved_at, consumed_at,
+                  (expires_at > NOW()) AS is_live
+        """,
+        (device_hash, user_code, cleaned_name, valid_scopes, (client_ip or "")[:64], expires_at),
+    )
+    row = await cur.fetchone()
+    return _serialize_device_request(row), raw_device_code
+
+
+async def get_mcp_device_request_by_user_code(conn: Any, user_code: str) -> dict[str, Any] | None:
+    norm = _normalize_user_code(user_code)
+    if not norm:
+        return None
+    cur = await conn.execute(
+        """
+        SELECT id, user_code, client_name, requested_scopes, approved_scopes, status,
+               user_id, pat_id, client_ip, created_at, expires_at, approved_at, consumed_at,
+               (expires_at > NOW()) AS is_live
+        FROM auth.mcp_device_requests
+        WHERE user_code = %s
+        """,
+        (norm,),
+    )
+    row = await cur.fetchone()
+    return _serialize_device_request(row) if row is not None else None
+
+
+async def get_mcp_device_request_by_id(conn: Any, req_id: int) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        SELECT id, user_code, client_name, requested_scopes, approved_scopes, status,
+               user_id, pat_id, client_ip, created_at, expires_at, approved_at, consumed_at,
+               (expires_at > NOW()) AS is_live
+        FROM auth.mcp_device_requests
+        WHERE id = %s
+        """,
+        (req_id,),
+    )
+    row = await cur.fetchone()
+    return _serialize_device_request(row) if row is not None else None
+
+
+async def list_pending_mcp_device_requests(conn: Any) -> list[dict[str, Any]]:
+    cur = await conn.execute(
+        """
+        SELECT id, user_code, client_name, requested_scopes, approved_scopes, status,
+               user_id, pat_id, client_ip, created_at, expires_at, approved_at, consumed_at,
+               (expires_at > NOW()) AS is_live
+        FROM auth.mcp_device_requests
+        WHERE status = 'pending' AND expires_at > NOW()
+        ORDER BY created_at DESC
+        LIMIT 20
+        """
+    )
+    rows = await cur.fetchall()
+    return [_serialize_device_request(r) for r in rows]
+
+
+async def approve_mcp_device_request(
+    conn: Any,
+    settings: Settings,
+    *,
+    req_id: int,
+    user_id: int,
+    scopes: list[str] | None = None,
+    expires_days: int | None = 90,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]:
+    """Approve a pending MCP device request in 1 click, minting a scoped revocable PAT key immediately.
+
+    Returns ``(device_req, pat_meta, raw_token, error_msg)``.
+    """
+    from budget.services.gemini_service import encrypt_secret
+
+    cur = await conn.execute(
+        """
+        SELECT id, user_code, client_name, requested_scopes, status, expires_at,
+               (expires_at > NOW()) AS is_live
+        FROM auth.mcp_device_requests
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (req_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None, None, None, "Approval request not found."
+    if row["status"] != "pending":
+        return None, None, None, f"Request is already {row['status']}."
+    if not row["is_live"]:
+        await conn.execute(
+            "UPDATE auth.mcp_device_requests SET status = 'expired', encrypted_token = NULL WHERE id = %s",
+            (req_id,),
+        )
+        return None, None, None, "Approval request has expired."
+
+    chosen = scopes if scopes is not None else list(row["requested_scopes"] or cfg.ALL_SCOPES)
+    effective_scopes = [s for s in cfg.ALL_SCOPES if s in set(chosen)]
+    if not effective_scopes:
+        return None, None, None, "Select at least one permission scope."
+
+    pat_label = f"MCP: {str(row['client_name'])}"[: cfg.MAX_CLIENT_NAME_LENGTH]
+    pat_meta, raw_token = await create_pat(
+        conn,
+        settings,
+        user_id=user_id,
+        name=pat_label,
+        scopes=effective_scopes,
+        expires_days=expires_days,
+    )
+    enc_token = encrypt_secret(raw_token, settings.effective_secret_key)
+    cur = await conn.execute(
+        """
+        UPDATE auth.mcp_device_requests
+        SET status = 'approved',
+            user_id = %s,
+            pat_id = %s,
+            approved_scopes = %s,
+            encrypted_token = %s,
+            approved_at = NOW()
+        WHERE id = %s
+        RETURNING id, user_code, client_name, requested_scopes, approved_scopes, status,
+                  user_id, pat_id, client_ip, created_at, expires_at, approved_at, consumed_at,
+                  (expires_at > NOW()) AS is_live
+        """,
+        (user_id, int(pat_meta["id"]), effective_scopes, enc_token, req_id),
+    )
+    updated = await cur.fetchone()
+    return _serialize_device_request(updated), pat_meta, raw_token, None
+
+
+async def deny_mcp_device_request(conn: Any, *, req_id: int, user_id: int) -> bool:
+    cur = await conn.execute(
+        """
+        UPDATE auth.mcp_device_requests
+        SET status = 'denied', user_id = %s, encrypted_token = NULL
+        WHERE id = %s AND status = 'pending'
+        """,
+        (user_id, req_id),
+    )
+    return bool(cur.rowcount)
+
+
+async def poll_mcp_device_token(
+    conn: Any,
+    settings: Settings,
+    *,
+    raw_device_code: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Poll for the minted MCP Bearer token once the user clicks Approve (one-time delivery)."""
+    from budget.services.gemini_service import decrypt_secret
+
+    if not raw_device_code or not raw_device_code.startswith(MCP_DEVICE_CODE_PREFIX) or len(raw_device_code) > 256:
+        return None, "invalid_grant"
+
+    device_hash = hmac_hash(settings.app_session_key, raw_device_code)
+    cur = await conn.execute(
+        """
+        SELECT id, client_name, approved_scopes, status, pat_id, encrypted_token,
+               (expires_at > NOW()) AS is_live
+        FROM auth.mcp_device_requests
+        WHERE device_code_hash = %s
+        FOR UPDATE
+        """,
+        (device_hash,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None, "invalid_grant"
+
+    st = str(row["status"])
+    if st == "denied":
+        return None, "access_denied"
+    if st == "consumed":
+        return None, "invalid_grant"
+    if not row["is_live"] or st == "expired":
+        await conn.execute(
+            "UPDATE auth.mcp_device_requests SET status = 'expired', encrypted_token = NULL WHERE id = %s",
+            (row["id"],),
+        )
+        return None, "expired_token"
+    if st == "pending":
+        return None, "authorization_pending"
+    if st == "approved" and row.get("encrypted_token"):
+        raw_token = decrypt_secret(
+            str(row["encrypted_token"]),
+            settings.effective_secret_key,
+            is_secret=True,
+        )
+        # Immediately wipe encrypted pickup copy so the token is delivered once
+        await conn.execute(
+            """
+            UPDATE auth.mcp_device_requests
+            SET status = 'consumed', encrypted_token = NULL, consumed_at = NOW()
+            WHERE id = %s
+            """,
+            (row["id"],),
+        )
+        if not raw_token:
+            return None, "server_error"
+        scopes = list(row.get("approved_scopes") or cfg.ALL_SCOPES)
+        return {
+            "access_token": raw_token,
+            "token_type": "Bearer",
+            "scope": " ".join(scopes),
+            "pat_id": int(row["pat_id"]) if row.get("pat_id") is not None else None,
+            "client_name": str(row["client_name"]),
+        }, None
+
+    return None, "invalid_grant"

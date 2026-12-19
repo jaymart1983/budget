@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import secrets
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
@@ -492,3 +493,58 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                 json={"jsonrpc": "2.0", "id": 8, "method": "tools/list"},
             )
             assert revoked_mcp.status_code == 401
+
+            # 8. 1-Click MCP Device Approval Flow (/mcp/device -> /mcp/approve -> /mcp/device/token -> /mcp)
+            dev_start = await client.post(
+                "/mcp/device",
+                json={"client_name": "Antigravity Agent", "scopes": ["budget:read", "budget:write"]},
+            )
+            assert dev_start.status_code == 200
+            dev_json = dev_start.json()
+            device_code = dev_json["device_code"]
+            user_code = dev_json["user_code"]
+            assert dev_json["verification_uri_complete"].endswith(f"/mcp/approve?code={user_code}")
+
+            # Polling before approval -> authorization_pending
+            poll_pending = await client.post("/mcp/device/token", json={"device_code": device_code})
+            assert poll_pending.status_code == 400
+            assert poll_pending.json()["error"] == "authorization_pending"
+
+            # Open 1-click approval page and click Approve
+            approve_page = await client.get(f"/mcp/approve?code={user_code}")
+            assert approve_page.status_code == 200
+            assert "Antigravity Agent" in approve_page.text
+            csrf_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', approve_page.text)
+            assert csrf_match is not None
+            approve_post = await client.post(
+                "/mcp/approve",
+                data={
+                    "code": user_code,
+                    "csrf_token": csrf_match.group(1),
+                    "decision": "approve",
+                    "scopes": ["budget:read", "budget:write"],
+                },
+                headers=origin_hdr,
+            )
+            assert approve_post.status_code == 200
+            assert "Approved Antigravity Agent" in approve_post.text
+
+            # Polling now returns the minted bg_pat_... key once and wipes temporary copy
+            poll_ok = await client.post("/mcp/device/token", json={"device_code": device_code})
+            assert poll_ok.status_code == 200
+            minted_key = poll_ok.json()["access_token"]
+            assert minted_key.startswith("bg_pat_")
+
+            # Second poll fails (one-time delivery)
+            poll_replay = await client.post("/mcp/device/token", json={"device_code": device_code})
+            assert poll_replay.status_code == 400
+            assert poll_replay.json()["error"] == "invalid_grant"
+
+            # Minted key works immediately on /mcp
+            dev_mcp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {minted_key}", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+            )
+            assert dev_mcp.status_code == 200
+

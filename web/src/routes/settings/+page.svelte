@@ -27,15 +27,28 @@
 		};
 	}
 
+	interface PendingDeviceApproval {
+		id: number;
+		user_code: string;
+		client_name: string;
+		requested_scopes: string[];
+		client_ip: string;
+		created_at: string;
+		expires_at: string;
+	}
+
 	let status = $state<IntegrationsStatus>({
 		simplefin_configured: false,
 		gemini_configured: false,
-		gemini_model: 'gemini-2.5-flash'
+		gemini_model: 'gemini-3.5-flash'
 	});
 	let syncRuns = $state<SyncRun[]>([]);
 	let oauthClients = $state<OAuthClient[]>([]);
+	let pendingDevices = $state<PendingDeviceApproval[]>([]);
 	let pats = $state<PersonalAccessToken[]>([]);
 	let loading = $state(true);
+	let busyApprovalId = $state<number | null>(null);
+	let quickSetupGeminiBusy = $state(false);
 
 	// SimpleFIN
 	let sfSetupToken = $state('');
@@ -44,7 +57,7 @@
 
 	// Gemini API
 	let geminiKey = $state('');
-	let geminiModel = $state('gemini-2.5-flash');
+	let geminiModel = $state('gemini-3.5-flash');
 	let savingGemini = $state(false);
 
 	// OAuth 2.1 Clients
@@ -84,10 +97,12 @@
 		return `${base.replace(/\/$/, '')}/mcp`;
 	});
 
+	let approveUrl = $derived(`${mcpUrl}/approve`);
+
 	async function loadSettings() {
 		loading = true;
 		try {
-			const [stRes, clientsRes, patsRes, runsRes] = await Promise.all([
+			const [stRes, clientsRes, patsRes, runsRes, approvalsRes] = await Promise.all([
 				apiFetch<IntegrationsStatus>('/api/settings/status').catch(() => status),
 				apiFetch<{
 					clients?: OAuthClient[];
@@ -97,7 +112,10 @@
 				apiFetch<{ pats?: PersonalAccessToken[]; items?: PersonalAccessToken[] } | PersonalAccessToken[]>(
 					'/api/settings/pats'
 				).catch(() => []),
-				apiFetch<{ items?: SyncRun[]; runs?: SyncRun[] } | SyncRun[]>('/api/sync/runs').catch(() => [])
+				apiFetch<{ items?: SyncRun[]; runs?: SyncRun[] } | SyncRun[]>('/api/sync/runs').catch(() => []),
+				apiFetch<{ pending_device_requests?: PendingDeviceApproval[] }>(
+					'/api/settings/mcp-approvals'
+				).catch(() => ({ pending_device_requests: [] }))
 			]);
 			const regWin =
 				!Array.isArray(clientsRes) && clientsRes.registration_window
@@ -109,11 +127,76 @@
 				? clientsRes
 				: (clientsRes.clients ?? clientsRes.items ?? []);
 			pats = Array.isArray(patsRes) ? patsRes : (patsRes.pats ?? patsRes.items ?? []);
+			pendingDevices = approvalsRes.pending_device_requests ?? [];
 			syncRuns =
 				stRes.recent_sync_runs ??
 				(Array.isArray(runsRes) ? runsRes : (runsRes.runs ?? runsRes.items ?? []));
 		} finally {
 			loading = false;
+		}
+	}
+
+	async function approveDeviceRequest(req: PendingDeviceApproval) {
+		busyApprovalId = req.id;
+		try {
+			const res = await apiFetch<{ token?: string }>(`/api/settings/mcp-approvals/${req.id}/approve`, {
+				method: 'POST',
+				body: JSON.stringify({ scopes: req.requested_scopes })
+			});
+			if (res.token) {
+				oneTimePat = res.token;
+			}
+			appState.notify(`Approved ${req.client_name} — MCP key created automatically`);
+			await loadSettings();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to approve MCP request', 'err');
+		} finally {
+			busyApprovalId = null;
+		}
+	}
+
+	async function denyDeviceRequest(req: PendingDeviceApproval) {
+		busyApprovalId = req.id;
+		try {
+			await apiFetch(`/api/settings/mcp-approvals/${req.id}/deny`, { method: 'POST' });
+			appState.notify(`Denied ${req.client_name}`);
+			await loadSettings();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to deny MCP request', 'err');
+		} finally {
+			busyApprovalId = null;
+		}
+	}
+
+	async function quickSetupGeminiOAuth() {
+		quickSetupGeminiBusy = true;
+		try {
+			const res = await apiFetch<{
+				client?: { client_id: string; client_name: string };
+				client_id?: string;
+				client_secret?: string | null;
+			}>('/api/settings/oauth-clients', {
+				method: 'POST',
+				body: JSON.stringify({
+					client_name: 'Gemini App',
+					confidential: true,
+					redirect_uris: [
+						'https://oauth-redirect.googleusercontent.com/r/',
+						'https://oauth-redirect.googleusercontent.com/a/'
+					]
+				})
+			});
+			oneTimeClientCreds = {
+				client_id: res.client?.client_id ?? res.client_id ?? '',
+				client_name: res.client?.client_name ?? 'Gemini App',
+				client_secret: res.client_secret ?? null
+			};
+			appState.notify('Gemini OAuth 2.1 keys created — copy Client ID & Secret below');
+			await loadSettings();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to create Gemini client', 'err');
+		} finally {
+			quickSetupGeminiBusy = false;
 		}
 	}
 
@@ -485,14 +568,24 @@
 	</section>
 </div>
 
-<!-- Gemini App / Claude MCP OAuth 2.1 Clients -->
+<!-- Gemini App / Claude MCP OAuth 2.1 Clients & 1-Click Device Approvals -->
 <section class="card stack">
 	<div class="row-between">
 		<div>
-			<h3 class="card-title">Gemini App &amp; Claude MCP (OAuth 2.1)</h3>
-			<p class="card-subtitle">Connect Gemini App, Claude, or other MCP clients securely to your household ledger</p>
+			<h3 class="card-title">Gemini App &amp; Claude MCP (1-Click Approval + OAuth 2.1)</h3>
+			<p class="card-subtitle">
+				Clicking <strong>Approve</strong> on <code>/authorize</code> or <code>/mcp/approve</code> automatically activates the client and creates its scoped keys
+			</p>
 		</div>
 		<div class="row">
+			<button
+				type="button"
+				class="btn btn-primary btn-sm"
+				disabled={quickSetupGeminiBusy}
+				onclick={quickSetupGeminiOAuth}
+			>
+				{quickSetupGeminiBusy ? 'Creating…' : '✦ 1-Click Gemini OAuth Keys'}
+			</button>
 			<button
 				type="button"
 				class="btn btn-sm"
@@ -503,25 +596,72 @@
 					? 'Close Dynamic Registration'
 					: 'Open 15-Min Dynamic Registration'}
 			</button>
-			<button type="button" class="btn btn-primary btn-sm" onclick={() => (showOAuthModal = true)}>
-				+ Add OAuth Client
+			<button type="button" class="btn btn-sm" onclick={() => (showOAuthModal = true)}>
+				+ Custom OAuth Client
 			</button>
 		</div>
 	</div>
 
-	<div class="row-between secret-box">
-		<div>
-			<span class="dim" style="font-size: 11px; display: block;">MCP STREAMABLE HTTP ENDPOINT</span>
-			<span>{mcpUrl}</span>
+	<div class="grid-2" style="gap: 10px;">
+		<div class="row-between secret-box">
+			<div style="min-width: 0;">
+				<span class="dim" style="font-size: 11px; display: block;">MCP STREAMABLE HTTP ENDPOINT</span>
+				<span class="mono" style="font-size: 12.5px; word-break: break-all;">{mcpUrl}</span>
+			</div>
+			<button type="button" class="btn btn-xs" onclick={() => doCopy(mcpUrl, 'MCP URL')}>Copy</button>
 		</div>
-		<button type="button" class="btn btn-xs" onclick={() => doCopy(mcpUrl, 'MCP URL')}>Copy URL</button>
+		<div class="row-between secret-box">
+			<div style="min-width: 0;">
+				<span class="dim" style="font-size: 11px; display: block;">1-CLICK DEVICE APPROVAL PAGE (ZERO MANUAL KEYS)</span>
+				<a href="/mcp/approve" class="mono" style="font-size: 12.5px; word-break: break-all;">{approveUrl}</a>
+			</div>
+			<button type="button" class="btn btn-xs" onclick={() => doCopy(approveUrl, 'Approval URL')}>Copy</button>
+		</div>
 	</div>
+
+	{#if pendingDevices.length > 0}
+		<div class="banner banner-amber">
+			<div class="stack" style="width: 100%; gap: 8px;">
+				<strong>Pending 1-Click MCP Approvals ({pendingDevices.length})</strong>
+				{#each pendingDevices as req (req.id)}
+					<div class="row-between secret-box">
+						<div>
+							<strong>{req.client_name}</strong>
+							<span class="badge badge-sky mono" style="margin-left: 6px;">{req.user_code}</span>
+							<div class="dim" style="font-size: 12px; margin-top: 2px;">
+								Scopes: {req.requested_scopes.join(', ')} · Expires {fmtDateTime(req.expires_at)}
+							</div>
+						</div>
+						<div class="row" style="gap: 6px;">
+							<button
+								type="button"
+								class="btn btn-primary btn-xs"
+								disabled={busyApprovalId === req.id}
+								onclick={() => approveDeviceRequest(req)}
+							>
+								{busyApprovalId === req.id ? 'Creating Key…' : 'Approve & Create Key'}
+							</button>
+							<button
+								type="button"
+								class="btn btn-ghost btn-xs"
+								disabled={busyApprovalId === req.id}
+								onclick={() => denyDeviceRequest(req)}
+							>
+								Deny
+							</button>
+						</div>
+					</div>
+				{/each}
+			</div>
+		</div>
+	{/if}
 
 	{#if status.registration_window?.is_open}
 		<div class="banner banner-amber">
 			<span>
 				Dynamic Client Registration (`/register`) is temporarily OPEN until
 				<strong>{fmtDateTime(status.registration_window.expires_at)}</strong>.
+				Approving the client on the consent screen automatically activates it in 1 click.
 			</span>
 		</div>
 	{/if}
@@ -564,7 +704,9 @@
 	{/if}
 
 	{#if oauthClients.length === 0}
-		<div class="empty-state">No OAuth 2.1 MCP clients configured yet. Click <strong>+ Add OAuth Client</strong> for Gemini App.</div>
+		<div class="empty-state">
+			No OAuth 2.1 MCP clients configured yet. Click <strong>✦ 1-Click Gemini OAuth Keys</strong> above, or let any CLI/agent start a 1-click approval via <code>POST /mcp/device</code>.
+		</div>
 	{:else}
 		<div class="table-wrap">
 			<table>
@@ -597,14 +739,24 @@
 							<td class="muted num">{fmtDateTime(c.last_used_at)}</td>
 							<td class="right">
 								<div class="row" style="justify-content: flex-end; gap: 6px;">
+									{#if c.status === 'pending'}
+										<button
+											type="button"
+											class="btn btn-primary btn-xs"
+											onclick={() => toggleClientStatus(c)}
+										>
+											Approve
+										</button>
+									{:else}
+										<button type="button" class="btn btn-xs" onclick={() => toggleClientStatus(c)}>
+											{c.status === 'active' ? 'Disable' : 'Enable'}
+										</button>
+									{/if}
 									<button type="button" class="btn btn-xs" onclick={() => resetClientSecret(c)}>
 										Reset Secret
 									</button>
 									<button type="button" class="btn btn-xs" onclick={() => revokeClientTokens(c)}>
 										Revoke
-									</button>
-									<button type="button" class="btn btn-xs" onclick={() => toggleClientStatus(c)}>
-										{c.status === 'active' ? 'Disable' : 'Enable'}
 									</button>
 									<button type="button" class="btn btn-danger btn-xs" onclick={() => deleteClient(c)}>
 										Delete

@@ -52,8 +52,10 @@ async def get_integrations(
             )
             runs = serialize_rows(await cur.fetchall())
 
+    sf_connected = bool(sf_url) or any(r.get("provider") == "simplefin" and r.get("status") == "succeeded" for r in runs)
+
     return {
-        "simplefin_configured": bool(sf_url),
+        "simplefin_configured": sf_connected,
         "gemini_configured": bool(gemini_key),
         "gemini_model": gemini_model,
         "gemini_source": gemini_source,
@@ -117,7 +119,7 @@ async def claim_simplefin_token(
 
         sync_summary = None
         if body.sync_immediately:
-            sync_summary = await run_full_sync_cycle(conn, settings, lookback_days=90)
+            sync_summary = await run_full_sync_cycle(conn, settings, lookback_days=42)
 
     return {"ok": True, "simplefin_configured": True, "sync": sync_summary}
 
@@ -125,7 +127,7 @@ async def claim_simplefin_token(
 @router.post("/api/settings/simplefin/sync")
 @router.post("/api/sync/simplefin")
 async def trigger_simplefin_sync(
-    lookback_days: int = 60,
+    lookback_days: int = 42,
     user: UserContext = Depends(require_user),
     db: DatabasePools = Depends(get_db),
     settings: Settings = Depends(get_settings),

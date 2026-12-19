@@ -25,11 +25,13 @@ router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 class ChatMessageIn(BaseModel):
     role: str
-    text: str
+    text: str | None = None
+    content: str | None = None
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+    month: str | None = None
     history: list[ChatMessageIn] = Field(default_factory=list)
 
 
@@ -64,13 +66,17 @@ async def ai_chat(
                 detail="Gemini API key is not configured. Add it in Settings -> Gemini API Key.",
             )
         snapshot = await build_financial_context_snapshot(conn)
+        history_payload = [
+            {"role": m.role, "content": (m.content if m.content is not None else (m.text or ""))}
+            for m in body.history
+        ]
         try:
             result = await chat_financial_advisor(
                 conn,
                 api_key,
                 model,
                 body.message,
-                [{"role": m.role, "text": m.text} for m in body.history],
+                history_payload,
                 snapshot,
             )
         except GeminiError as exc:

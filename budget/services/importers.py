@@ -413,17 +413,18 @@ def _select_budget_sheet(sheet_names: list[str], requested: str | None) -> str:
                 return name
         raise ValueError(f"Worksheet {requested!r} not found. Available: {', '.join(sheet_names)}")
 
-    # Prefer BUDGET <latest_year>, then generic BUDGET, then latest monthly sheet
-    budget_candidates: list[tuple[int, str]] = []
+    # Prefer exact BUDGET <latest_year> / BUDGET baseline over scenario tabs (e.g. SLC BUDGET 2027)
+    budget_candidates: list[tuple[int, int, str]] = []
     for name in sheet_names:
         norm = name.strip().upper()
         if "BUDGET" in norm:
+            is_exact_baseline = 1 if re.fullmatch(r"BUDGET(?:\s+20\d{2})?", norm) else 0
             year_match = re.search(r"(20\d{2})", norm)
             year_score = int(year_match.group(1)) if year_match else 0
-            budget_candidates.append((year_score, name))
+            budget_candidates.append((is_exact_baseline, year_score, name))
     if budget_candidates:
-        budget_candidates.sort(key=lambda item: item[0], reverse=True)
-        return budget_candidates[0][1]
+        budget_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return budget_candidates[0][2]
 
     return sheet_names[-1]
 
@@ -525,7 +526,7 @@ def _parse_right_side_incomes_and_retirement(
     params: dict[str, Any] = {}
     seen_income_keys: set[tuple[str, str]] = set()
 
-    for row in grid:
+    for r_idx, row in enumerate(grid):
         if len(row) <= start_col:
             continue
         for c in range(start_col, len(row)):
@@ -533,6 +534,76 @@ def _parse_right_side_incomes_and_retirement(
             if not label_raw or _looks_like_decimal(label_raw):
                 continue
             label_l = label_raw.lower()
+
+            # Check for earner block: [EarnerName] | ["Pay Net"...] | [MonthlyTotal]
+            if c + 2 < len(row) and "pay net" in _cell_str(row[c + 1]).lower():
+                earner = label_raw.strip()
+                pay_vals: list[Decimal] = []
+                for sub_r in range(r_idx + 1, min(len(grid), r_idx + 5)):
+                    srow = grid[sub_r]
+                    if len(srow) > c + 1:
+                        idx_cell = _cell_str(srow[c])
+                        amt_cell = srow[c + 1]
+                        if re.fullmatch(r"[1-4](?:\.0)?", idx_cell) and isinstance(
+                            amt_cell, (int, float, Decimal)
+                        ):
+                            amt_d = to_decimal(amt_cell)
+                            if amt_d > Decimal("0"):
+                                pay_vals.append(q2(amt_d))
+                        elif idx_cell:
+                            break
+                if pay_vals:
+                    # Use first two regular paychecks average if semi-monthly
+                    reg = pay_vals[:2] if len(pay_vals) >= 2 else pay_vals
+                    per_check = q2(sum(reg, Decimal("0")) / Decimal(len(reg)))
+                    key = (earner, f"{earner} Paycheck")
+                    if key not in seen_income_keys:
+                        seen_income_keys.add(key)
+                        incomes.append(
+                            {
+                                "earner_name": earner,
+                                "source_name": f"{earner} Paycheck",
+                                "pay_cadence": "semi_monthly",
+                                "net_per_paycheck": per_check,
+                                "annual_bonus": Decimal("0.00"),
+                                "notes": "Imported from budget workbook",
+                            }
+                        )
+                continue
+
+            # Check for column-header values stored in the row directly below (e.g. J Bonus, E Bonus, Estimated Miles, Est PPG, Est MPG)
+            below_num: Decimal | None = None
+            if r_idx + 1 < len(grid) and c < len(grid[r_idx + 1]):
+                cand_below = grid[r_idx + 1][c]
+                if isinstance(cand_below, (int, float, Decimal)) and not isinstance(cand_below, bool):
+                    below_num = to_decimal(cand_below)
+
+            if below_num is not None:
+                if "bonus" in label_l and below_num > Decimal("0"):
+                    params["annual_bonuses"] = q2(params.get("annual_bonuses", Decimal("0")) + below_num)
+                    key = ("Household", label_raw)
+                    if key not in seen_income_keys:
+                        seen_income_keys.add(key)
+                        incomes.append(
+                            {
+                                "earner_name": "Household",
+                                "source_name": label_raw,
+                                "pay_cadence": "annual_bonus",
+                                "net_per_paycheck": Decimal("0.00"),
+                                "annual_bonus": q2(below_num),
+                                "notes": "Imported from budget workbook",
+                            }
+                        )
+                    continue
+                if "estimated miles" in label_l and below_num > Decimal("0"):
+                    params["gas_miles_per_month"] = q2(below_num)
+                    continue
+                if label_l in ("est ppg", "ppg") and below_num > Decimal("0"):
+                    params["gas_price_per_gallon"] = below_num.quantize(Decimal("0.001"))
+                    continue
+                if label_l in ("est mpg", "mpg") and below_num > Decimal("0"):
+                    params["gas_mpg"] = q2(below_num)
+                    continue
 
             # Look for a numeric value in the next 1-3 cells to the right
             val_num: Decimal | None = None
@@ -555,11 +626,12 @@ def _parse_right_side_incomes_and_retirement(
 
             # Retirement / 401(k) parameters
             if any(k in label_l for k in ("401k", "401(k)", "retirement")) and any(
-                k in label_l for k in ("balance", "current", "start")
+                k in label_l for k in ("balance", "current", "start", "value")
             ):
                 params["current_balance"] = q2(val_num)
-            elif any(k in label_l for k in ("401k", "401(k)", "retirement")) and any(
-                k in label_l for k in ("contrib", "deposit", "monthly", "paycheck")
+            elif label_l in ("monthly contribution", "401k monthly contribution") or (
+                any(k in label_l for k in ("401k", "401(k)", "retirement"))
+                and any(k in label_l for k in ("contrib", "deposit", "monthly", "paycheck"))
             ):
                 if "paycheck" in label_l or "period" in label_l:
                     params["contrib_per_period"] = q2(val_num)
@@ -571,11 +643,12 @@ def _parse_right_side_incomes_and_retirement(
                 params["safe_withdrawal_rate"] = (
                     val_num / Decimal("100") if val_num > Decimal("1") else val_num
                 )
-            elif "years" in label_l and any(
-                k in label_l for k in ("retire", "invest", "401", "grow", "horizon")
+            elif label_l == "years" or (
+                "years" in label_l and any(k in label_l for k in ("retire", "invest", "401", "grow", "horizon"))
             ):
-                params["years"] = int(val_num)
-            elif "periods" in label_l and "year" in label_l:
+                if 1 <= int(val_num) <= 60:
+                    params["years"] = int(val_num)
+            elif ("periods" in label_l or "payments" in label_l) and ("year" in label_l or "p/yr" in label_l):
                 params["periods_per_year"] = int(val_num)
             elif "miles" in label_l and ("month" in label_l or "gas" in label_l):
                 params["gas_miles_per_month"] = q2(val_num)
@@ -585,7 +658,9 @@ def _parse_right_side_incomes_and_retirement(
                 params["gas_price_per_gallon"] = val_num.quantize(Decimal("0.001"))
             elif "personal draw" in label_l or "allowance" in label_l:
                 params["personal_draws_monthly"] = q2(val_num)
-            elif any(k in label_l for k in ("monthly net income", "total monthly income", "net monthly")):
+            elif any(
+                k in label_l for k in ("income totals", "monthly net income", "total monthly income", "net monthly")
+            ):
                 params["monthly_net_income"] = q2(val_num)
             elif "bonus" in label_l and val_num > Decimal("0"):
                 params["annual_bonuses"] = q2(params.get("annual_bonuses", Decimal("0")) + val_num)

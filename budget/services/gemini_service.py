@@ -540,10 +540,21 @@ async def chat_financial_advisor(
         raw_role = str(msg.get("role") or "user").strip().lower()
         role = "model" if raw_role in ("assistant", "model") else "user"
         text = str(msg.get("content") or msg.get("text") or "").strip()
-        if text:
+        if not text:
+            continue
+        # Gemini generateContent requires contents to begin with a 'user' turn
+        if not contents and role != "user":
+            continue
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].append({"text": text})
+        else:
             contents.append({"role": role, "parts": [{"text": text}]})
 
-    contents.append({"role": "user", "parts": [{"text": user_message.strip()}]})
+    user_text = user_message.strip()
+    if contents and contents[-1]["role"] == "user":
+        contents[-1]["parts"].append({"text": user_text})
+    else:
+        contents.append({"role": "user", "parts": [{"text": user_text}]})
 
     reply_text, usage = await _call_gemini_generate(
         api_key=api_key,

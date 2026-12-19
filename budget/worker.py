@@ -12,7 +12,7 @@ from typing import Any
 
 from budget.config import Settings, load_settings
 from budget.db import DatabasePools
-from budget.services.gemini_service import decrypt_secret
+from budget.services.gemini_service import decrypt_secret, encrypt_secret
 from budget.services.reconciler import (
     apply_categorization_rules,
     auto_match_recurring_bills,
@@ -40,7 +40,21 @@ async def resolve_simplefin_url(conn: Any, settings: Settings) -> str:
         ).strip()
         if val:
             return val
-    return settings.simplefin_access_url.strip()
+    file_url = settings.simplefin_access_url.strip()
+    if file_url and settings.effective_secret_key:
+        # Mirror secret-file URL encrypted into ops.kv_settings so app status & Sync Now work seamlessly
+        enc = encrypt_secret(file_url, settings.effective_secret_key)
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO ops.kv_settings (key, value_encrypted, is_secret, updated_at)
+                VALUES ('simplefin_access_url', %s, TRUE, NOW())
+                ON CONFLICT (key) DO NOTHING
+                """,
+                (enc,),
+            )
+        await conn.commit()
+    return file_url
 
 
 async def run_reconciliation_pass(conn: Any, target_month: date | None = None) -> dict[str, Any]:
@@ -70,7 +84,7 @@ async def run_reconciliation_pass(conn: Any, target_month: date | None = None) -
     }
 
 
-async def run_full_sync_cycle(conn: Any, settings: Settings, *, lookback_days: int = 60) -> dict[str, Any]:
+async def run_full_sync_cycle(conn: Any, settings: Settings, *, lookback_days: int = 42) -> dict[str, Any]:
     """Run SimpleFIN sync (if configured) followed by full reconciliation."""
     access_url = await resolve_simplefin_url(conn, settings)
     sync_result: dict[str, Any] = {"skipped": True, "reason": "SimpleFIN not configured"}

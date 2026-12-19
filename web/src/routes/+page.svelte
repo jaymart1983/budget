@@ -50,6 +50,7 @@
 
 	$effect(() => {
 		const m = appState.month;
+		void appState.dataVersion;
 		void loadDashboard(m);
 	});
 

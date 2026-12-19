@@ -283,3 +283,137 @@ async def test_simplefin_and_gemini_mocked_clients() -> None:
         assert len(rec["items"]) == 2
         bill = await parse_bill_document("fake-key", "gemini-2.5-flash", b"T-Mobile bill", "text/plain", http_client=client)
         assert bill["provider_name"] == "T-Mobile"
+
+
+def test_mortgage_pmi_and_ltv_dropoff() -> None:
+    # 90% LTV ($450k loan on $500k home) with 0.60% annual PMI -> $225/mo, drops at 78% LTV ($390k)
+    res = calculate_mortgage_amortization(
+        principal=Decimal("450000"),
+        home_price=Decimal("500000"),
+        annual_interest_rate=Decimal("0.065"),
+        term_months=360,
+        monthly_escrow=Decimal("550"),
+        pmi_rate_annual=Decimal("0.006"),
+    )
+    assert res["ltv_pct"] == Decimal("90.00")
+    assert res["monthly_pmi"] == Decimal("225.00")
+    assert res["total_monthly_piti"] == res["monthly_pi"] + Decimal("550.00") + Decimal("225.00")
+    assert res["pmi_drop_month"] is not None and res["pmi_drop_month"] > 12
+    assert res["total_pmi_paid"] > Decimal("0")
+
+    # 80% LTV ($400k loan on $500k home) -> no PMI
+    no_pmi = calculate_mortgage_amortization(
+        principal=Decimal("400000"),
+        home_price=Decimal("500000"),
+        annual_interest_rate=Decimal("0.065"),
+        term_months=360,
+        pmi_rate_annual=Decimal("0.006"),
+    )
+    assert no_pmi["ltv_pct"] == Decimal("80.00")
+    assert no_pmi["monthly_pmi"] == Decimal("0.00")
+    assert no_pmi["total_pmi_paid"] == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_gemini_chat_function_calling_preserves_thought_signature() -> None:
+    from budget.services.gemini_service import chat_financial_advisor
+
+    class FakeCursor:
+        async def __aenter__(self) -> FakeCursor:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, sql: str, params: object = None) -> None:
+            self.last_sql = sql
+
+        async def fetchone(self) -> dict[str, object]:
+            return {
+                "id": 1,
+                "code": "WF-J",
+                "name": "Wells Fargo Joint Checking",
+                "account_type": "checking",
+                "is_active": True,
+            }
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.committed = 0
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        async def commit(self) -> None:
+            self.committed += 1
+
+        async def rollback(self) -> None:
+            return None
+
+    seen_requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(payload)
+        if len(seen_requests) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "update_account",
+                                            "args": {"account_id": 1, "name": "Wells Fargo Joint Checking", "code": "WF-J"},
+                                        },
+                                        "thoughtSignature": "sig-test-12345",
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "Renamed your account to Wells Fargo Joint Checking (WF-J)."}],
+                        }
+                    }
+                ]
+            },
+        )
+
+    conn = FakeConn()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await chat_financial_advisor(
+            conn,
+            "fake-key",
+            "gemini-3.5-flash",
+            "Rename account 1 to Wells Fargo Joint Checking with code WF-J",
+            [],
+            {"accounts": [{"id": 1, "code": "CHK1", "name": "Everyday Checking"}]},
+            current_page="/accounts",
+            budget_month="2026-12",
+            allow_actions=True,
+            http_client=client,
+        )
+
+    assert result["mutated"] is True
+    assert len(result["actions_taken"]) == 1
+    assert result["actions_taken"][0]["ok"] is True
+    assert conn.committed == 1
+    assert len(seen_requests) == 2
+    # Second request must preserve the thoughtSignature on the echoed model turn
+    second_contents = seen_requests[1]["contents"]
+    assert isinstance(second_contents, list)
+    assert second_contents[1]["parts"][0]["thoughtSignature"] == "sig-test-12345"
+    assert second_contents[2]["parts"][0]["functionResponse"]["name"] == "update_account"
+

@@ -214,6 +214,14 @@ async def list_bills(
         "annual_monthly_prorated": float(summary["annual_monthly_prorated"]),
         "by_account": acct_matrix,
         "account_matrix": acct_matrix,
+        "account_summary": acct_matrix,
+        "totals": {
+            "monthly_expected": float(summary["total_expected"]),
+            "monthly_paid": float(summary["total_paid"]),
+            "monthly_remaining": float(summary["total_remaining"]),
+            "annual_yearly_total": float(summary["annual_total"]),
+            "annual_monthly_prorated": float(summary["annual_monthly_prorated"]),
+        },
         "bill_statements": statements,
         "bill_creep_alerts": creep_alerts,
     }

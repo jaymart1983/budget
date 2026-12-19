@@ -503,7 +503,6 @@ async def sync_simplefin_to_db(
                         """
                         UPDATE fin.accounts
                         SET institution_id = COALESCE(%s, institution_id),
-                            name = %s,
                             currency = %s,
                             current_balance = %s,
                             available_balance = %s,
@@ -513,7 +512,6 @@ async def sync_simplefin_to_db(
                         """,
                         (
                             inst_id,
-                            acct["name"],
                             acct["currency"],
                             acct["balance"],
                             acct["available_balance"],
@@ -521,9 +519,11 @@ async def sync_simplefin_to_db(
                         ),
                     )
                 else:
+                    clean_name = re.sub(r"[\ufffd®™]+", "", str(acct["name"])).strip()
+                    clean_name = re.sub(r"\s{2,}", " ", clean_name) or str(acct["name"])
                     code = _make_account_code(
                         acct["institution_name"],
-                        acct["name"],
+                        clean_name,
                         acct["external_id"],
                     )
                     await cur.execute(
@@ -540,7 +540,7 @@ async def sync_simplefin_to_db(
                             inst_id,
                             acct["external_id"],
                             code,
-                            acct["name"],
+                            clean_name,
                             acct["account_type"],
                             acct["currency"],
                             acct["balance"],

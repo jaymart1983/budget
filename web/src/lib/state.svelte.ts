@@ -14,8 +14,15 @@ class AppState {
 	publicOrigin = $state('');
 	month = $state(currentMonthIso());
 	toasts = $state<ToastItem[]>([]);
+	dataVersion = $state(0);
+	geminiDockOpen = $state(true);
+	geminiMobileOpen = $state(false);
 
 	private nextToastId = 1;
+
+	bumpDataVersion() {
+		this.dataVersion += 1;
+	}
 
 	notify(message: string, kind: 'ok' | 'err' | 'info' = 'ok', durationMs = 3800) {
 		const id = this.nextToastId++;

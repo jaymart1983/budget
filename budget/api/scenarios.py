@@ -98,6 +98,9 @@ class MortgageCalcRequest(BaseModel):
     monthly_escrow: Decimal = Decimal("0")
     extra_monthly_principal: Decimal = Decimal("0")
     payments_made: int = 0
+    home_price: Decimal | None = None
+    monthly_pmi: Decimal = Decimal("0")
+    pmi_rate_annual: Decimal = Decimal("0")
 
 
 class DebtEntryIn(BaseModel):
@@ -437,6 +440,71 @@ async def calc_retirement(
     )
 
 
+_MORTGAGE_RATE_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
+_FREDDIE_MAC_PMMS_URL = "https://www.freddiemac.com/pmms/docs/PMMS_history.csv"
+
+
+@router.get("/api/calculators/mortgage-rates")
+async def get_current_mortgage_rates(
+    _user: UserContext = Depends(require_user),
+) -> dict[str, Any]:
+    """Fetch official weekly US average 30-Yr & 15-Yr Fixed rates from Freddie Mac PMMS (6h cache)."""
+    import csv
+    import io
+    import time
+
+    import httpx
+
+    now = time.monotonic()
+    if _MORTGAGE_RATE_CACHE["data"] is not None and (now - float(_MORTGAGE_RATE_CACHE["fetched_at"])) < 21600:
+        return _MORTGAGE_RATE_CACHE["data"]
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            resp = await client.get(_FREDDIE_MAC_PMMS_URL, headers={"User-Agent": "Mozilla/5.0"})
+            resp.raise_for_status()
+        lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            raise ValueError("Empty PMMS CSV")
+        # Parse last non-empty row with a valid 30-year rate
+        reader = csv.reader(io.StringIO("\n".join(lines[-20:])))
+        latest_date = ""
+        rate_30 = None
+        rate_15 = None
+        for row in reader:
+            if len(row) >= 4 and row[1].strip():
+                try:
+                    r30 = float(row[1].strip())
+                    r15 = float(row[3].strip()) if row[3].strip() else None
+                    latest_date = row[0].strip()
+                    rate_30 = r30
+                    rate_15 = r15
+                except ValueError:
+                    continue
+        if rate_30 is None:
+            raise ValueError("No valid PMMS rate found")
+        payload = {
+            "source": "Freddie Mac PMMS",
+            "as_of_date": latest_date,
+            "rate_30yr_pct": rate_30,
+            "rate_15yr_pct": rate_15,
+            "live": True,
+        }
+        _MORTGAGE_RATE_CACHE["fetched_at"] = now
+        _MORTGAGE_RATE_CACHE["data"] = payload
+        return payload
+    except Exception:  # noqa: BLE001
+        if _MORTGAGE_RATE_CACHE["data"] is not None:
+            return _MORTGAGE_RATE_CACHE["data"]
+        return {
+            "source": "Fallback estimate (Freddie Mac feed unavailable)",
+            "as_of_date": "",
+            "rate_30yr_pct": 6.85,
+            "rate_15yr_pct": 6.15,
+            "live": False,
+        }
+
+
 @router.post("/api/calculators/mortgage")
 async def calc_mortgage(
     body: MortgageCalcRequest,
@@ -450,6 +518,9 @@ async def calc_mortgage(
             monthly_escrow=body.monthly_escrow,
             extra_monthly_principal=body.extra_monthly_principal,
             payments_made=body.payments_made,
+            home_price=body.home_price,
+            monthly_pmi=body.monthly_pmi,
+            pmi_rate_annual=body.pmi_rate_annual,
         )
     )
 

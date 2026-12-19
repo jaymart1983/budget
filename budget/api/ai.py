@@ -32,6 +32,8 @@ class ChatMessageIn(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     month: str | None = None
+    current_page: str = Field(default="/", max_length=200)
+    allow_actions: bool = True
     history: list[ChatMessageIn] = Field(default_factory=list)
 
 
@@ -65,7 +67,7 @@ async def ai_chat(
                 status_code=400,
                 detail="Gemini API key is not configured. Add it in Settings -> Gemini API Key.",
             )
-        snapshot = await build_financial_context_snapshot(conn)
+        snapshot = await build_financial_context_snapshot(conn, budget_month=body.month)
         history_payload = [
             {"role": m.role, "content": (m.content if m.content is not None else (m.text or ""))}
             for m in body.history
@@ -78,6 +80,9 @@ async def ai_chat(
                 body.message,
                 history_payload,
                 snapshot,
+                current_page=body.current_page,
+                budget_month=body.month,
+                allow_actions=body.allow_actions,
             )
         except GeminiError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc

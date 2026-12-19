@@ -145,17 +145,27 @@ def _simulate_mortgage_remaining(
     start_date: date,
     max_months: int,
     collect_schedule_months: int = 0,
-) -> tuple[int, Decimal, list[dict[str, Any]]]:
-    """Simulate remaining mortgage payments until payoff."""
+    monthly_pmi: Decimal = ZERO,
+    pmi_drop_balance: Decimal | None = None,
+) -> tuple[int, Decimal, Decimal, int | None, list[dict[str, Any]]]:
+    """Simulate remaining mortgage payments until payoff, including automatic PMI termination."""
     balance = starting_balance
     total_interest = ZERO
+    total_pmi = ZERO
+    pmi_drop_month: int | None = None
     months = 0
     schedule: list[dict[str, Any]] = []
 
     while balance > ZERO and months < max_months:
         months += 1
+        pmi_this_month = ZERO
+        if monthly_pmi > ZERO:
+            if pmi_drop_balance is None or balance > pmi_drop_balance:
+                pmi_this_month = monthly_pmi
+            elif pmi_drop_month is None:
+                pmi_drop_month = months
+
         interest_paid = q2(balance * monthly_rate) if monthly_rate > ZERO else ZERO
-        # Standard P&I principal portion
         scheduled_principal = monthly_pi - interest_paid
         if scheduled_principal < ZERO:
             scheduled_principal = ZERO
@@ -174,6 +184,10 @@ def _simulate_mortgage_remaining(
         if balance < ZERO:
             balance = ZERO
         total_interest += interest_paid
+        total_pmi += pmi_this_month
+
+        if monthly_pmi > ZERO and pmi_drop_balance is not None and pmi_drop_month is None and balance <= pmi_drop_balance:
+            pmi_drop_month = months + 1
 
         if months <= collect_schedule_months:
             schedule.append(
@@ -182,15 +196,16 @@ def _simulate_mortgage_remaining(
                     "payment_date": _add_months(start_date, months).isoformat(),
                     "payment_pi": q2(payment_pi),
                     "escrow": q2(monthly_escrow),
+                    "pmi": q2(pmi_this_month),
                     "extra_principal": q2(extra_paid),
-                    "total_payment": q2(payment_pi + monthly_escrow + extra_paid),
+                    "total_payment": q2(payment_pi + monthly_escrow + pmi_this_month + extra_paid),
                     "principal_paid": q2(total_principal),
                     "interest_paid": interest_paid,
                     "ending_balance": balance,
                 }
             )
 
-    return months, q2(total_interest), schedule
+    return months, q2(total_interest), q2(total_pmi), pmi_drop_month, schedule
 
 
 def calculate_mortgage_amortization(
@@ -200,25 +215,45 @@ def calculate_mortgage_amortization(
     monthly_escrow: Decimal | int | float | str = ZERO,
     extra_monthly_principal: Decimal | int | float | str = ZERO,
     payments_made: int = 0,
+    home_price: Decimal | int | float | str | None = None,
+    monthly_pmi: Decimal | int | float | str = ZERO,
+    pmi_rate_annual: Decimal | int | float | str = ZERO,
 ) -> dict[str, Any]:
-    """Calculate mortgage P&I, PITI, current P/I split, extra-principal savings, and 24-month schedule."""
+    """Calculate mortgage P&I, Escrow, PMI (with 78% LTV auto-drop), extra-principal savings, and schedule."""
     orig_principal = max(ZERO, to_decimal(principal))
     ann_rate = max(ZERO, _normalize_rate(annual_interest_rate))
     term = max(1, int(term_months))
     escrow = max(ZERO, to_decimal(monthly_escrow))
     extra = max(ZERO, to_decimal(extra_monthly_principal))
     made = max(0, min(int(payments_made), term))
+    h_price = max(ZERO, to_decimal(home_price)) if home_price not in (None, "") else ZERO
+    explicit_pmi = max(ZERO, to_decimal(monthly_pmi))
+    pmi_rate = max(ZERO, _normalize_rate(pmi_rate_annual))
     today = date.today()
+
+    ltv_pct = q2((orig_principal / h_price) * Decimal("100")) if h_price > ZERO else ZERO
+    if explicit_pmi > ZERO:
+        eff_monthly_pmi = q2(explicit_pmi)
+    elif pmi_rate > ZERO and (h_price == ZERO or ltv_pct > Decimal("80")):
+        eff_monthly_pmi = q2((orig_principal * pmi_rate) / TWELVE)
+    else:
+        eff_monthly_pmi = ZERO
+    pmi_drop_balance = q2(h_price * Decimal("0.78")) if h_price > ZERO else None
 
     if orig_principal == ZERO:
         return {
             "principal": ZERO,
+            "home_price": q2(h_price),
+            "ltv_pct": ZERO,
             "annual_interest_rate": ann_rate,
             "term_months": term,
             "payments_made": made,
             "remaining_balance": ZERO,
             "monthly_pi": ZERO,
             "monthly_escrow": q2(escrow),
+            "monthly_pmi": ZERO,
+            "total_pmi_paid": ZERO,
+            "pmi_drop_month": None,
             "total_monthly_piti": q2(escrow),
             "extra_monthly_principal": q2(extra),
             "total_monthly_payment": q2(escrow),
@@ -242,7 +277,6 @@ def calculate_mortgage_amortization(
         factor = (ONE + monthly_rate) ** term
         monthly_pi = q2(orig_principal * (monthly_rate * factor) / (factor - ONE))
 
-    # Advance through payments already made on baseline schedule to determine current balance
     current_balance = orig_principal
     for _ in range(made):
         if current_balance <= ZERO:
@@ -258,8 +292,13 @@ def calculate_mortgage_amortization(
         current_interest = ZERO
         current_principal = ZERO
 
+    if pmi_drop_balance is not None and current_balance <= pmi_drop_balance:
+        active_pmi_now = ZERO
+    else:
+        active_pmi_now = eff_monthly_pmi
+
     max_sim_months = max(term - made + 12, 12)
-    baseline_months, baseline_interest, _ = _simulate_mortgage_remaining(
+    baseline_months, baseline_interest, _, _, _ = _simulate_mortgage_remaining(
         starting_balance=current_balance,
         monthly_rate=monthly_rate,
         monthly_pi=monthly_pi,
@@ -269,9 +308,11 @@ def calculate_mortgage_amortization(
         start_date=today,
         max_months=max_sim_months,
         collect_schedule_months=0,
+        monthly_pmi=eff_monthly_pmi,
+        pmi_drop_balance=pmi_drop_balance,
     )
 
-    accel_months, accel_interest, schedule_24 = _simulate_mortgage_remaining(
+    accel_months, accel_interest, total_pmi_paid, pmi_drop_month, schedule_24 = _simulate_mortgage_remaining(
         starting_balance=current_balance,
         monthly_rate=monthly_rate,
         monthly_pi=monthly_pi,
@@ -281,21 +322,28 @@ def calculate_mortgage_amortization(
         start_date=today,
         max_months=max_sim_months,
         collect_schedule_months=24,
+        monthly_pmi=eff_monthly_pmi,
+        pmi_drop_balance=pmi_drop_balance,
     )
 
     months_saved = max(0, baseline_months - accel_months)
     interest_saved = q2(max(ZERO, baseline_interest - accel_interest))
-    total_piti = q2(monthly_pi + escrow)
+    total_piti = q2(monthly_pi + escrow + active_pmi_now)
     total_monthly_payment = q2(total_piti + extra)
 
     return {
         "principal": q2(orig_principal),
+        "home_price": q2(h_price),
+        "ltv_pct": ltv_pct,
         "annual_interest_rate": ann_rate,
         "term_months": term,
         "payments_made": made,
         "remaining_balance": q2(current_balance),
         "monthly_pi": monthly_pi,
         "monthly_escrow": q2(escrow),
+        "monthly_pmi": active_pmi_now,
+        "total_pmi_paid": total_pmi_paid,
+        "pmi_drop_month": pmi_drop_month,
         "total_monthly_piti": total_piti,
         "extra_monthly_principal": q2(extra),
         "total_monthly_payment": total_monthly_payment,

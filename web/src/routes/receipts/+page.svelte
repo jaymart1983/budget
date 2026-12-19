@@ -119,6 +119,12 @@
 		return { totalSpent, avgUnit, minUnit, maxUnit, count: itemResults.length };
 	});
 
+	$effect(() => {
+		if (appState.dataVersion > 0) {
+			void loadReceipts();
+		}
+	});
+
 	onMount(() => {
 		void loadReceipts();
 	});

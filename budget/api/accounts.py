@@ -34,6 +34,7 @@ class AccountCreate(BaseModel):
 
 
 class AccountUpdate(BaseModel):
+    code: str | None = Field(default=None, min_length=1, max_length=40)
     name: str | None = None
     account_type: str | None = None
     current_balance: Decimal | None = None
@@ -204,6 +205,12 @@ async def update_account(
     updates = body.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
+    if "code" in updates:
+        updates["code"] = str(updates["code"]).strip().upper()
+    if "name" in updates:
+        updates["name"] = str(updates["name"]).strip()
+    if "account_type" in updates and "is_asset" not in updates:
+        updates["is_asset"] = updates["account_type"] not in LIABILITY_TYPES
 
     set_clauses = [f"{col} = %s" for col in updates]
     set_clauses.append("updated_at = NOW()")
@@ -211,13 +218,30 @@ async def update_account(
 
     async with db.connection() as conn:
         async with conn.cursor() as cur:
-            await cur.execute(
-                f"UPDATE fin.accounts SET {', '.join(set_clauses)} WHERE id = %s RETURNING *",  # noqa: S608
-                values,
-            )
+            try:
+                await cur.execute(
+                    f"UPDATE fin.accounts SET {', '.join(set_clauses)} WHERE id = %s RETURNING *",  # noqa: S608
+                    values,
+                )
+            except Exception as exc:
+                if "unique" in str(exc).lower() or "duplicate key" in str(exc).lower():
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Account short code '{updates.get('code')}' is already in use.",
+                    ) from exc
+                raise
             acct = await cur.fetchone()
             if not acct:
                 raise HTTPException(status_code=404, detail="Account not found")
+            if "code" in updates:
+                await cur.execute(
+                    "UPDATE fin.recurring_bills SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                    (updates["code"], account_id),
+                )
+                await cur.execute(
+                    "UPDATE fin.autopay_directory SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                    (updates["code"], account_id),
+                )
             if "current_balance" in updates:
                 await cur.execute(
                     """

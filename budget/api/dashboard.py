@@ -31,6 +31,7 @@ def _monthly_income_from_source(row: dict[str, Any]) -> Decimal:
 
 
 @router.get("")
+@router.get("/summary")
 async def get_dashboard(
     month: str | None = Query(default=None),
     _user: UserContext = Depends(require_user),

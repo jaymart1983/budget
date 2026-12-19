@@ -100,19 +100,22 @@
 	}
 
 	$effect(() => {
+		void appState.dataVersion;
 		void loadMeta();
 	});
 
 	$effect(() => {
-		// Re-run whenever global month or filters change
+		// Re-run whenever global month, filters, or Gemini mutations change
 		const _m = appState.month;
 		const _fm = filterMonth;
 		const _a = filterAccountId;
 		const _c = filterCategoryId;
+		const _v = appState.dataVersion;
 		void _m;
 		void _fm;
 		void _a;
 		void _c;
+		void _v;
 		void loadTransactions();
 	});
 

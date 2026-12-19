@@ -22,6 +22,19 @@
 	let editBalanceVal = $state('');
 	let savingBalance = $state(false);
 
+	// Edit / Rename account modal
+	let editModalAcc = $state<Account | null>(null);
+	let editCode = $state('');
+	let editName = $state('');
+	let editType = $state<Account['account_type']>('checking');
+	let editBal = $state('0');
+	let editLimit = $state('');
+	let editApr = $state('');
+	let editIncludeNw = $state(true);
+	let editNotes = $state('');
+	let savingEdit = $state(false);
+	let archivingAcc = $state(false);
+
 	// Add account modal
 	let showAddModal = $state(false);
 	let accCode = $state('');
@@ -107,6 +120,69 @@
 		}
 	}
 
+	function openEditAccount(acc: Account) {
+		editModalAcc = acc;
+		editCode = acc.code;
+		editName = acc.name;
+		editType = acc.account_type;
+		editBal = String(acc.current_balance);
+		editLimit = acc.credit_limit != null ? String(acc.credit_limit) : '';
+		editApr = acc.interest_rate != null ? String((Number(acc.interest_rate) * 100).toFixed(2)) : '';
+		editIncludeNw = acc.include_in_net_worth;
+		editNotes = acc.notes ?? '';
+	}
+
+	async function saveEditAccount(e: SubmitEvent) {
+		e.preventDefault();
+		if (!editModalAcc) return;
+		savingEdit = true;
+		try {
+			const payload: Record<string, unknown> = {
+				code: editCode.trim().toUpperCase(),
+				name: editName.trim(),
+				account_type: editType,
+				include_in_net_worth: editIncludeNw,
+				notes: editNotes.trim()
+			};
+			if (editBal !== '' && Number.isFinite(Number(editBal))) {
+				payload.current_balance = Number(editBal);
+			}
+			if (editLimit !== '' && Number.isFinite(Number(editLimit))) {
+				payload.credit_limit = Number(editLimit);
+			}
+			if (editApr !== '' && Number.isFinite(Number(editApr))) {
+				payload.interest_rate = Number(editApr) / 100;
+			}
+			await apiFetch(`/api/accounts/${editModalAcc.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify(payload)
+			});
+			appState.notify(`Saved "${editName.trim()}" (${editCode.trim().toUpperCase()})`);
+			editModalAcc = null;
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update account', 'err');
+		} finally {
+			savingEdit = false;
+		}
+	}
+
+	async function archiveEditAccount() {
+		if (!editModalAcc) return;
+		archivingAcc = true;
+		try {
+			const label = editModalAcc.name;
+			await apiFetch(`/api/accounts/${editModalAcc.id}`, { method: 'DELETE' });
+			appState.notify(`Archived "${label}"`);
+			editModalAcc = null;
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to archive account', 'err');
+		} finally {
+			archivingAcc = false;
+		}
+	}
+
 	async function createAccount(e: SubmitEvent) {
 		e.preventDefault();
 		savingAcc = true;
@@ -175,6 +251,13 @@
 		totalCreditLimit > 0 ? (totalCreditUsed / totalCreditLimit) * 100 : 0
 	);
 
+	$effect(() => {
+		const _v = appState.dataVersion;
+		if (_v > 0) {
+			void loadAccounts();
+		}
+	});
+
 	onMount(() => {
 		void loadAccounts();
 	});
@@ -183,7 +266,9 @@
 <div class="row-between">
 	<div>
 		<h2 style="margin: 0; font-size: 20px;">Accounts, Investments &amp; Net Worth</h2>
-		<p class="card-subtitle">Checking, savings, Fidelity investments, credit cards, mortgage &amp; student loans</p>
+		<p class="card-subtitle">
+			Click <strong>Rename / Edit</strong> on any account to set a friendly name or short code (e.g. WF-J, WF-CC) — custom names are preserved across SimpleFIN syncs
+		</p>
 	</div>
 	<div class="row">
 		<button type="button" class="btn btn-sm" disabled={syncing} onclick={syncSimpleFin}>
@@ -230,8 +315,8 @@
 	{#each [
 		{ title: 'Checking & Savings (Assets)', list: cashAccounts, isLiability: false },
 		{ title: 'Investments & Retirement (Fidelity / 401k / 529)', list: investmentAccounts, isLiability: false },
-		{ title: 'Credit Cards (Chase / Capital One)', list: creditCards, isLiability: true },
-		{ title: 'Mortgage & Student Loans (PennyMac / SoFi / Aidvantage)', list: loanAccounts, isLiability: true },
+		{ title: 'Credit Cards', list: creditCards, isLiability: true },
+		{ title: 'Mortgage & Student Loans (PennyMac / SoFi)', list: loanAccounts, isLiability: true },
 		...(otherAccounts.length ? [{ title: 'Other Accounts', list: otherAccounts, isLiability: false }] : [])
 	] as group (group.title)}
 		<section class="card">
@@ -264,11 +349,17 @@
 												{fmtPct(Number(acc.interest_rate) * 100, 2)} APR
 											</span>
 										{/if}
+										{#if !acc.include_in_net_worth}
+											<span class="badge">Excluded from NW</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px; margin-top: 3px;">
 										Last synced: {fmtDateTime(acc.last_synced_at)}
 										{#if acc.credit_limit}
 											· Limit <span class="num">{fmtMoney(acc.credit_limit, true)}</span>
+										{/if}
+										{#if acc.notes}
+											· {acc.notes}
 										{/if}
 									</div>
 								</div>
@@ -309,9 +400,16 @@
 										<button
 											type="button"
 											class="btn btn-xs"
+											onclick={() => openEditAccount(acc)}
+										>
+											Rename / Edit
+										</button>
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs"
 											onclick={() => startEditBalance(acc)}
 										>
-											Update Balance
+											Balance
 										</button>
 										{#if ['investment', 'retirement'].includes(acc.account_type)}
 											<button
@@ -362,6 +460,79 @@
 			{/if}
 		</section>
 	{/each}
+{/if}
+
+{#if editModalAcc}
+	<div class="modal-backdrop" role="dialog" aria-modal="true">
+		<form class="modal" onsubmit={saveEditAccount}>
+			<div class="modal-header">
+				<h3 class="modal-title">Rename &amp; Edit Account</h3>
+				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (editModalAcc = null)}>✕</button>
+			</div>
+			<div class="form-row">
+				<div class="field">
+					<label for="e-code">Short Code (used on Monthly Bills)</label>
+					<input id="e-code" type="text" required placeholder="e.g. WF-J, WF-CC" bind:value={editCode} />
+				</div>
+				<div class="field">
+					<label for="e-type">Account Type</label>
+					<select id="e-type" bind:value={editType}>
+						<option value="checking">Checking</option>
+						<option value="savings">Savings</option>
+						<option value="credit_card">Credit Card</option>
+						<option value="investment">Investment</option>
+						<option value="retirement">Retirement / 401(k)</option>
+						<option value="mortgage">Mortgage</option>
+						<option value="loan">Student / Personal / Auto Loan</option>
+						<option value="cash">Cash</option>
+						<option value="other">Other</option>
+					</select>
+				</div>
+			</div>
+			<div class="field">
+				<label for="e-name">Friendly Display Name</label>
+				<input id="e-name" type="text" required placeholder="e.g. Wells Fargo Joint Checking" bind:value={editName} />
+			</div>
+			<div class="form-row-3">
+				<div class="field">
+					<label for="e-bal">Current Balance ($)</label>
+					<input id="e-bal" type="number" step="0.01" bind:value={editBal} />
+				</div>
+				<div class="field">
+					<label for="e-lim">Credit Limit ($)</label>
+					<input id="e-lim" type="number" step="0.01" bind:value={editLimit} />
+				</div>
+				<div class="field">
+					<label for="e-apr">APR (%)</label>
+					<input id="e-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={editApr} />
+				</div>
+			</div>
+			<div class="field">
+				<label for="e-notes">Notes</label>
+				<input id="e-notes" type="text" bind:value={editNotes} />
+			</div>
+			<label class="row" style="gap: 8px; cursor: pointer; font-size: 13.5px;">
+				<input type="checkbox" bind:checked={editIncludeNw} style="width: auto;" />
+				<span>Include in Net Worth totals</span>
+			</label>
+			<div class="modal-footer" style="justify-content: space-between;">
+				<button
+					type="button"
+					class="btn btn-danger btn-sm"
+					disabled={archivingAcc || savingEdit}
+					onclick={archiveEditAccount}
+				>
+					{archivingAcc ? 'Archiving…' : 'Archive / Hide'}
+				</button>
+				<div class="row">
+					<button type="button" class="btn" onclick={() => (editModalAcc = null)}>Cancel</button>
+					<button type="submit" class="btn btn-primary" disabled={savingEdit}>
+						{savingEdit ? 'Saving…' : 'Save Changes'}
+					</button>
+				</div>
+			</div>
+		</form>
+	</div>
 {/if}
 
 {#if showAddModal}

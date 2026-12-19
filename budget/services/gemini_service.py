@@ -100,7 +100,7 @@ async def resolve_gemini_config(
                 elif k == "gemini_model" and val:
                     db_model = val
 
-    model = db_model or settings.gemini_model or "gemini-2.5-flash"
+    model = db_model or settings.gemini_model or "gemini-3.5-flash"
     if db_key:
         return (db_key, model, "db_kv")
     if settings.gemini_api_key:
@@ -116,7 +116,7 @@ def _strip_json_fences(text: str) -> str:
     return cleaned
 
 
-async def _call_gemini_generate(
+async def _call_gemini_raw(
     *,
     api_key: str,
     model: str,
@@ -124,11 +124,12 @@ async def _call_gemini_generate(
     system_instruction: str | None = None,
     response_mime_type: str | None = None,
     temperature: float = 0.2,
+    tools: list[dict[str, Any]] | None = None,
     http_client: httpx.AsyncClient | None = None,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     if not api_key:
         raise GeminiError("Gemini API key is not configured.")
-    clean_model = (model or "gemini-2.5-flash").strip().removeprefix("models/")
+    clean_model = (model or "gemini-3.5-flash").strip().removeprefix("models/")
     url = f"{GEMINI_API_BASE}/{clean_model}:generateContent"
 
     payload: dict[str, Any] = {
@@ -139,6 +140,8 @@ async def _call_gemini_generate(
         payload["generationConfig"]["responseMimeType"] = response_mime_type
     if system_instruction:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    if tools:
+        payload["tools"] = tools
 
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=90.0)
@@ -176,13 +179,40 @@ async def _call_gemini_generate(
         block_reason = (body.get("promptFeedback") or {}).get("blockReason")
         raise GeminiError(f"Gemini returned no candidates (blockReason={block_reason!r}).")
 
-    parts = (candidates[0].get("content") or {}).get("parts") or []
+    content = candidates[0].get("content")
+    if not isinstance(content, dict):
+        content = {"role": "model", "parts": []}
+    elif not content.get("role"):
+        content = {**content, "role": "model"}
+
+    usage = body.get("usageMetadata") if isinstance(body.get("usageMetadata"), dict) else {}
+    return content, usage
+
+
+async def _call_gemini_generate(
+    *,
+    api_key: str,
+    model: str,
+    contents: list[dict[str, Any]],
+    system_instruction: str | None = None,
+    response_mime_type: str | None = None,
+    temperature: float = 0.2,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[str, dict[str, Any]]:
+    content, usage = await _call_gemini_raw(
+        api_key=api_key,
+        model=model,
+        contents=contents,
+        system_instruction=system_instruction,
+        response_mime_type=response_mime_type,
+        temperature=temperature,
+        http_client=http_client,
+    )
+    parts = content.get("parts") or []
     text_chunks = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text") is not None]
     text_out = "\n".join(text_chunks).strip()
     if not text_out:
         raise GeminiError("Gemini returned an empty text response.")
-
-    usage = body.get("usageMetadata") if isinstance(body.get("usageMetadata"), dict) else {}
     return text_out, usage
 
 
@@ -384,13 +414,27 @@ async def parse_bill_document(
     }
 
 
-async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
+def _parse_month_start(month_str: str | None) -> date:
+    if month_str:
+        m = re.match(r"^(\d{4})-(\d{2})", month_str.strip())
+        if m:
+            year, mon = int(m.group(1)), int(m.group(2))
+            if 1 <= mon <= 12:
+                return date(year, mon, 1)
+    return date.today().replace(day=1)
+
+
+async def build_financial_context_snapshot(
+    conn: Any,
+    budget_month: str | None = None,
+) -> dict[str, Any]:
     """Build a compact, penny-accurate household financial snapshot from PostgreSQL."""
-    month_start = date.today().replace(day=1)
+    month_start = _parse_month_start(budget_month)
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            SELECT code, name, account_type, current_balance, is_asset, include_in_net_worth
+            SELECT id, code, name, account_type, current_balance, credit_limit, interest_rate,
+                   is_asset, include_in_net_worth
             FROM fin.accounts
             WHERE is_active = TRUE
             ORDER BY account_type, name
@@ -411,7 +455,8 @@ async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
 
         await cur.execute(
             """
-            SELECT b.name, b.cadence, COALESCE(o.expected_amount, b.expected_amount) AS expected_amount,
+            SELECT b.id, b.name, b.cadence, b.due_day,
+                   COALESCE(o.expected_amount, b.expected_amount) AS expected_amount,
                    o.actual_amount, COALESCE(o.is_paid, FALSE) AS is_paid, b.account_label
             FROM fin.recurring_bills b
             LEFT JOIN fin.recurring_bill_occurrences o
@@ -428,6 +473,16 @@ async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
 
         await cur.execute(
             """
+            SELECT id, name, group_name, kind, monthly_target, rollover_enabled
+            FROM fin.categories
+            WHERE is_active = TRUE
+            ORDER BY sort_order ASC, name ASC
+            """
+        )
+        categories = await cur.fetchall()
+
+        await cur.execute(
+            """
             SELECT COALESCE(c.name, 'Uncategorized') AS category_name,
                    SUM(ABS(t.amount)) AS spent
             FROM fin.transactions t
@@ -435,22 +490,23 @@ async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
             WHERE t.is_transfer = FALSE
               AND t.amount < 0
               AND t.posted_date >= %s
+              AND t.posted_date < (%s + INTERVAL '1 month')
             GROUP BY 1
             ORDER BY 2 DESC
             LIMIT 12
             """,
-            (month_start,),
+            (month_start, month_start),
         )
         top_categories = await cur.fetchall()
 
         await cur.execute(
             """
-            SELECT t.posted_date, t.amount, t.merchant_name, COALESCE(c.name, 'Uncategorized') AS category,
-                   a.code AS account_code
+            SELECT t.id, t.posted_date, t.amount, t.merchant_name,
+                   COALESCE(c.name, 'Uncategorized') AS category,
+                   a.code AS account_code, t.is_transfer
             FROM fin.transactions t
             JOIN fin.accounts a ON a.id = t.account_id
             LEFT JOIN fin.categories c ON c.id = t.category_id
-            WHERE t.is_transfer = FALSE
             ORDER BY t.posted_date DESC, t.id DESC
             LIMIT 25
             """
@@ -481,12 +537,12 @@ async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
 
         await cur.execute(
             """
-            SELECT name, is_baseline, monthly_net_income, annual_bonuses,
-                   retirement_current_balance, retirement_monthly_contrib,
-                   retirement_years, retirement_return_rate
+            SELECT id, name, is_baseline, monthly_net_income, annual_bonuses,
+                   personal_draws_monthly, retirement_current_balance,
+                   retirement_monthly_contrib, retirement_years, retirement_return_rate
             FROM fin.budget_scenarios
             ORDER BY is_baseline DESC, id ASC
-            LIMIT 5
+            LIMIT 8
             """
         )
         scenarios = await cur.fetchall()
@@ -500,13 +556,564 @@ async def build_financial_context_snapshot(conn: Any) -> dict[str, Any]:
             "net_worth": q2(assets - liabilities),
         },
         "accounts": accounts,
+        "recurring_bills": bills,
         "monthly_outgoing_summary": outgoing_summary,
+        "categories": categories,
         "top_categories_mtd": top_categories,
         "recent_transactions": recent_txs,
         "recent_receipt_items": recent_receipt_items,
         "active_alerts_and_insights": recent_insights,
         "scenarios": scenarios,
     }
+
+
+GEMINI_UI_TOOLS: list[dict[str, Any]] = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "update_account",
+                "description": (
+                    "Rename or edit an existing account in the household ledger (name, short code like WF-J or WF-CC, "
+                    "account_type, interest_rate APR, credit_limit, include_in_net_worth, notes, or archive via is_active=false). "
+                    "Automatically updates linked recurring bills' account_label when code changes."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "account_id": {"type": "INTEGER", "description": "Numeric ID of the account from the snapshot."},
+                        "current_code": {"type": "STRING", "description": "Existing short code if account_id is unknown."},
+                        "current_name": {"type": "STRING", "description": "Existing account name (partial match allowed) if account_id is unknown."},
+                        "name": {"type": "STRING", "description": "New human-friendly account name."},
+                        "code": {"type": "STRING", "description": "New short code (uppercase, e.g. WF-J, WF-CC, FID-401K)."},
+                        "account_type": {
+                            "type": "STRING",
+                            "enum": [
+                                "checking", "savings", "credit_card", "investment",
+                                "retirement", "mortgage", "loan", "cash", "other",
+                            ],
+                        },
+                        "interest_rate": {"type": "NUMBER", "description": "Annual interest rate (e.g. 6.25 for 6.25% or 0.0625)."},
+                        "credit_limit": {"type": "NUMBER", "description": "Credit limit in dollars."},
+                        "include_in_net_worth": {"type": "BOOLEAN"},
+                        "is_active": {"type": "BOOLEAN", "description": "Set false to archive/hide the account."},
+                        "notes": {"type": "STRING"},
+                    },
+                },
+            },
+            {
+                "name": "upsert_recurring_bill",
+                "description": "Create a new recurring monthly/annual bill or update an existing one by bill_id or name.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "bill_id": {"type": "INTEGER", "description": "Existing bill ID if updating."},
+                        "name": {"type": "STRING", "description": "Bill name (e.g. Sparklight Internet, Idaho Power)."},
+                        "expected_amount": {"type": "NUMBER", "description": "Expected amount per occurrence in dollars."},
+                        "cadence": {"type": "STRING", "enum": ["monthly", "annual", "quarterly", "semi_annual", "weekly"]},
+                        "due_day": {"type": "INTEGER", "description": "Day of month due (1-31)."},
+                        "account_label": {"type": "STRING", "description": "Account code that pays this bill (e.g. WF-J, WF-CC)."},
+                        "is_active": {"type": "BOOLEAN", "description": "Set false to deactivate/remove the bill."},
+                        "notes": {"type": "STRING"},
+                    },
+                    "required": ["name"],
+                },
+            },
+            {
+                "name": "set_bill_paid",
+                "description": "Mark a recurring bill as paid or unpaid for a given budget month (YYYY-MM).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "bill_id": {"type": "INTEGER", "description": "Recurring bill ID."},
+                        "bill_name": {"type": "STRING", "description": "Bill name if bill_id is unknown."},
+                        "month": {"type": "STRING", "description": "Budget month in YYYY-MM format (defaults to viewing month)."},
+                        "is_paid": {"type": "BOOLEAN", "description": "True to mark paid, false to mark unpaid."},
+                        "actual_amount": {"type": "NUMBER", "description": "Optional actual amount paid in dollars."},
+                    },
+                    "required": ["is_paid"],
+                },
+            },
+            {
+                "name": "update_transaction",
+                "description": "Update a transaction's category, merchant display name, transfer flag, or notes.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "transaction_id": {"type": "INTEGER", "description": "Transaction ID from the snapshot."},
+                        "category_name": {"type": "STRING", "description": "Target category name from fin.categories."},
+                        "merchant_name": {"type": "STRING", "description": "Cleaned merchant name."},
+                        "is_transfer": {"type": "BOOLEAN", "description": "True to exclude as internal transfer/card payment."},
+                        "notes": {"type": "STRING"},
+                    },
+                    "required": ["transaction_id"],
+                },
+            },
+            {
+                "name": "create_categorization_rule",
+                "description": (
+                    "Create an automatic categorization rule for matching merchants/descriptions and apply it "
+                    "immediately to uncategorized transactions."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Short descriptive rule name."},
+                        "match_pattern": {"type": "STRING", "description": "Case-insensitive regex or substring to match (e.g. 'COSTCO|WINCO')."},
+                        "category_name": {"type": "STRING", "description": "Category name to assign."},
+                        "match_field": {"type": "STRING", "enum": ["any", "merchant", "description"]},
+                        "set_merchant_name": {"type": "STRING", "description": "Optional clean merchant label to normalize to."},
+                        "mark_transfer": {"type": "BOOLEAN", "description": "True if matches should be flagged as transfers."},
+                    },
+                    "required": ["name", "match_pattern", "category_name"],
+                },
+            },
+            {
+                "name": "update_category_target",
+                "description": "Set or update the monthly spending target or rollover setting for a budget category.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "category_name": {"type": "STRING", "description": "Exact or partial category name."},
+                        "monthly_target": {"type": "NUMBER", "description": "Monthly budget target in dollars."},
+                        "rollover_enabled": {"type": "BOOLEAN", "description": "Enable/disable rollover for this category."},
+                    },
+                    "required": ["category_name"],
+                },
+            },
+            {
+                "name": "create_scenario",
+                "description": "Create a new What-If budget scenario, optionally cloning line items from an existing scenario.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Unique name for the new scenario."},
+                        "description": {"type": "STRING"},
+                        "clone_from_name": {"type": "STRING", "description": "Optional existing scenario name to copy line items and defaults from."},
+                        "monthly_net_income": {"type": "NUMBER"},
+                        "annual_bonuses": {"type": "NUMBER"},
+                        "personal_draws_monthly": {"type": "NUMBER"},
+                        "retirement_current_balance": {"type": "NUMBER"},
+                        "retirement_monthly_contrib": {"type": "NUMBER"},
+                        "retirement_years": {"type": "INTEGER"},
+                        "retirement_return_rate": {"type": "NUMBER", "description": "Annual return rate (e.g. 8 for 8% or 0.08)."},
+                    },
+                    "required": ["name"],
+                },
+            },
+        ]
+    }
+]
+
+VALID_ACCOUNT_TYPES = frozenset(
+    {"checking", "savings", "credit_card", "investment", "retirement", "mortgage", "loan", "cash", "other"}
+)
+LIABILITY_ACCOUNT_TYPES = frozenset({"credit_card", "mortgage", "loan"})
+VALID_BILL_CADENCES = frozenset({"monthly", "annual", "quarterly", "semi_annual", "weekly"})
+
+
+def _normalize_rate(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    dec = to_decimal(val)
+    if dec > Decimal("1"):
+        dec = dec / Decimal("100")
+    return dec.quantize(Decimal("0.0001"))
+
+
+async def _execute_gemini_tool(
+    conn: Any,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    default_month: date,
+) -> tuple[dict[str, Any], str]:
+    """Execute a validated Gemini UI write tool against PostgreSQL.
+
+    Returns ``(result_dict, human_summary)``. Never raises on DB errors (rolls back and returns ok=False).
+    """
+    try:
+        async with conn.cursor() as cur:
+            if tool_name == "update_account":
+                acct = None
+                if args.get("account_id") is not None:
+                    await cur.execute("SELECT * FROM fin.accounts WHERE id = %s", (int(args["account_id"]),))
+                    acct = await cur.fetchone()
+                if not acct and args.get("current_code"):
+                    await cur.execute(
+                        "SELECT * FROM fin.accounts WHERE UPPER(code) = UPPER(%s) LIMIT 1",
+                        (str(args["current_code"]).strip(),),
+                    )
+                    acct = await cur.fetchone()
+                if not acct and args.get("current_name"):
+                    await cur.execute(
+                        "SELECT * FROM fin.accounts WHERE name ILIKE %s ORDER BY is_active DESC, id ASC LIMIT 1",
+                        (f"%{str(args['current_name']).strip()}%",),
+                    )
+                    acct = await cur.fetchone()
+                if not acct:
+                    return {"ok": False, "error": "Account not found."}, "Account not found"
+
+                updates: dict[str, Any] = {}
+                if args.get("name"):
+                    updates["name"] = str(args["name"]).strip()[:120]
+                if args.get("code"):
+                    updates["code"] = str(args["code"]).strip().upper()[:40]
+                if args.get("account_type") in VALID_ACCOUNT_TYPES:
+                    updates["account_type"] = str(args["account_type"])
+                    updates["is_asset"] = updates["account_type"] not in LIABILITY_ACCOUNT_TYPES
+                if args.get("interest_rate") is not None:
+                    updates["interest_rate"] = _normalize_rate(args["interest_rate"])
+                if args.get("credit_limit") is not None:
+                    updates["credit_limit"] = q2(to_decimal(args["credit_limit"]))
+                if args.get("include_in_net_worth") is not None:
+                    updates["include_in_net_worth"] = bool(args["include_in_net_worth"])
+                if args.get("is_active") is not None:
+                    updates["is_active"] = bool(args["is_active"])
+                if args.get("notes") is not None:
+                    updates["notes"] = str(args["notes"]).strip()[:500]
+
+                if not updates:
+                    return {"ok": False, "error": "No valid account fields provided."}, "No account changes"
+
+                clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                await cur.execute(
+                    f"UPDATE fin.accounts SET {', '.join(clauses)} WHERE id = %s RETURNING id, code, name, account_type, is_active",  # noqa: S608
+                    [*updates.values(), int(acct["id"])],
+                )
+                updated = await cur.fetchone()
+                if "code" in updates:
+                    await cur.execute(
+                        "UPDATE fin.recurring_bills SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                        (updates["code"], int(acct["id"])),
+                    )
+                    await cur.execute(
+                        "UPDATE fin.autopay_directory SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                        (updates["code"], int(acct["id"])),
+                    )
+                await conn.commit()
+                summary = f"Updated account {updated['code']} ({updated['name']})"
+                if updates.get("is_active") is False:
+                    summary = f"Archived account {updated['code']} ({updated['name']})"
+                return {
+                    "ok": True,
+                    "account": {k: str(v) if isinstance(v, Decimal) else v for k, v in dict(updated).items()},
+                }, summary
+
+            if tool_name == "upsert_recurring_bill":
+                bill_name = str(args.get("name") or "").strip()[:140]
+                if not bill_name:
+                    return {"ok": False, "error": "Bill name is required."}, "Missing bill name"
+
+                existing = None
+                if args.get("bill_id") is not None:
+                    await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (int(args["bill_id"]),))
+                    existing = await cur.fetchone()
+                if not existing:
+                    await cur.execute(
+                        "SELECT * FROM fin.recurring_bills WHERE LOWER(name) = LOWER(%s) LIMIT 1",
+                        (bill_name,),
+                    )
+                    existing = await cur.fetchone()
+
+                acct_label = str(args.get("account_label") or (existing["account_label"] if existing else "")).strip().upper()
+                account_id = existing["account_id"] if existing else None
+                if acct_label:
+                    await cur.execute(
+                        "SELECT id FROM fin.accounts WHERE UPPER(code) = %s AND is_active = TRUE LIMIT 1",
+                        (acct_label,),
+                    )
+                    arow = await cur.fetchone()
+                    if arow:
+                        account_id = int(arow["id"])
+
+                raw_cadence = str(args.get("cadence") or (existing["cadence"] if existing else "monthly")).strip().lower()
+                cadence = raw_cadence if raw_cadence in VALID_BILL_CADENCES else "monthly"
+                due_day = args.get("due_day")
+                if due_day is not None:
+                    due_day = max(1, min(31, int(due_day)))
+                elif existing:
+                    due_day = existing["due_day"]
+
+                expected_amt = (
+                    q2(to_decimal(args["expected_amount"]))
+                    if args.get("expected_amount") is not None
+                    else (to_decimal(existing["expected_amount"]) if existing else Decimal("0.00"))
+                )
+                is_active = bool(args["is_active"]) if args.get("is_active") is not None else True
+                notes = str(args["notes"]).strip() if args.get("notes") is not None else (existing["notes"] if existing else "")
+
+                if existing:
+                    await cur.execute(
+                        """
+                        UPDATE fin.recurring_bills
+                        SET name = %s, cadence = %s, expected_amount = %s, due_day = %s,
+                            account_id = %s, account_label = %s, is_active = %s, notes = %s, updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING id, name, cadence, expected_amount, due_day, account_label, is_active
+                        """,
+                        (bill_name, cadence, expected_amt, due_day, account_id, acct_label, is_active, notes, int(existing["id"])),
+                    )
+                    row = await cur.fetchone()
+                    await conn.commit()
+                    summary = f"Updated bill {row['name']} (${q2(to_decimal(row['expected_amount']))}/{row['cadence']})"
+                else:
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.recurring_bills (
+                            name, cadence, expected_amount, due_day, account_id, account_label, is_active, notes
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id, name, cadence, expected_amount, due_day, account_label, is_active
+                        """,
+                        (bill_name, cadence, expected_amt, due_day, account_id, acct_label, is_active, notes),
+                    )
+                    row = await cur.fetchone()
+                    await conn.commit()
+                    summary = f"Added bill {row['name']} (${q2(to_decimal(row['expected_amount']))}/{row['cadence']})"
+                return {
+                    "ok": True,
+                    "bill": {k: str(v) if isinstance(v, Decimal) else v for k, v in dict(row).items()},
+                }, summary
+
+            if tool_name == "set_bill_paid":
+                bill = None
+                if args.get("bill_id") is not None:
+                    await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (int(args["bill_id"]),))
+                    bill = await cur.fetchone()
+                if not bill and args.get("bill_name"):
+                    await cur.execute(
+                        "SELECT * FROM fin.recurring_bills WHERE name ILIKE %s AND is_active = TRUE ORDER BY id ASC LIMIT 1",
+                        (f"%{str(args['bill_name']).strip()}%",),
+                    )
+                    bill = await cur.fetchone()
+                if not bill:
+                    return {"ok": False, "error": "Recurring bill not found."}, "Bill not found"
+
+                bmonth = _parse_month_start(args.get("month")) if args.get("month") else default_month
+                is_paid = bool(args.get("is_paid", True))
+                expected = q2(to_decimal(bill["expected_amount"]))
+                actual = (
+                    q2(to_decimal(args["actual_amount"]))
+                    if args.get("actual_amount") is not None
+                    else (expected if is_paid else None)
+                )
+                paid_date = date.today() if is_paid else None
+                await cur.execute(
+                    """
+                    INSERT INTO fin.recurring_bill_occurrences (
+                        recurring_bill_id, budget_month, expected_amount, actual_amount, is_paid, paid_date
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (recurring_bill_id, budget_month)
+                    DO UPDATE SET
+                        is_paid = EXCLUDED.is_paid,
+                        actual_amount = COALESCE(EXCLUDED.actual_amount, fin.recurring_bill_occurrences.actual_amount),
+                        paid_date = EXCLUDED.paid_date,
+                        updated_at = NOW()
+                    RETURNING recurring_bill_id, budget_month, expected_amount, actual_amount, is_paid
+                    """,
+                    (int(bill["id"]), bmonth, expected, actual, is_paid, paid_date),
+                )
+                occ = await cur.fetchone()
+                await conn.commit()
+                status_word = "paid" if is_paid else "unpaid"
+                summary = f"Marked {bill['name']} {status_word} for {bmonth.strftime('%Y-%m')}"
+                return {
+                    "ok": True,
+                    "bill_name": bill["name"],
+                    "month": bmonth.strftime("%Y-%m"),
+                    "is_paid": bool(occ["is_paid"]),
+                    "actual_amount": str(occ["actual_amount"]) if occ["actual_amount"] is not None else None,
+                }, summary
+
+            if tool_name == "update_transaction":
+                tx_id = int(args["transaction_id"])
+                updates = {}
+                if args.get("category_name"):
+                    cat_name = str(args["category_name"]).strip()
+                    await cur.execute(
+                        "SELECT id, name FROM fin.categories WHERE LOWER(name) = LOWER(%s) OR name ILIKE %s ORDER BY (LOWER(name) = LOWER(%s)) DESC LIMIT 1",
+                        (cat_name, f"%{cat_name}%", cat_name),
+                    )
+                    crow = await cur.fetchone()
+                    if not crow:
+                        return {"ok": False, "error": f"Category '{cat_name}' not found."}, f"Category '{cat_name}' not found"
+                    updates["category_id"] = int(crow["id"])
+                if args.get("merchant_name") is not None:
+                    updates["merchant_name"] = str(args["merchant_name"]).strip()[:140]
+                if args.get("is_transfer") is not None:
+                    updates["is_transfer"] = bool(args["is_transfer"])
+                if args.get("notes") is not None:
+                    updates["notes"] = str(args["notes"]).strip()[:500]
+                if not updates:
+                    return {"ok": False, "error": "No transaction fields provided."}, "No transaction changes"
+
+                clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                await cur.execute(
+                    f"UPDATE fin.transactions SET {', '.join(clauses)} WHERE id = %s RETURNING id, merchant_name, amount, is_transfer",  # noqa: S608
+                    [*updates.values(), tx_id],
+                )
+                tx = await cur.fetchone()
+                if not tx:
+                    return {"ok": False, "error": f"Transaction {tx_id} not found."}, f"Transaction #{tx_id} not found"
+                await conn.commit()
+                summary = f"Updated transaction #{tx['id']} ({tx['merchant_name']})"
+                return {
+                    "ok": True,
+                    "transaction": {k: str(v) if isinstance(v, Decimal) else v for k, v in dict(tx).items()},
+                }, summary
+
+            if tool_name == "create_categorization_rule":
+                from budget.services.reconciler import apply_categorization_rules
+
+                cat_name = str(args.get("category_name") or "").strip()
+                await cur.execute(
+                    "SELECT id, name FROM fin.categories WHERE LOWER(name) = LOWER(%s) OR name ILIKE %s ORDER BY (LOWER(name) = LOWER(%s)) DESC LIMIT 1",
+                    (cat_name, f"%{cat_name}%", cat_name),
+                )
+                crow = await cur.fetchone()
+                if not crow:
+                    return {"ok": False, "error": f"Category '{cat_name}' not found."}, f"Category '{cat_name}' not found"
+
+                match_field = str(args.get("match_field") or "any").strip().lower()
+                if match_field not in ("any", "merchant", "description"):
+                    match_field = "any"
+                rule_name = str(args.get("name") or "").strip()[:120]
+                pattern = str(args.get("match_pattern") or "").strip()[:200]
+                if not rule_name or not pattern:
+                    return {"ok": False, "error": "Rule name and match_pattern are required."}, "Missing rule fields"
+
+                await cur.execute(
+                    """
+                    INSERT INTO fin.categorization_rules (
+                        name, match_pattern, match_field, category_id, set_merchant_name, mark_transfer, priority
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, 50)
+                    RETURNING id, name, match_pattern
+                    """,
+                    (
+                        rule_name,
+                        pattern,
+                        match_field,
+                        int(crow["id"]),
+                        str(args["set_merchant_name"]).strip()[:120] if args.get("set_merchant_name") else None,
+                        bool(args.get("mark_transfer", False)),
+                    ),
+                )
+                rule = await cur.fetchone()
+                applied_count = await apply_categorization_rules(conn)
+                await conn.commit()
+                summary = f"Created rule '{rule['name']}' → {crow['name']} ({applied_count} txns updated)"
+                return {
+                    "ok": True,
+                    "rule_id": int(rule["id"]),
+                    "category_name": crow["name"],
+                    "transactions_updated": int(applied_count),
+                }, summary
+
+            if tool_name == "update_category_target":
+                cat_name = str(args.get("category_name") or "").strip()
+                await cur.execute(
+                    "SELECT id, name FROM fin.categories WHERE LOWER(name) = LOWER(%s) OR name ILIKE %s ORDER BY (LOWER(name) = LOWER(%s)) DESC LIMIT 1",
+                    (cat_name, f"%{cat_name}%", cat_name),
+                )
+                crow = await cur.fetchone()
+                if not crow:
+                    return {"ok": False, "error": f"Category '{cat_name}' not found."}, f"Category '{cat_name}' not found"
+
+                updates = {}
+                if args.get("monthly_target") is not None:
+                    updates["monthly_target"] = q2(to_decimal(args["monthly_target"]))
+                if args.get("rollover_enabled") is not None:
+                    updates["rollover_enabled"] = bool(args["rollover_enabled"])
+                if not updates:
+                    return {"ok": False, "error": "Specify monthly_target or rollover_enabled."}, "No category changes"
+
+                clauses = [f"{col} = %s" for col in updates]
+                await cur.execute(
+                    f"UPDATE fin.categories SET {', '.join(clauses)} WHERE id = %s RETURNING id, name, monthly_target, rollover_enabled",  # noqa: S608
+                    [*updates.values(), int(crow["id"])],
+                )
+                updated = await cur.fetchone()
+                await conn.commit()
+                summary = f"Set {updated['name']} target to ${q2(to_decimal(updated['monthly_target']))}/mo"
+                return {
+                    "ok": True,
+                    "category": {k: str(v) if isinstance(v, Decimal) else v for k, v in dict(updated).items()},
+                }, summary
+
+            if tool_name == "create_scenario":
+                sc_name = str(args.get("name") or "").strip()[:120]
+                if not sc_name:
+                    return {"ok": False, "error": "Scenario name is required."}, "Missing scenario name"
+
+                src = None
+                if args.get("clone_from_name"):
+                    await cur.execute(
+                        "SELECT * FROM fin.budget_scenarios WHERE name ILIKE %s ORDER BY is_baseline DESC LIMIT 1",
+                        (f"%{str(args['clone_from_name']).strip()}%",),
+                    )
+                    src = await cur.fetchone()
+
+                def _pick(key: str, default: Any) -> Any:
+                    if args.get(key) is not None:
+                        return args[key]
+                    if src is not None and src.get(key) is not None:
+                        return src[key]
+                    return default
+
+                ret_rate = (
+                    _normalize_rate(args["retirement_return_rate"])
+                    if args.get("retirement_return_rate") is not None
+                    else (to_decimal(src["retirement_return_rate"]) if src else Decimal("0.0800"))
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO fin.budget_scenarios (
+                        name, description, is_baseline, monthly_net_income, annual_bonuses,
+                        personal_draws_monthly, retirement_current_balance, retirement_monthly_contrib,
+                        retirement_years, retirement_return_rate
+                    )
+                    VALUES (%s, %s, FALSE, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id, name, monthly_net_income
+                    """,
+                    (
+                        sc_name,
+                        str(_pick("description", "")).strip(),
+                        q2(to_decimal(_pick("monthly_net_income", 0))),
+                        q2(to_decimal(_pick("annual_bonuses", 0))),
+                        q2(to_decimal(_pick("personal_draws_monthly", 0))),
+                        q2(to_decimal(_pick("retirement_current_balance", 0))),
+                        q2(to_decimal(_pick("retirement_monthly_contrib", 0))),
+                        int(_pick("retirement_years", 20)),
+                        ret_rate,
+                    ),
+                )
+                created = await cur.fetchone()
+                if src:
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.scenario_items (scenario_id, name, cadence, amount, account_label, category_name, notes)
+                        SELECT %s, name, cadence, amount, account_label, category_name, notes
+                        FROM fin.scenario_items
+                        WHERE scenario_id = %s
+                        """,
+                        (int(created["id"]), int(src["id"])),
+                    )
+                await conn.commit()
+                summary = f"Created scenario '{created['name']}'"
+                return {
+                    "ok": True,
+                    "scenario": {k: str(v) if isinstance(v, Decimal) else v for k, v in dict(created).items()},
+                }, summary
+
+        return {"ok": False, "error": f"Unknown tool: {tool_name}"}, f"Unknown tool {tool_name}"
+    except Exception as exc:  # noqa: BLE001
+        try:
+            await conn.rollback()
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}, f"{tool_name} failed: {exc}"
+        return {"ok": False, "error": str(exc)}, f"{tool_name} failed: {exc}"
 
 
 async def chat_financial_advisor(
@@ -516,20 +1123,41 @@ async def chat_financial_advisor(
     user_message: str,
     history: list[dict[str, Any]],
     context_snapshot: dict[str, Any],
+    *,
+    current_page: str = "/",
+    budget_month: str | None = None,
+    allow_actions: bool = True,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Answer household financial questions accurately to the penny using live ledger context."""
+    """Answer household financial questions accurately to the penny and execute user-requested UI updates."""
     snapshot = context_snapshot
     if not snapshot and conn is not None:
-        snapshot = await build_financial_context_snapshot(conn)
+        snapshot = await build_financial_context_snapshot(conn, budget_month=budget_month)
 
+    default_month = _parse_month_start(budget_month or (snapshot.get("budget_month") if isinstance(snapshot, dict) else None))
     snapshot_json = json.dumps(snapshot, default=str, separators=(",", ":"))
+    tools_enabled = bool(allow_actions and conn is not None)
+
+    action_instructions = (
+        "\n\nACTION CAPABILITIES:\n"
+        "You have live write tools to update the app directly when the user asks you to make changes "
+        "(rename/edit/archive accounts, add/edit recurring bills, mark bills paid/unpaid, recategorize "
+        "transactions, create categorization rules, change category monthly targets, or create What-If scenarios). "
+        "Only call a write tool when the user asks or clearly confirms a change — never mutate data for pure "
+        "questions or analysis. After calling tool(s), clearly summarize the exact change(s) you made."
+        if tools_enabled
+        else ""
+    )
+
     system_prompt = (
-        "You are a sharp, trustworthy Household CFO and personal finance advisor for this family. "
-        "Base every dollar figure strictly on the live financial snapshot JSON provided below — never "
-        "invent balances, bills, or transactions. Be concise, penny-accurate, and proactive with "
-        "concrete savings opportunities (bill creep, subscription bloat, debt payoff acceleration, "
-        "account cash-flow coverage, and receipt unit-price trends). Format dollar amounts clearly.\n\n"
+        "You are a sharp, trustworthy Household CFO and personal finance advisor embedded directly in this family's "
+        "budget app. Base every dollar figure strictly on the live financial snapshot JSON provided below — never "
+        "invent balances, bills, or transactions. Be concise, penny-accurate, and proactive with concrete savings "
+        "opportunities (bill creep, subscription bloat, debt payoff acceleration, account cash-flow coverage, and "
+        "receipt unit-price trends). Format dollar amounts clearly.\n"
+        f"CURRENT_UI_PAGE: {current_page or '/'}\n"
+        f"SELECTED_BUDGET_MONTH: {default_month.strftime('%Y-%m')}"
+        f"{action_instructions}\n\n"
         f"LIVE_FINANCIAL_SNAPSHOT_JSON:\n{snapshot_json}"
     )
 
@@ -556,18 +1184,61 @@ async def chat_financial_advisor(
     else:
         contents.append({"role": "user", "parts": [{"text": user_text}]})
 
-    reply_text, usage = await _call_gemini_generate(
-        api_key=api_key,
-        model=model,
-        contents=contents,
-        system_instruction=system_prompt,
-        temperature=0.3,
-        http_client=http_client,
-    )
+    actions_taken: list[dict[str, Any]] = []
+    last_usage: dict[str, Any] = {}
+    reply_text = ""
+
+    max_rounds = 5 if tools_enabled else 1
+    for _round in range(max_rounds):
+        model_content, usage = await _call_gemini_raw(
+            api_key=api_key,
+            model=model,
+            contents=contents,
+            system_instruction=system_prompt,
+            temperature=0.25,
+            tools=GEMINI_UI_TOOLS if tools_enabled else None,
+            http_client=http_client,
+        )
+        last_usage = usage
+        parts = model_content.get("parts") or []
+        fn_calls = [p["functionCall"] for p in parts if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)]
+
+        if fn_calls and tools_enabled and conn is not None:
+            # Preserve exact model turn (including any Gemini 3.x thoughtSignature)
+            contents.append(model_content)
+            response_parts: list[dict[str, Any]] = []
+            for call in fn_calls:
+                fname = str(call.get("name") or "")
+                fargs = call.get("args") if isinstance(call.get("args"), dict) else {}
+                res_dict, summary = await _execute_gemini_tool(conn, fname, fargs, default_month=default_month)
+                actions_taken.append({"tool": fname, "summary": summary, "ok": bool(res_dict.get("ok"))})
+                response_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": fname,
+                            "response": res_dict,
+                        }
+                    }
+                )
+            contents.append({"role": "user", "parts": response_parts})
+            continue
+
+        text_chunks = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text") is not None]
+        reply_text = "\n".join(text_chunks).strip()
+        break
+
+    if not reply_text:
+        if actions_taken:
+            reply_text = "Done! " + "; ".join(a["summary"] for a in actions_taken) + "."
+        else:
+            raise GeminiError("Gemini returned an empty text response.")
+
     return {
         "reply": reply_text,
         "model": model,
-        "usage": usage,
+        "usage": last_usage,
+        "actions_taken": actions_taken,
+        "mutated": any(a["ok"] for a in actions_taken),
     }
 
 

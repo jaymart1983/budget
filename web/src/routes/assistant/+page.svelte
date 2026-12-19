@@ -3,11 +3,18 @@
 	import { apiFetch, ApiError, fmtDateTime, fmtMoney, type AiInsight } from '$lib/api';
 	import { appState } from '$lib/state.svelte';
 
+	interface ActionLog {
+		tool: string;
+		summary: string;
+		ok: boolean;
+	}
+
 	interface ChatMessage {
 		id: number;
 		role: 'user' | 'assistant';
 		content: string;
 		timestamp: string;
+		actions?: ActionLog[];
 	}
 
 	const quickPrompts = [
@@ -23,7 +30,7 @@
 			id: 1,
 			role: 'assistant',
 			content:
-				'Hi! I have read-only context on your live balances, monthly bills, categorized transactions, receipt line items, and scenarios. Ask anything or tap a quick prompt below.',
+				'Hi! I have live context on your balances, monthly bills, categorized transactions, receipt line items, and scenarios — and I can also rename accounts, update bills, recategorize transactions, create rules, or spin up scenarios on command.',
 			timestamp: new Date().toISOString()
 		}
 	]);
@@ -62,22 +69,38 @@
 		];
 		sending = true;
 		try {
-			const res = await apiFetch<{ reply?: string; message?: string; response?: string }>(
-				'/api/ai/chat',
-				{
-					method: 'POST',
-					body: JSON.stringify({
-						message: content,
-						month: appState.month,
-						history
-					})
-				}
-			);
+			const res = await apiFetch<{
+				reply?: string;
+				message?: string;
+				response?: string;
+				actions_taken?: ActionLog[];
+				mutated?: boolean;
+			}>('/api/ai/chat', {
+				method: 'POST',
+				body: JSON.stringify({
+					message: content,
+					month: appState.month,
+					current_page: '/assistant',
+					allow_actions: true,
+					history
+				})
+			});
 			const reply = res.reply ?? res.message ?? res.response ?? 'No response returned.';
+			const actions = Array.isArray(res.actions_taken) ? res.actions_taken : [];
 			messages = [
 				...messages,
-				{ id: nextMsgId++, role: 'assistant', content: reply, timestamp: new Date().toISOString() }
+				{
+					id: nextMsgId++,
+					role: 'assistant',
+					content: reply,
+					timestamp: new Date().toISOString(),
+					actions
+				}
 			];
+			if (res.mutated) {
+				appState.bumpDataVersion();
+				appState.notify('Gemini applied your requested updates');
+			}
 		} catch (err) {
 			const msg =
 				err instanceof ApiError
@@ -201,6 +224,15 @@
 							<p>{line || '\u00A0'}</p>
 						{/each}
 					</div>
+					{#if msg.actions && msg.actions.length > 0}
+						<div class="row" style="gap: 6px; margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--border);">
+							{#each msg.actions as act, idx (idx)}
+								<span class="badge" class:badge-green={act.ok} class:badge-red={!act.ok}>
+									{act.ok ? '✓' : '✕'} {act.summary}
+								</span>
+							{/each}
+						</div>
+					{/if}
 				</div>
 			{/each}
 			{#if sending}

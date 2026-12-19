@@ -5,6 +5,7 @@
 	import { goto } from '$app/navigation';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
 	import { appState } from '$lib/state.svelte';
+	import GeminiDock from '$lib/components/GeminiDock.svelte';
 
 	let { children } = $props();
 	let moreOpen = $state(false);
@@ -32,11 +33,21 @@
 	const secondaryMobileItems = navItems.filter((item) => !primaryMobileHrefs.includes(item.href));
 
 	let isLoginPage = $derived($page.url.pathname.startsWith('/login'));
+	let isAssistantPage = $derived($page.url.pathname.startsWith('/assistant'));
+	let showGeminiDock = $derived(!isLoginPage && !isAssistantPage);
 	let currentTitle = $derived.by(() => {
 		const path = $page.url.pathname;
 		const hit = navItems.find((n) => (n.href === '/' ? path === '/' : path.startsWith(n.href)));
 		return hit?.label ?? 'Household Budget';
 	});
+
+	function toggleGemini() {
+		if (typeof window !== 'undefined' && window.innerWidth <= 1180) {
+			appState.geminiMobileOpen = !appState.geminiMobileOpen;
+		} else {
+			appState.geminiDockOpen = !appState.geminiDockOpen;
+		}
+	}
 
 	function isActive(href: string): boolean {
 		const path = $page.url.pathname;
@@ -154,7 +165,7 @@
 			</div>
 		</aside>
 
-		<div class="main-wrap">
+		<div class="main-wrap" class:with-gemini-dock={showGeminiDock && appState.geminiDockOpen}>
 			<header class="topbar">
 				<div class="topbar-left">
 					<h1 class="topbar-title">{currentTitle}</h1>
@@ -182,6 +193,17 @@
 						</button>
 					</div>
 					<a class="btn btn-primary btn-sm" href="/receipts?capture=1">+ Receipt</a>
+					{#if showGeminiDock}
+						<button
+							type="button"
+							class="btn btn-sm"
+							class:btn-gemini-active={appState.geminiDockOpen}
+							title="Toggle Gemini Coach side panel"
+							onclick={toggleGemini}
+						>
+							✦ Gemini
+						</button>
+					{/if}
 				</div>
 			</header>
 
@@ -189,6 +211,10 @@
 				{@render children()}
 			</main>
 		</div>
+
+		{#if showGeminiDock}
+			<GeminiDock />
+		{/if}
 
 		<nav class="bottom-nav" aria-label="Mobile Navigation">
 			{#each navItems.filter((i) => primaryMobileHrefs.includes(i.href)) as item (item.href)}

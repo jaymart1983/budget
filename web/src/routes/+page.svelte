@@ -198,15 +198,15 @@
 		{/if}
 	</section>
 
-	<!-- Gemini AI Insights Strip -->
+	<!-- MCP Insights Strip (populated by Gemini via 1-Click MCP) -->
 	{#if summary.insights.length > 0}
 		<section class="card">
 			<div class="card-header">
 				<div>
-					<h3 class="card-title">Gemini AI Insights</h3>
-					<p class="card-subtitle">Latest savings opportunities, bill creep alerts &amp; spending anomalies</p>
+					<h3 class="card-title">AI Insights (via MCP)</h3>
+					<p class="card-subtitle">Savings opportunities, bill creep alerts &amp; spending anomalies logged by Gemini over MCP</p>
 				</div>
-				<a class="btn btn-primary btn-sm" href="/assistant">Ask Gemini →</a>
+				<a class="btn btn-sm" href="/settings">MCP Settings →</a>
 			</div>
 
 			<div class="grid-3">
@@ -231,7 +231,7 @@
 						<h4 style="margin: 6px 0 4px; font-size: 14px;">{insight.title}</h4>
 						<p class="muted" style="margin: 0; font-size: 13px; flex: 1;">{insight.body}</p>
 						<div class="row-between" style="margin-top: 10px;">
-							<a href="/assistant" style="font-size: 12.5px; font-weight: 600;">Discuss with Gemini</a>
+							<span class="dim" style="font-size: 11.5px;">Logged via MCP</span>
 							<button
 								type="button"
 								class="btn btn-ghost btn-xs"
@@ -244,14 +244,6 @@
 				{/each}
 			</div>
 		</section>
-	{:else}
-		<div class="banner banner-sky">
-			<div>
-				<strong>Gemini Financial Coach is ready.</strong>
-				<span class="muted"> Ask where your money went or generate a fresh savings &amp; bill-creep review.</span>
-			</div>
-			<a class="btn btn-primary btn-sm" href="/assistant">Ask Gemini</a>
-		</div>
 	{/if}
 
 	<div class="grid-2">

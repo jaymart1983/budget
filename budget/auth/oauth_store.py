@@ -1080,7 +1080,7 @@ async def approve_mcp_device_request(
 
     Returns ``(device_req, pat_meta, raw_token, error_msg)``.
     """
-    from budget.services.gemini_service import encrypt_secret
+    from budget.services.crypto import encrypt_secret
 
     cur = await conn.execute(
         """
@@ -1158,7 +1158,7 @@ async def poll_mcp_device_token(
     raw_device_code: str,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Poll for the minted MCP Bearer token once the user clicks Approve (one-time delivery)."""
-    from budget.services.gemini_service import decrypt_secret
+    from budget.services.crypto import decrypt_secret
 
     if not raw_device_code or not raw_device_code.startswith(MCP_DEVICE_CODE_PREFIX) or len(raw_device_code) > 256:
         return None, "invalid_grant"

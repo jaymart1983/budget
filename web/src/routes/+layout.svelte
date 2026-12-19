@@ -5,7 +5,6 @@
 	import { goto } from '$app/navigation';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
 	import { appState } from '$lib/state.svelte';
-	import GeminiDock from '$lib/components/GeminiDock.svelte';
 
 	let { children } = $props();
 	let moreOpen = $state(false);
@@ -22,32 +21,21 @@
 		{ href: '/', label: 'Overview', shortLabel: 'Overview', icon: 'home' },
 		{ href: '/bills', label: 'Monthly Bills', shortLabel: 'Bills', icon: 'calendar' },
 		{ href: '/transactions', label: 'Ledger', shortLabel: 'Ledger', icon: 'list' },
-		{ href: '/receipts', label: 'Receipts', shortLabel: 'Receipts', icon: 'receipt' },
 		{ href: '/accounts', label: 'Accounts', shortLabel: 'Accounts', icon: 'bank' },
 		{ href: '/scenarios', label: 'Scenarios', shortLabel: 'Scenarios', icon: 'sliders' },
-		{ href: '/assistant', label: 'Gemini Coach', shortLabel: 'Gemini', icon: 'spark' },
+		{ href: '/receipts', label: 'Receipts', shortLabel: 'Receipts', icon: 'receipt' },
 		{ href: '/settings', label: 'Settings', shortLabel: 'Settings', icon: 'cog' }
 	];
 
-	const primaryMobileHrefs = ['/', '/bills', '/transactions', '/receipts', '/assistant'];
+	const primaryMobileHrefs = ['/', '/bills', '/transactions', '/accounts', '/scenarios'];
 	const secondaryMobileItems = navItems.filter((item) => !primaryMobileHrefs.includes(item.href));
 
 	let isLoginPage = $derived($page.url.pathname.startsWith('/login'));
-	let isAssistantPage = $derived($page.url.pathname.startsWith('/assistant'));
-	let showGeminiDock = $derived(!isLoginPage && !isAssistantPage);
 	let currentTitle = $derived.by(() => {
 		const path = $page.url.pathname;
 		const hit = navItems.find((n) => (n.href === '/' ? path === '/' : path.startsWith(n.href)));
 		return hit?.label ?? 'Household Budget';
 	});
-
-	function toggleGemini() {
-		if (typeof window !== 'undefined' && window.innerWidth <= 1180) {
-			appState.geminiMobileOpen = !appState.geminiMobileOpen;
-		} else {
-			appState.geminiDockOpen = !appState.geminiDockOpen;
-		}
-	}
 
 	function isActive(href: string): boolean {
 		const path = $page.url.pathname;
@@ -165,7 +153,7 @@
 			</div>
 		</aside>
 
-		<div class="main-wrap" class:with-gemini-dock={showGeminiDock && appState.geminiDockOpen}>
+		<div class="main-wrap">
 			<header class="topbar">
 				<div class="topbar-left">
 					<h1 class="topbar-title">{currentTitle}</h1>
@@ -193,17 +181,6 @@
 						</button>
 					</div>
 					<a class="btn btn-primary btn-sm" href="/receipts?capture=1">+ Receipt</a>
-					{#if showGeminiDock}
-						<button
-							type="button"
-							class="btn btn-sm"
-							class:btn-gemini-active={appState.geminiDockOpen}
-							title="Toggle Gemini Coach side panel"
-							onclick={toggleGemini}
-						>
-							✦ Gemini
-						</button>
-					{/if}
 				</div>
 			</header>
 
@@ -211,10 +188,6 @@
 				{@render children()}
 			</main>
 		</div>
-
-		{#if showGeminiDock}
-			<GeminiDock />
-		{/if}
 
 		<nav class="bottom-nav" aria-label="Mobile Navigation">
 			{#each navItems.filter((i) => primaryMobileHrefs.includes(i.href)) as item (item.href)}
@@ -225,10 +198,10 @@
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
 					{:else if item.icon === 'list'}
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
-					{:else if item.icon === 'receipt'}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2V3z" /><path d="M9 8h6M9 12h6" /></svg>
+					{:else if item.icon === 'bank'}
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
 					{:else}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z" /></svg>
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></svg>
 					{/if}
 					<span>{item.shortLabel}</span>
 				</a>

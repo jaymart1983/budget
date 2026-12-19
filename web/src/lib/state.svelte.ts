@@ -15,8 +15,6 @@ class AppState {
 	month = $state(currentMonthIso());
 	toasts = $state<ToastItem[]>([]);
 	dataVersion = $state(0);
-	geminiDockOpen = $state(true);
-	geminiMobileOpen = $state(false);
 
 	private nextToastId = 1;
 

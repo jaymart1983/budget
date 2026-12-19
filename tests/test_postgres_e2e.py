@@ -239,14 +239,10 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             assert d["monthly_outgoing"]["annual_sinking_monthly"] == 150.0
             assert len(d["monthly_outgoing"]["by_account"]) >= 2
 
-            # Save encrypted Gemini API key in Settings
-            g_set = await client.post(
-                "/api/settings/gemini",
-                json={"api_key": "fake-gemini-key-for-e2e", "model": "gemini-2.5-flash"},
-                headers=origin_hdr,
-            )
-            assert g_set.status_code == 200
-            assert g_set.json()["gemini_configured"] is True
+            # Verify MCP-only settings status reports /mcp endpoint cleanly
+            st_res = await client.get("/api/settings/status")
+            assert st_res.status_code == 200
+            assert st_res.json()["mcp_url"].endswith("/mcp")
 
             # 6. OAuth 2.1 + Gemini /mcp flow
             prm = await client.get("/.well-known/oauth-protected-resource/mcp")
@@ -600,5 +596,54 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             accts_after_restore = (await client.get("/api/accounts")).json()
             assert any(a["id"] == old_401k_id for a in accts_after_restore["accounts"])
             assert all(a["id"] != old_401k_id for a in accts_after_restore["hidden_accounts"])
+
+            # Verify MCP Apps resources & new guide / calculator / write tools over /mcp
+            res_list = await client.post(
+                "/mcp",
+                headers=mcp_hdrs,
+                json={"jsonrpc": "2.0", "id": 10, "method": "resources/list"},
+            )
+            assert res_list.status_code == 200
+            uris = {r["uri"] for r in res_list.json()["result"]["resources"]}
+            assert {"budget://guide", "ui://budget/dashboard", "ui://budget/bills", "ui://budget/debt-planner"}.issubset(uris)
+
+            guide_call = await client.post(
+                "/mcp",
+                headers=mcp_hdrs,
+                json={"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "get_app_guide", "arguments": {}}},
+            )
+            assert guide_call.status_code == 200
+            guide_data = json.loads(guide_call.json()["result"]["content"][0]["text"])
+            assert "WF-J" in {a["code"] for a in guide_data["live_context"]["active_accounts"]}
+
+            debt_call = await client.post(
+                "/mcp",
+                headers=mcp_hdrs,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {"name": "simulate_debt_payoff", "arguments": {"extra_monthly_payment": 300}},
+                },
+            )
+            assert debt_call.status_code == 200
+            debt_data = json.loads(debt_call.json()["result"]["content"][0]["text"])
+            assert "comparison" in debt_data
+
+            paid_call = await client.post(
+                "/mcp",
+                headers=mcp_hdrs,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {"name": "mark_bill_paid", "arguments": {"bill_name": "Sparklight", "is_paid": True}},
+                },
+            )
+            assert paid_call.status_code == 200
+            paid_data = json.loads(paid_call.json()["result"]["content"][0]["text"])
+            assert paid_data["ok"] is True
+            assert paid_data["occurrence"]["is_paid"] is True
+
 
 

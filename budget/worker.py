@@ -12,7 +12,7 @@ from typing import Any
 
 from budget.config import Settings, load_settings
 from budget.db import DatabasePools
-from budget.services.gemini_service import decrypt_secret, encrypt_secret
+from budget.services.crypto import decrypt_secret, encrypt_secret
 from budget.services.reconciler import (
     apply_categorization_rules,
     auto_match_recurring_bills,

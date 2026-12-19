@@ -31,7 +31,12 @@ from budget.services.calculators import (
     calculate_retirement_projection,
     compute_monthly_outgoing_summary,
 )
-from budget.services.gemini_service import parse_bill_document, parse_receipt_image
+from budget.services.crypto import (
+    decrypt_secret as svc_decrypt_secret,
+)
+from budget.services.crypto import (
+    encrypt_secret as svc_encrypt_secret,
+)
 from budget.services.importers import parse_csv_transactions, parse_family_budget_xlsx, parse_ofx_qfx
 from budget.services.simplefin import claim_setup_token, fetch_accounts, infer_account_type
 
@@ -245,44 +250,11 @@ async def test_simplefin_and_gemini_mocked_clients() -> None:
         assert len(data["accounts"]) == 1
         assert len(data["transactions"]) == 1
 
-    def gemini_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode())
-        prompt_text = json.dumps(body)
-        if "receipt" in prompt_text.lower():
-            reply = {
-                "merchant_name": "Costco Wholesale",
-                "receipt_date": "2026-12-10",
-                "subtotal": 22.98,
-                "tax": 1.38,
-                "tip": 0,
-                "total": 24.36,
-                "payment_method": "Visa",
-                "card_last4": "4242",
-                "items": [
-                    {"raw_name": "KS ORG MILK", "normalized_name": "Organic Milk", "quantity": 1, "unit": "ea", "unit_price": 6.49, "line_total": 6.49, "category_hint": "Food & Groceries"},
-                    {"raw_name": "ROTISSERIE CHKN", "normalized_name": "Rotisserie Chicken", "quantity": 1, "unit": "ea", "unit_price": 4.99, "line_total": 4.99, "category_hint": "Food & Groceries"},
-                ],
-            }
-        else:
-            reply = {
-                "provider_name": "T-Mobile",
-                "statement_date": "2026-12-01",
-                "due_date": "2026-12-20",
-                "total_amount": 27.10,
-                "summary": "Home internet backup monthly statement.",
-                "lines": [{"line_label": "Backup Plan", "line_type": "plan", "amount": 25.00, "notes": ""}],
-            }
-        return httpx.Response(
-            200,
-            json={"candidates": [{"content": {"parts": [{"text": json.dumps(reply)}]}}]},
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler)) as client:
-        rec = await parse_receipt_image("fake-key", "gemini-2.5-flash", b"\xff\xd8\xff", "image/jpeg", http_client=client)
-        assert rec["merchant_name"] == "Costco Wholesale"
-        assert len(rec["items"]) == 2
-        bill = await parse_bill_document("fake-key", "gemini-2.5-flash", b"T-Mobile bill", "text/plain", http_client=client)
-        assert bill["provider_name"] == "T-Mobile"
+    # Verify Fernet secret roundtrip in budget.services.crypto
+    enc = svc_encrypt_secret("https://<username>:<password>@bridge.example.invalid/simplefin", "unit-test-secret-key")
+    assert enc != "https://<username>:<password>@bridge.example.invalid/simplefin"
+    assert svc_decrypt_secret(enc, "unit-test-secret-key") == "https://<username>:<password>@bridge.example.invalid/simplefin"
+    assert svc_decrypt_secret(enc, "wrong-key") == ""
 
 
 def test_mortgage_pmi_and_ltv_dropoff() -> None:
@@ -315,107 +287,55 @@ def test_mortgage_pmi_and_ltv_dropoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gemini_chat_function_calling_preserves_thought_signature() -> None:
-    from budget.services.gemini_service import chat_financial_advisor
+async def test_mcp_server_exposes_guide_write_tools_and_ui_apps() -> None:
+    """MCP server exposes self-documenting guide, full read/write tools, prompts, and ui:// MCP Apps."""
+    from budget.mcp.server import build_server
+    from budget.mcp.ui_apps import (
+        GUIDE_RESOURCE_URI,
+        MCP_APP_MIME_TYPE,
+        UI_BILLS_URI,
+        UI_DASHBOARD_URI,
+        UI_DEBT_PLANNER_URI,
+    )
 
-    class FakeCursor:
-        async def __aenter__(self) -> FakeCursor:
-            return self
+    server = build_server("https://budget.example.com")
+    tools = await server.list_tools()
+    tool_map = {t.name: t for t in tools}
 
-        async def __aexit__(self, *args: object) -> None:
-            return None
+    expected_tools = {
+        "get_app_guide",
+        "get_financial_overview",
+        "get_monthly_obligations",
+        "simulate_debt_payoff",
+        "simulate_mortgage",
+        "list_accounts",
+        "update_account",
+        "upsert_recurring_bill",
+        "mark_bill_paid",
+        "update_transaction",
+        "create_categorization_rule",
+        "update_category_budget",
+        "ingest_receipt",
+        "ingest_bill_statement",
+    }
+    assert expected_tools.issubset(tool_map.keys())
+    assert (tool_map["get_financial_overview"].meta or {}).get("ui", {}).get("resourceUri") == UI_DASHBOARD_URI
+    assert (tool_map["get_monthly_obligations"].meta or {}).get("ui", {}).get("resourceUri") == UI_BILLS_URI
+    assert (tool_map["simulate_debt_payoff"].meta or {}).get("ui", {}).get("resourceUri") == UI_DEBT_PLANNER_URI
 
-        async def execute(self, sql: str, params: object = None) -> None:
-            self.last_sql = sql
+    resources = await server.list_resources()
+    res_map = {str(r.uri): r for r in resources}
+    assert GUIDE_RESOURCE_URI in res_map
+    assert UI_DASHBOARD_URI in res_map and res_map[UI_DASHBOARD_URI].mime_type == MCP_APP_MIME_TYPE
+    assert UI_BILLS_URI in res_map and res_map[UI_BILLS_URI].mime_type == MCP_APP_MIME_TYPE
+    assert UI_DEBT_PLANNER_URI in res_map and res_map[UI_DEBT_PLANNER_URI].mime_type == MCP_APP_MIME_TYPE
 
-        async def fetchone(self) -> dict[str, object]:
-            return {
-                "id": 1,
-                "code": "WF-J",
-                "name": "Wells Fargo Joint Checking",
-                "account_type": "checking",
-                "is_active": True,
-            }
+    bills_contents = list(await server.read_resource(UI_BILLS_URI))
+    assert bills_contents and "mark_bill_paid" in str(bills_contents[0].content)
+    assert "ui/initialize" in str(bills_contents[0].content)
 
-    class FakeConn:
-        def __init__(self) -> None:
-            self.committed = 0
-
-        def cursor(self) -> FakeCursor:
-            return FakeCursor()
-
-        async def commit(self) -> None:
-            self.committed += 1
-
-        async def rollback(self) -> None:
-            return None
-
-    seen_requests: list[dict[str, object]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content.decode("utf-8"))
-        seen_requests.append(payload)
-        if len(seen_requests) == 1:
-            return httpx.Response(
-                200,
-                json={
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [
-                                    {
-                                        "functionCall": {
-                                            "name": "update_account",
-                                            "args": {"account_id": 1, "name": "Wells Fargo Joint Checking", "code": "WF-J"},
-                                        },
-                                        "thoughtSignature": "sig-test-12345",
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "candidates": [
-                    {
-                        "content": {
-                            "role": "model",
-                            "parts": [{"text": "Renamed your account to Wells Fargo Joint Checking (WF-J)."}],
-                        }
-                    }
-                ]
-            },
-        )
-
-    conn = FakeConn()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await chat_financial_advisor(
-            conn,
-            "fake-key",
-            "gemini-3.5-flash",
-            "Rename account 1 to Wells Fargo Joint Checking with code WF-J",
-            [],
-            {"accounts": [{"id": 1, "code": "CHK1", "name": "Everyday Checking"}]},
-            current_page="/accounts",
-            budget_month="2026-12",
-            allow_actions=True,
-            http_client=client,
-        )
-
-    assert result["mutated"] is True
-    assert len(result["actions_taken"]) == 1
-    assert result["actions_taken"][0]["ok"] is True
-    assert conn.committed == 1
-    assert len(seen_requests) == 2
-    # Second request must preserve the thoughtSignature on the echoed model turn
-    second_contents = seen_requests[1]["contents"]
-    assert isinstance(second_contents, list)
-    assert second_contents[1]["parts"][0]["thoughtSignature"] == "sig-test-12345"
-    assert second_contents[2]["parts"][0]["functionResponse"]["name"] == "update_account"
+    prompts = await server.list_prompts()
+    assert {"monthly_checkup", "debt_payoff_strategy", "receipt_savings_audit"}.issubset({p.name for p in prompts})
 
 
 @pytest.mark.asyncio

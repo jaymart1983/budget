@@ -59,14 +59,11 @@
 			});
 			selectedReceipt = parsed;
 			appState.notify(
-				`Parsed ${parsed.merchant_name} (${parsed.items?.length ?? 0} line items)`
+				`Saved receipt stub "${parsed.merchant_name}" — send receipt photos to Gemini via MCP for itemized OCR`
 			);
 			await loadReceipts();
 		} catch (err) {
-			uploadError =
-				err instanceof ApiError
-					? err.detail
-					: 'Receipt upload failed. Verify GEMINI_API_KEY in Settings.';
+			uploadError = err instanceof ApiError ? err.detail : 'Receipt upload failed.';
 			appState.notify(uploadError, 'err');
 		} finally {
 			uploading = false;
@@ -133,10 +130,10 @@
 <div class="row-between">
 	<div>
 		<h2 style="margin: 0; font-size: 20px;">Receipts &amp; Line-Item Intelligence</h2>
-		<p class="card-subtitle">Snap grocery/Costco receipts with Gemini Vision &amp; track unit prices across stores</p>
+		<p class="card-subtitle">Ingest itemized Costco &amp; grocery receipts from Gemini via MCP (<code>ingest_receipt</code>) and track unit prices across stores</p>
 	</div>
-	<button type="button" class="btn btn-primary btn-sm" onclick={() => fileInputEl?.click()}>
-		📷 Snap / Upload Receipt
+	<button type="button" class="btn btn-sm" onclick={() => fileInputEl?.click()}>
+		+ Attach Receipt
 	</button>
 </div>
 
@@ -145,11 +142,11 @@
 	<section class="card upload-card" class:highlight={captureHighlight}>
 		<div class="card-header">
 			<div>
-				<h3 class="card-title">Snap or Upload Receipt Photo</h3>
-				<p class="card-subtitle">Parsed immediately with Gemini Vision into itemized rows &amp; auto-matched to ledger</p>
+				<h3 class="card-title">Log Receipt Stub</h3>
+				<p class="card-subtitle">For automatic itemized OCR, share your receipt photo or Google Photos album with Gemini via MCP</p>
 			</div>
 			{#if uploading}
-				<span class="badge badge-amber">Parsing with Gemini…</span>
+				<span class="badge badge-amber">Saving…</span>
 			{/if}
 		</div>
 
@@ -169,8 +166,8 @@
 			onclick={() => fileInputEl?.click()}
 		>
 			<div style="font-size: 28px;">🧾</div>
-			<strong>{uploading ? 'Extracting line items via Gemini Vision…' : 'Tap to Open Camera or Pick Receipt Photo'}</strong>
-			<span class="muted" style="font-size: 12.5px;">JPG, PNG, HEIC · Automatically detects merchant, tax, tip &amp; every SKU</span>
+			<strong>{uploading ? 'Saving receipt stub…' : 'Tap to Attach Receipt Photo'}</strong>
+			<span class="muted" style="font-size: 12.5px;">JPG, PNG, HEIC · Or let Gemini MCP parse &amp; auto-match to transactions</span>
 		</button>
 
 		{#if uploadError}

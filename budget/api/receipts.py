@@ -12,11 +12,9 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from budget.api import serialize_row, serialize_rows
-from budget.auth.deps import get_db, get_settings, require_user
+from budget.auth.deps import get_db, require_user
 from budget.auth.sessions import UserContext
-from budget.config import Settings
 from budget.db import DatabasePools
-from budget.services.gemini_service import GeminiError, parse_receipt_image, resolve_gemini_config
 from budget.services.reconciler import match_receipt_to_transaction
 
 router = APIRouter(prefix="/api/receipts", tags=["receipts"])
@@ -353,63 +351,33 @@ async def upload_receipt_image(
     file: UploadFile = File(...),
     _user: UserContext = Depends(require_user),
     db: DatabasePools = Depends(get_db),
-    settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     img_bytes = await file.read()
     if not img_bytes:
         raise HTTPException(status_code=400, detail="Empty file")
     if len(img_bytes) > 15 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Image too large (max 15 MB)")
-    mime_type = file.content_type or "image/jpeg"
     content_hash = hashlib.sha256(img_bytes).hexdigest()
 
     async with db.connection() as conn:
-        api_key, model, _source = await resolve_gemini_config(conn, settings)
-        parsed: dict[str, Any] = {}
-        parse_note = ""
-        status = "parsed"
-        if api_key:
-            try:
-                parsed = await parse_receipt_image(api_key, model, img_bytes, mime_type)
-            except GeminiError as exc:
-                status = "needs_review"
-                parse_note = f"Gemini parse failed: {exc}"
-        else:
-            status = "needs_review"
-            parse_note = "Configure GEMINI_API_KEY in Settings for automatic vision parsing."
-
-        r_date_raw = str(parsed.get("receipt_date") or "")
-        try:
-            r_date = date.fromisoformat(r_date_raw[:10])
-        except ValueError:
-            r_date = date.today()
-
-        r_time_raw = str(parsed.get("receipt_time") or "").strip()
-        r_time = None
-        if r_time_raw:
-            try:
-                r_time = time.fromisoformat(r_time_raw)
-            except ValueError:
-                r_time = None
-
         receipt, items, duplicate = await insert_receipt_with_items(
             conn,
-            merchant_name=str(parsed.get("merchant_name") or file.filename or "Uploaded Receipt"),
-            receipt_date=r_date,
-            receipt_time=r_time,
-            subtotal=Decimal(str(parsed["subtotal"])) if parsed.get("subtotal") is not None else None,
-            tax=Decimal(str(parsed["tax"])) if parsed.get("tax") is not None else None,
-            tip=Decimal(str(parsed["tip"])) if parsed.get("tip") is not None else None,
-            total=Decimal(str(parsed.get("total") or 0)),
-            payment_method=str(parsed.get("payment_method") or ""),
-            card_last4=str(parsed.get("card_last4") or ""),
+            merchant_name=str(file.filename or "Uploaded Receipt"),
+            receipt_date=date.today(),
+            receipt_time=None,
+            subtotal=None,
+            tax=None,
+            tip=None,
+            total=Decimal("0"),
+            payment_method="",
+            card_last4="",
             source="pwa_upload",
             source_photo_ref=None,
             content_hash=content_hash,
-            status=status,
-            notes=parse_note,
-            raw_extraction=parsed,
-            items=list(parsed.get("items") or []),
+            status="needs_review",
+            notes="Uploaded from PWA. For automatic itemized receipt parsing, send the receipt photo to Gemini connected via MCP (ingest_receipt).",
+            raw_extraction={},
+            items=[],
         )
         await conn.commit()
 
@@ -420,7 +388,6 @@ async def upload_receipt_image(
         "receipt": rec_out,
         "items": items_out,
         "duplicate": duplicate,
-        "gemini_parsed": bool(api_key and status != "needs_review"),
     }
 
 

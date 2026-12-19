@@ -18,14 +18,116 @@ from budget.auth.oauth_store import verify_bearer_token
 from budget.config import Settings
 from budget.db import DatabasePools
 from budget.mcp.tools import McpRequestContext, register_tools, request_ctx_var
+from budget.mcp.ui_apps import (
+    APP_GUIDE_MARKDOWN,
+    GUIDE_RESOURCE_URI,
+    MCP_APP_MIME_TYPE,
+    UI_BILLS_URI,
+    UI_DASHBOARD_URI,
+    UI_DEBT_PLANNER_URI,
+    render_bills_app_html,
+    render_dashboard_app_html,
+    render_debt_planner_app_html,
+)
 
 SERVER_INSTRUCTIONS = (
-    "You are connected to the household Budget Management ledger. "
-    "Use get_financial_overview and get_monthly_obligations for net worth, cash flow, and per-account "
-    "remaining bills. Use query_transactions, get_spending_breakdown, search_receipt_items, and "
-    "query_ledger_sql for penny-accurate analysis. When running a scheduled receipt or bill workflow, "
-    "use ingest_receipt (with source_photo_ref for deduplication) or ingest_bill_statement (with source_ref)."
+    "You are connected to the household Budget Management MCP server (PostgreSQL 16 + SimpleFIN bank sync). "
+    "Call get_app_guide (or read budget://guide) whenever you need the full schema, active account short codes "
+    "(e.g. WF-J, WF-CC), categories, or workflow rules.\n\n"
+    "Read & Calculator Tools:\n"
+    "- get_financial_overview (MCP App: ui://budget/dashboard): Net worth, assets, liabilities, monthly cash flow, known outgoing floor, and active accounts.\n"
+    "- get_monthly_obligations (MCP App: ui://budget/bills): Interactive monthly bills checklist with per-account remaining cash needed and annual sinking funds.\n"
+    "- simulate_debt_payoff (MCP App: ui://budget/debt-planner): Live Debt Avalanche vs. Snowball planner populated from active liability accounts.\n"
+    "- simulate_mortgage: Mortgage P&I, escrow, PMI (78% LTV drop-off), and extra-principal calculator.\n"
+    "- list_accounts, query_transactions, get_spending_breakdown, search_receipt_items, get_recurring_and_bill_creep, get_scenarios_and_retirement, query_ledger_sql.\n\n"
+    "Write Tools (budget:write scope):\n"
+    "- update_account (rename, change short code, set APR/credit limit/balance, or hide/unhide via is_active).\n"
+    "- upsert_recurring_bill, mark_bill_paid, update_transaction, create_categorization_rule, update_category_budget.\n"
+    "- ingest_receipt (deduped via source_photo_ref), ingest_bill_statement (deduped via source_ref), log_ai_insight, create_scenario_draft.\n\n"
+    "Interactive Visuals:\n"
+    "- Hosts supporting MCP Apps automatically render ui://budget/dashboard, ui://budget/bills, and ui://budget/debt-planner inline.\n"
+    "- If your host does not render ui:// MCP App iframes directly, feel free to generate a clean interactive Canvas/HTML visual from the returned JSON when the user wants to explore or interact with their numbers visually."
 )
+
+
+def _register_resources_and_prompts(server: MCPServer) -> None:
+    @server.resource(
+        GUIDE_RESOURCE_URI,
+        name="budget-app-guide",
+        title="Household Budget Management Handbook",
+        description="Complete operating guide explaining accounts, short codes, monthly outgoing bills, hidden accounts, SQL views, and all MCP tools.",
+        mime_type="text/markdown",
+    )
+    def read_app_guide() -> str:
+        return APP_GUIDE_MARKDOWN
+
+    @server.resource(
+        UI_DASHBOARD_URI,
+        name="budget-dashboard-ui",
+        title="Household Financial Overview",
+        description="Interactive MCP App dashboard displaying Net Worth, Liquid Cash, Known Monthly Bills, Cash Flow, and Active Accounts.",
+        mime_type=MCP_APP_MIME_TYPE,
+        meta={"ui": {"prefersBorder": True}},
+    )
+    def read_dashboard_ui() -> str:
+        return render_dashboard_app_html()
+
+    @server.resource(
+        UI_BILLS_URI,
+        name="budget-bills-ui",
+        title="Interactive Monthly Bills Checklist",
+        description="Interactive MCP App checklist where users can click checkboxes to mark recurring bills paid live via mark_bill_paid and see per-account Remaining Cash Needed.",
+        mime_type=MCP_APP_MIME_TYPE,
+        meta={"ui": {"prefersBorder": True}},
+    )
+    def read_bills_ui() -> str:
+        return render_bills_app_html()
+
+    @server.resource(
+        UI_DEBT_PLANNER_URI,
+        name="budget-debt-planner-ui",
+        title="Interactive Debt Avalanche vs Snowball Planner",
+        description="Interactive MCP App debt payoff simulator pre-loaded with live household liabilities, extra-payment slider, and Avalanche vs. Snowball toggle.",
+        mime_type=MCP_APP_MIME_TYPE,
+        meta={"ui": {"prefersBorder": True}},
+    )
+    def read_debt_planner_ui() -> str:
+        return render_debt_planner_app_html()
+
+    @server.prompt(
+        name="monthly_checkup",
+        description="Run a complete household monthly budget checkup: net worth, unpaid bills by account, spending vs. targets, and top savings opportunities.",
+    )
+    def prompt_monthly_checkup(month: str = "") -> str:
+        target = f" for {month}" if month.strip() else " for the current month"
+        return (
+            f"Run a complete household financial checkup{target}. "
+            "Call get_financial_overview, get_monthly_obligations, and get_spending_breakdown. "
+            "Highlight remaining cash needed per account (like WF-J and WF-CC), categories over target, "
+            "and 3 concrete ways to save money this month."
+        )
+
+    @server.prompt(
+        name="debt_payoff_strategy",
+        description="Compare live Debt Avalanche vs. Snowball strategies using real household balances and APRs.",
+    )
+    def prompt_debt_payoff_strategy(extra_monthly: float = 500.0) -> str:
+        return (
+            f"Call simulate_debt_payoff with extra_monthly_payment={extra_monthly} using our live liability accounts. "
+            "Compare Avalanche vs. Snowball payoff dates and total interest saved, identify which single debt to attack first, "
+            "and note any accounts missing an accurate APR."
+        )
+
+    @server.prompt(
+        name="receipt_savings_audit",
+        description="Audit granular grocery and retail receipt line items for unit-price creep and savings ideas.",
+    )
+    def prompt_receipt_savings_audit(query: str = "") -> str:
+        focus = f" focusing on '{query}'" if query.strip() else ""
+        return (
+            f"Call search_receipt_items and get_recurring_and_bill_creep{focus}. "
+            "Spot price creep on frequently purchased items or recurring bills and summarize actionable savings."
+        )
 
 
 def build_server(public_origin: str) -> MCPServer:
@@ -37,6 +139,7 @@ def build_server(public_origin: str) -> MCPServer:
         website_url=cfg.issuer(public_origin),
     )
     register_tools(server)
+    _register_resources_and_prompts(server)
     return server
 
 

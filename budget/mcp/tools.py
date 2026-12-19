@@ -21,12 +21,21 @@ from budget.auth.oauth_config import SCOPE_READ, SCOPE_WRITE
 from budget.auth.oauth_store import BearerCaller
 from budget.config import Settings
 from budget.db import DatabasePools
+from budget.mcp.ui_apps import (
+    APP_GUIDE_MARKDOWN,
+    UI_BILLS_URI,
+    UI_DASHBOARD_URI,
+    UI_DEBT_PLANNER_URI,
+)
 from budget.services.calculators import (
+    calculate_debt_payoff,
+    calculate_mortgage_amortization,
     calculate_retirement_projection,
     compute_monthly_outgoing_summary,
     q2,
     to_decimal,
 )
+from budget.services.reconciler import apply_categorization_rules
 
 
 @dataclass(frozen=True)
@@ -99,8 +108,9 @@ def register_tools(server: MCPServer) -> None:
         description=(
             "Return complete household net worth (assets, liabilities, liquid cash, investments, credit cards, "
             "mortgage/loans), current month cash flow, known monthly outgoing floor, annual sinking funds, "
-            "and monthly/annual savings capability."
+            "active accounts, and monthly/annual savings capability. Renders interactive dashboard UI on MCP Apps hosts."
         ),
+        meta={"ui": {"resourceUri": UI_DASHBOARD_URI}},
     )
     async def get_financial_overview(month: str | None = None) -> str:
         started = time.monotonic()
@@ -112,6 +122,9 @@ def register_tools(server: MCPServer) -> None:
                 async with conn.cursor() as cur:
                     await cur.execute("SELECT * FROM fin.v_account_summary ORDER BY is_asset DESC, name")
                     accounts = await cur.fetchall()
+                    await cur.execute("SELECT COUNT(*) AS cnt FROM fin.accounts WHERE is_active = FALSE")
+                    hidden_cnt_row = await cur.fetchone() or {"cnt": 0}
+                    hidden_accounts_count = int(hidden_cnt_row["cnt"])
                     assets = sum(
                         (
                             to_decimal(a["current_balance"])
@@ -209,6 +222,7 @@ def register_tools(server: MCPServer) -> None:
                     "loans_and_mortgage": float(q2(loans)),
                 },
                 "accounts": serialize_rows(accounts),
+                "hidden_accounts_count": hidden_accounts_count,
                 "month_cash_flow": {
                     "inflow": float(q2(to_decimal(cf["inflow"]))),
                     "spending": float(q2(to_decimal(cf["spending"]))),
@@ -226,8 +240,10 @@ def register_tools(server: MCPServer) -> None:
         name="get_monthly_obligations",
         description=(
             "Return the full monthly recurring bills checklist (expected, actual, paid status, due day), "
-            "per-account Paid/Remaining cash-needed rollup, and annual sinking funds for a month (YYYY-MM)."
+            "per-account Paid/Remaining cash-needed rollup, and annual sinking funds for a month (YYYY-MM). "
+            "Renders interactive checkable bills UI on MCP Apps hosts."
         ),
+        meta={"ui": {"resourceUri": UI_BILLS_URI}},
     )
     async def get_monthly_obligations(month: str | None = None) -> str:
         started = time.monotonic()
@@ -862,4 +878,705 @@ def register_tools(server: MCPServer) -> None:
             )
         except Exception as exc:
             await _audit_call(ctx, "create_scenario_draft", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="get_app_guide",
+        description=(
+            "Return the full operating handbook for this Household Budget Management app plus live active "
+            "account short codes, categories, bill counts, scenarios, and available interactive MCP Apps."
+        ),
+    )
+    async def get_app_guide() -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        SELECT a.id, a.code, a.name, COALESCE(i.name, 'Manual') AS institution_name,
+                               a.account_type, a.current_balance, a.interest_rate, a.is_asset, a.include_in_net_worth
+                        FROM fin.accounts a
+                        LEFT JOIN fin.institutions i ON i.id = a.institution_id
+                        WHERE a.is_active = TRUE
+                        ORDER BY a.is_asset DESC, a.account_type, a.name
+                        """
+                    )
+                    active_accounts = serialize_rows(await cur.fetchall())
+                    await cur.execute("SELECT COUNT(*) AS cnt FROM fin.accounts WHERE is_active = FALSE")
+                    hidden_cnt = int((await cur.fetchone() or {"cnt": 0})["cnt"])
+                    await cur.execute(
+                        "SELECT id, name, group_name, kind, monthly_target FROM fin.categories WHERE is_active = TRUE ORDER BY sort_order, name"
+                    )
+                    categories = serialize_rows(await cur.fetchall())
+                    await cur.execute(
+                        "SELECT id, name, is_baseline, monthly_net_income FROM fin.budget_scenarios ORDER BY is_baseline DESC, name"
+                    )
+                    scenarios = serialize_rows(await cur.fetchall())
+
+            payload = {
+                "app_url": ctx.settings.app_public_origin,
+                "guide_markdown": APP_GUIDE_MARKDOWN,
+                "interactive_mcp_apps": {
+                    "dashboard": {"uri": UI_DASHBOARD_URI, "tool": "get_financial_overview"},
+                    "bills_checklist": {"uri": UI_BILLS_URI, "tool": "get_monthly_obligations"},
+                    "debt_planner": {"uri": UI_DEBT_PLANNER_URI, "tool": "simulate_debt_payoff"},
+                },
+                "live_context": {
+                    "active_accounts": active_accounts,
+                    "hidden_accounts_count": hidden_cnt,
+                    "categories": categories,
+                    "scenarios": scenarios,
+                },
+            }
+            await _audit_call(ctx, "get_app_guide", started)
+            return json.dumps(payload, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "get_app_guide", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="list_accounts",
+        description=(
+            "List household accounts (active by default, or include_hidden=true to inspect hidden/ignored SimpleFIN accounts) "
+            "along with investment holdings."
+        ),
+    )
+    async def list_accounts(include_hidden: bool = False) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    where = "1=1" if include_hidden else "a.is_active = TRUE"
+                    await cur.execute(
+                        f"""
+                        SELECT a.id, a.code, a.name, COALESCE(i.name, 'Manual') AS institution_name,
+                               a.account_type, a.currency, a.current_balance, a.available_balance,
+                               a.credit_limit, a.interest_rate, a.is_asset, a.include_in_net_worth,
+                               a.is_active, (a.external_id IS NOT NULL) AS synced_via_simplefin,
+                               a.last_synced_at, a.notes
+                        FROM fin.accounts a
+                        LEFT JOIN fin.institutions i ON i.id = a.institution_id
+                        WHERE {where}
+                        ORDER BY a.is_active DESC, a.is_asset DESC, a.account_type, a.name
+                        """  # noqa: S608
+                    )
+                    accts = serialize_rows(await cur.fetchall())
+                    await cur.execute(
+                        """
+                        SELECT h.account_id, a.code AS account_code, h.symbol, h.description,
+                               h.shares, h.cost_basis, h.market_value, h.as_of_date
+                        FROM fin.holdings h
+                        JOIN fin.accounts a ON a.id = h.account_id
+                        WHERE a.is_active = TRUE
+                        ORDER BY h.market_value DESC
+                        """
+                    )
+                    holdings = serialize_rows(await cur.fetchall())
+            await _audit_call(ctx, "list_accounts", started)
+            return json.dumps({"accounts": accts, "holdings": holdings}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "list_accounts", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="simulate_debt_payoff",
+        description=(
+            "Compare Debt Avalanche (highest APR first) vs. Debt Snowball (smallest balance first) using live "
+            "active liability accounts from the ledger (or optional custom debts list). Renders interactive "
+            "Debt Planner UI on MCP Apps hosts."
+        ),
+        meta={"ui": {"resourceUri": UI_DEBT_PLANNER_URI}},
+    )
+    async def simulate_debt_payoff(
+        extra_monthly_payment: float = 500.0,
+        include_mortgage: bool = False,
+        custom_debts: list[dict[str, Any]] | None = None,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            debts_input: list[dict[str, Any]] = []
+            if custom_debts:
+                for d in custom_debts:
+                    bal = abs(float(d.get("balance") or 0))
+                    if bal <= 0:
+                        continue
+                    apr_raw = float(d.get("apr") or 0)
+                    apr = apr_raw / 100.0 if apr_raw > 1.0 else apr_raw
+                    min_p = float(d.get("min_payment") or max(25.0, round(bal * 0.02, 2)))
+                    debts_input.append(
+                        {
+                            "name": str(d.get("name") or "Debt"),
+                            "balance": round(bal, 2),
+                            "apr": round(apr, 5),
+                            "min_payment": round(min_p, 2),
+                            "included": True,
+                        }
+                    )
+            else:
+                async with ctx.db.connection() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            SELECT id, code, name, account_type, current_balance, interest_rate
+                            FROM fin.accounts
+                            WHERE is_active = TRUE
+                              AND (NOT is_asset OR account_type IN ('credit_card', 'loan', 'mortgage'))
+                            ORDER BY account_type, name
+                            """
+                        )
+                        rows = await cur.fetchall()
+                for r in rows:
+                    bal = abs(float(r["current_balance"] or 0))
+                    if bal <= 0:
+                        continue
+                    atype = str(r["account_type"])
+                    default_apr = 0.22 if atype == "credit_card" else (0.065 if atype == "mortgage" else 0.06)
+                    apr = float(r["interest_rate"]) if r["interest_rate"] is not None else default_apr
+                    min_p = (
+                        max(35.0, round(bal * 0.025, 2))
+                        if atype == "credit_card"
+                        else (max(100.0, round(bal * 0.0065, 2)) if atype == "mortgage" else max(50.0, round(bal * 0.011, 2)))
+                    )
+                    debts_input.append(
+                        {
+                            "account_id": int(r["id"]),
+                            "code": r["code"],
+                            "name": f"{r['name']} ({r['code']})",
+                            "account_type": atype,
+                            "balance": round(bal, 2),
+                            "apr": round(apr, 5),
+                            "min_payment": round(min_p, 2),
+                            "included": True if (include_mortgage or atype != "mortgage") else False,
+                        }
+                    )
+
+            selected = [d for d in debts_input if d.get("included", True)]
+            sim = (
+                calculate_debt_payoff(
+                    selected,
+                    extra_monthly_budget=Decimal(str(extra_monthly_payment)),
+                    strategy="avalanche",
+                )
+                if selected
+                else {
+                    "months_to_debt_free": 0,
+                    "total_interest_paid": Decimal("0"),
+                    "avalanche_payoff_order": [],
+                    "snowball_payoff_order": [],
+                    "comparison": {"interest_saved_by_avalanche": Decimal("0")},
+                }
+            )
+            payload = {
+                "extra_monthly_payment": float(extra_monthly_payment),
+                "debts": debts_input,
+                "comparison": serialize_value(sim.get("comparison", {})),
+                "avalanche_payoff_order": serialize_value(sim.get("avalanche_payoff_order", [])),
+                "snowball_payoff_order": serialize_value(sim.get("snowball_payoff_order", [])),
+                "avalanche_interest_savings": float(
+                    q2(to_decimal((sim.get("comparison") or {}).get("interest_saved_by_avalanche", 0)))
+                ),
+            }
+            await _audit_call(ctx, "simulate_debt_payoff", started)
+            return json.dumps(payload, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "simulate_debt_payoff", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="simulate_mortgage",
+        description=(
+            "Calculate mortgage monthly P&I, escrow, PMI (with automatic 78% LTV drop-off), total interest, "
+            "and time/interest saved with optional extra monthly principal."
+        ),
+    )
+    async def simulate_mortgage(
+        principal: float,
+        annual_rate_pct: float,
+        term_years: int = 30,
+        extra_monthly_principal: float = 0.0,
+        payments_made: int = 0,
+        monthly_escrow: float = 0.0,
+        monthly_pmi: float = 0.0,
+        pmi_rate_annual_pct: float = 0.0,
+        home_price: float = 0.0,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            res = calculate_mortgage_amortization(
+                principal=Decimal(str(principal)),
+                annual_interest_rate=Decimal(str(annual_rate_pct)),
+                term_months=max(12, min(600, int(term_years) * 12)),
+                monthly_escrow=Decimal(str(max(0.0, monthly_escrow))),
+                extra_monthly_principal=Decimal(str(max(0.0, extra_monthly_principal))),
+                payments_made=max(0, int(payments_made)),
+                home_price=Decimal(str(home_price)) if home_price > 0 else None,
+                monthly_pmi=Decimal(str(max(0.0, monthly_pmi))),
+                pmi_rate_annual=Decimal(str(max(0.0, pmi_rate_annual_pct))),
+            )
+            await _audit_call(ctx, "simulate_mortgage", started)
+            return json.dumps(serialize_value(res), indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "simulate_mortgage", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="update_account",
+        description=(
+            "Edit an existing household account: rename, change short code (cascades to recurring bills & autopay), "
+            "update account_type, current_balance, interest_rate APR (e.g. 6.25 for 6.25%), credit_limit, "
+            "include_in_net_worth, notes, or hide/unhide via is_active=false/true."
+        ),
+    )
+    async def update_account(
+        account_id: int | None = None,
+        current_code: str = "",
+        current_name: str = "",
+        name: str | None = None,
+        code: str | None = None,
+        account_type: str | None = None,
+        current_balance: float | None = None,
+        interest_rate: float | None = None,
+        credit_limit: float | None = None,
+        include_in_net_worth: bool | None = None,
+        is_active: bool | None = None,
+        notes: str | None = None,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        valid_types = {
+            "checking", "savings", "credit_card", "investment",
+            "retirement", "mortgage", "loan", "cash", "other",
+        }
+        liability_types = {"credit_card", "mortgage", "loan"}
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    acct = None
+                    if account_id is not None:
+                        await cur.execute("SELECT * FROM fin.accounts WHERE id = %s", (int(account_id),))
+                        acct = await cur.fetchone()
+                    if not acct and current_code.strip():
+                        await cur.execute(
+                            "SELECT * FROM fin.accounts WHERE UPPER(code) = UPPER(%s) LIMIT 1",
+                            (current_code.strip(),),
+                        )
+                        acct = await cur.fetchone()
+                    if not acct and current_name.strip():
+                        await cur.execute(
+                            "SELECT * FROM fin.accounts WHERE name ILIKE %s ORDER BY is_active DESC, id ASC LIMIT 1",
+                            (f"%{current_name.strip()}%",),
+                        )
+                        acct = await cur.fetchone()
+                    if not acct:
+                        raise ValueError("Account not found. Pass account_id, current_code, or current_name.")
+
+                    updates: dict[str, Any] = {}
+                    if name is not None and name.strip():
+                        updates["name"] = name.strip()[:120]
+                    if code is not None and code.strip():
+                        updates["code"] = code.strip().upper()[:40]
+                    if account_type is not None and account_type in valid_types:
+                        updates["account_type"] = account_type
+                        updates["is_asset"] = account_type not in liability_types
+                    if current_balance is not None:
+                        updates["current_balance"] = q2(to_decimal(current_balance))
+                    if interest_rate is not None:
+                        rate_d = to_decimal(interest_rate)
+                        if rate_d > Decimal("1"):
+                            rate_d = rate_d / Decimal("100")
+                        updates["interest_rate"] = rate_d.quantize(Decimal("0.0001"))
+                    if credit_limit is not None:
+                        updates["credit_limit"] = q2(to_decimal(credit_limit))
+                    if include_in_net_worth is not None:
+                        updates["include_in_net_worth"] = bool(include_in_net_worth)
+                    if is_active is not None:
+                        updates["is_active"] = bool(is_active)
+                    if notes is not None:
+                        updates["notes"] = notes.strip()[:500]
+
+                    if not updates:
+                        raise ValueError("Provide at least one field to update.")
+
+                    clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                    await cur.execute(
+                        f"UPDATE fin.accounts SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
+                        [*updates.values(), int(acct["id"])],
+                    )
+                    updated = await cur.fetchone()
+                    if "code" in updates:
+                        await cur.execute(
+                            "UPDATE fin.recurring_bills SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                            (updates["code"], int(acct["id"])),
+                        )
+                        await cur.execute(
+                            "UPDATE fin.autopay_directory SET account_label = %s, updated_at = NOW() WHERE account_id = %s",
+                            (updates["code"], int(acct["id"])),
+                        )
+                    if "current_balance" in updates:
+                        await cur.execute(
+                            """
+                            INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, source)
+                            VALUES (%s, CURRENT_DATE, %s, 'manual')
+                            ON CONFLICT (account_id, snapshot_date) DO UPDATE SET balance = EXCLUDED.balance
+                            """,
+                            (int(acct["id"]), updates["current_balance"]),
+                        )
+                await conn.commit()
+            await _audit_call(ctx, "update_account", started)
+            return json.dumps({"ok": True, "account": serialize_row(updated)}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "update_account", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="upsert_recurring_bill",
+        description=(
+            "Create a new recurring monthly/annual bill or update an existing one by bill_id or name "
+            "(amount, due_day, cadence, paying account_label like WF-J/WF-CC, or deactivate via is_active=false)."
+        ),
+    )
+    async def upsert_recurring_bill(
+        name: str,
+        bill_id: int | None = None,
+        expected_amount: float | None = None,
+        cadence: str = "monthly",
+        due_day: int | None = None,
+        account_label: str | None = None,
+        is_active: bool | None = None,
+        notes: str | None = None,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        valid_cadences = {"monthly", "annual", "quarterly", "semi_annual", "weekly"}
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    existing = None
+                    if bill_id is not None:
+                        await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (int(bill_id),))
+                        existing = await cur.fetchone()
+                    if not existing:
+                        await cur.execute(
+                            "SELECT * FROM fin.recurring_bills WHERE name ILIKE %s ORDER BY is_active DESC, id ASC LIMIT 1",
+                            (name.strip(),),
+                        )
+                        existing = await cur.fetchone()
+
+                    acct_id = None
+                    clean_label = account_label.strip().upper()[:40] if account_label is not None else None
+                    if clean_label:
+                        await cur.execute(
+                            "SELECT id FROM fin.accounts WHERE UPPER(code) = %s AND is_active = TRUE LIMIT 1",
+                            (clean_label,),
+                        )
+                        ar = await cur.fetchone()
+                        if ar:
+                            acct_id = int(ar["id"])
+
+                    if existing:
+                        updates: dict[str, Any] = {}
+                        if name.strip():
+                            updates["name"] = name.strip()[:160]
+                        if expected_amount is not None:
+                            updates["expected_amount"] = q2(to_decimal(expected_amount))
+                        if cadence in valid_cadences:
+                            updates["cadence"] = cadence
+                        if due_day is not None:
+                            updates["due_day"] = max(1, min(31, int(due_day)))
+                        if clean_label is not None:
+                            updates["account_label"] = clean_label
+                            if acct_id is not None:
+                                updates["account_id"] = acct_id
+                        if is_active is not None:
+                            updates["is_active"] = bool(is_active)
+                        if notes is not None:
+                            updates["notes"] = notes.strip()[:500]
+                        clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                        await cur.execute(
+                            f"UPDATE fin.recurring_bills SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
+                            [*updates.values(), int(existing["id"])],
+                        )
+                        saved = await cur.fetchone()
+                    else:
+                        cad = cadence if cadence in valid_cadences else "monthly"
+                        amt = q2(to_decimal(expected_amount or 0))
+                        dd = max(1, min(31, int(due_day))) if due_day is not None else None
+                        await cur.execute(
+                            """
+                            INSERT INTO fin.recurring_bills (
+                                name, cadence, expected_amount, due_day, account_id, account_label, notes
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            RETURNING *
+                            """,
+                            (
+                                name.strip()[:160],
+                                cad,
+                                amt,
+                                dd,
+                                acct_id,
+                                clean_label or "",
+                                (notes or "").strip()[:500],
+                            ),
+                        )
+                        saved = await cur.fetchone()
+                await conn.commit()
+            await _audit_call(ctx, "upsert_recurring_bill", started)
+            return json.dumps({"ok": True, "bill": serialize_row(saved)}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "upsert_recurring_bill", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="mark_bill_paid",
+        description=(
+            "Mark a recurring bill as paid or unpaid for a given budget month (YYYY-MM), with optional actual_amount. "
+            "Also called directly by the interactive Monthly Bills MCP App widget."
+        ),
+    )
+    async def mark_bill_paid(
+        bill_id: int | None = None,
+        bill_name: str = "",
+        is_paid: bool = True,
+        actual_amount: float | None = None,
+        month: str | None = None,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        try:
+            ms = parse_month(month)
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    bill = None
+                    if bill_id is not None:
+                        await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (int(bill_id),))
+                        bill = await cur.fetchone()
+                    if not bill and bill_name.strip():
+                        await cur.execute(
+                            "SELECT * FROM fin.recurring_bills WHERE name ILIKE %s AND is_active = TRUE ORDER BY id ASC LIMIT 1",
+                            (f"%{bill_name.strip()}%",),
+                        )
+                        bill = await cur.fetchone()
+                    if not bill:
+                        raise ValueError("Recurring bill not found. Provide bill_id or bill_name.")
+
+                    exp = q2(to_decimal(bill["expected_amount"]))
+                    act = q2(to_decimal(actual_amount)) if actual_amount is not None else (exp if is_paid else None)
+                    paid_date = date.today() if is_paid else None
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.recurring_bill_occurrences (
+                            recurring_bill_id, budget_month, expected_amount, actual_amount, is_paid, paid_date
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (recurring_bill_id, budget_month) DO UPDATE SET
+                            actual_amount = EXCLUDED.actual_amount,
+                            is_paid = EXCLUDED.is_paid,
+                            paid_date = EXCLUDED.paid_date,
+                            updated_at = NOW()
+                        RETURNING *
+                        """,
+                        (int(bill["id"]), ms, exp, act, bool(is_paid), paid_date),
+                    )
+                    occ = await cur.fetchone()
+                await conn.commit()
+            await _audit_call(ctx, "mark_bill_paid", started)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "bill_id": int(bill["id"]),
+                    "bill_name": bill["name"],
+                    "month": ms.strftime("%Y-%m"),
+                    "occurrence": serialize_row(occ),
+                },
+                indent=2,
+            )
+        except Exception as exc:
+            await _audit_call(ctx, "mark_bill_paid", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="update_transaction",
+        description=(
+            "Update an existing transaction's merchant_name, category (by category_id or category_name), "
+            "notes, or is_transfer flag."
+        ),
+    )
+    async def update_transaction(
+        transaction_id: int,
+        merchant_name: str | None = None,
+        category_id: int | None = None,
+        category_name: str | None = None,
+        notes: str | None = None,
+        is_transfer: bool | None = None,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    updates: dict[str, Any] = {}
+                    if merchant_name is not None and merchant_name.strip():
+                        updates["merchant_name"] = merchant_name.strip()[:160]
+                    if category_id is not None:
+                        updates["category_id"] = int(category_id)
+                    elif category_name is not None and category_name.strip():
+                        await cur.execute(
+                            "SELECT id FROM fin.categories WHERE name ILIKE %s AND is_active = TRUE LIMIT 1",
+                            (category_name.strip(),),
+                        )
+                        crow = await cur.fetchone()
+                        if not crow:
+                            raise ValueError(f"Category '{category_name}' not found.")
+                        updates["category_id"] = int(crow["id"])
+                    if notes is not None:
+                        updates["notes"] = notes.strip()[:500]
+                    if is_transfer is not None:
+                        updates["is_transfer"] = bool(is_transfer)
+
+                    if not updates:
+                        raise ValueError("Provide at least one field to update.")
+
+                    clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                    await cur.execute(
+                        f"UPDATE fin.transactions SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
+                        [*updates.values(), int(transaction_id)],
+                    )
+                    updated = await cur.fetchone()
+                    if not updated:
+                        raise ValueError(f"Transaction {transaction_id} not found.")
+                await conn.commit()
+            await _audit_call(ctx, "update_transaction", started)
+            return json.dumps({"ok": True, "transaction": serialize_row(updated)}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "update_transaction", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="create_categorization_rule",
+        description=(
+            "Create a reusable auto-categorization rule matching a merchant/description substring and "
+            "immediately apply it to existing uncategorized transactions."
+        ),
+    )
+    async def create_categorization_rule(
+        name: str,
+        match_pattern: str,
+        category_name: str,
+        match_field: str = "any",
+        set_merchant_name: str | None = None,
+        mark_transfer: bool = False,
+        priority: int = 100,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        try:
+            field = match_field if match_field in {"merchant", "description", "any"} else "any"
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT id FROM fin.categories WHERE name ILIKE %s AND is_active = TRUE LIMIT 1",
+                        (category_name.strip(),),
+                    )
+                    crow = await cur.fetchone()
+                    if not crow:
+                        raise ValueError(f"Category '{category_name}' not found.")
+                    cat_id = int(crow["id"])
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.categorization_rules (
+                            name, match_pattern, match_field, category_id,
+                            set_merchant_name, mark_transfer, priority
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            name.strip()[:120],
+                            match_pattern.strip()[:200],
+                            field,
+                            cat_id,
+                            set_merchant_name.strip()[:120] if set_merchant_name else None,
+                            bool(mark_transfer),
+                            int(priority),
+                        ),
+                    )
+                    rule = await cur.fetchone()
+                matched_count = await apply_categorization_rules(conn)
+                await conn.commit()
+            await _audit_call(ctx, "create_categorization_rule", started)
+            return json.dumps(
+                {"ok": True, "rule": serialize_row(rule), "transactions_categorized": matched_count},
+                indent=2,
+            )
+        except Exception as exc:
+            await _audit_call(ctx, "create_categorization_rule", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="update_category_budget",
+        description=(
+            "Update an existing budget category's monthly_target or rollover_enabled, or create a new category "
+            "if it does not exist yet."
+        ),
+    )
+    async def update_category_budget(
+        category_name: str,
+        monthly_target: float | None = None,
+        rollover_enabled: bool | None = None,
+        group_name: str = "Living",
+        kind: str = "expense",
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        valid_kinds = {"income", "expense", "transfer", "savings", "debt"}
+        try:
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT * FROM fin.categories WHERE name ILIKE %s LIMIT 1",
+                        (category_name.strip(),),
+                    )
+                    existing = await cur.fetchone()
+                    if existing:
+                        updates: dict[str, Any] = {}
+                        if monthly_target is not None:
+                            updates["monthly_target"] = q2(to_decimal(monthly_target))
+                        if rollover_enabled is not None:
+                            updates["rollover_enabled"] = bool(rollover_enabled)
+                        if not updates:
+                            raise ValueError("Provide monthly_target or rollover_enabled.")
+                        clauses = [f"{col} = %s" for col in updates] + ["updated_at = NOW()"]
+                        await cur.execute(
+                            f"UPDATE fin.categories SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
+                            [*updates.values(), int(existing["id"])],
+                        )
+                        saved = await cur.fetchone()
+                    else:
+                        k = kind if kind in valid_kinds else "expense"
+                        await cur.execute(
+                            """
+                            INSERT INTO fin.categories (name, group_name, kind, monthly_target, rollover_enabled)
+                            VALUES (%s, %s, %s, %s, %s)
+                            RETURNING *
+                            """,
+                            (
+                                category_name.strip()[:100],
+                                group_name.strip()[:80] or "Living",
+                                k,
+                                q2(to_decimal(monthly_target or 0)),
+                                bool(rollover_enabled or False),
+                            ),
+                        )
+                        saved = await cur.fetchone()
+                await conn.commit()
+            await _audit_call(ctx, "update_category_budget", started)
+            return json.dumps({"ok": True, "category": serialize_row(saved)}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "update_category_budget", started, "error", str(exc))
             raise

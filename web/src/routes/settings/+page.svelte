@@ -55,11 +55,6 @@
 	let claimingSf = $state(false);
 	let syncingSf = $state(false);
 
-	// Gemini API
-	let geminiKey = $state('');
-	let geminiModel = $state('gemini-3.5-flash');
-	let savingGemini = $state(false);
-
 	// OAuth 2.1 Clients
 	let showOAuthModal = $state(false);
 	let newClientName = $state('Gemini App');
@@ -122,7 +117,6 @@
 					? clientsRes.registration_window
 					: stRes.registration_window;
 			status = { ...stRes, registration_window: regWin };
-			if (stRes.gemini_model) geminiModel = stRes.gemini_model;
 			oauthClients = Array.isArray(clientsRes)
 				? clientsRes
 				: (clientsRes.clients ?? clientsRes.items ?? []);
@@ -229,27 +223,6 @@
 			appState.notify(err instanceof ApiError ? err.detail : 'Sync failed', 'err');
 		} finally {
 			syncingSf = false;
-		}
-	}
-
-	async function saveGeminiConfig(e: SubmitEvent) {
-		e.preventDefault();
-		savingGemini = true;
-		try {
-			await apiFetch('/api/settings/gemini', {
-				method: 'POST',
-				body: JSON.stringify({
-					api_key: geminiKey.trim() || undefined,
-					model: geminiModel
-				})
-			});
-			geminiKey = '';
-			appState.notify('Gemini API settings saved');
-			await loadSettings();
-		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to save Gemini settings', 'err');
-		} finally {
-			savingGemini = false;
 		}
 	}
 
@@ -527,44 +500,37 @@
 		{/if}
 	</section>
 
-	<!-- Gemini API Key -->
+	<!-- MCP-Only AI & Interactive MCP Apps -->
 	<section class="card stack">
 		<div class="row-between">
 			<div>
-				<h3 class="card-title">Gemini API (Receipt Vision &amp; Coach)</h3>
-				<p class="card-subtitle">Powers camera receipt parsing, chat coach &amp; automated insights</p>
+				<h3 class="card-title">Gemini via 1-Click MCP &amp; Interactive Apps</h3>
+				<p class="card-subtitle">No Gemini API key required — connect Gemini directly to your live ledger over MCP</p>
 			</div>
-			<span class="badge" class:badge-green={status.gemini_configured} class:badge-amber={!status.gemini_configured}>
-				{status.gemini_configured ? 'Configured' : 'Key Required'}
-			</span>
+			<span class="badge badge-green">MCP Ready</span>
 		</div>
 
-		<form class="stack" onsubmit={saveGeminiConfig}>
-			<div class="field">
-				<label for="gem-key">GEMINI_API_KEY (encrypted at rest in DB)</label>
-				<input
-					id="gem-key"
-					type="password"
-					placeholder={status.gemini_configured ? '•••••••• (leave blank to keep current key)' : 'AIza...'}
-					bind:value={geminiKey}
-				/>
-			</div>
-			<div class="field">
-				<label for="gem-model">Gemini Model</label>
-				<select id="gem-model" bind:value={geminiModel}>
-					<option value="gemini-3.5-flash">gemini-3.5-flash (Recommended — fast &amp; accurate)</option>
-					<option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fastest &amp; lowest cost)</option>
-					<option value="gemini-flash-latest">gemini-flash-latest (Auto-tracks latest Flash)</option>
-					<option value="gemini-pro-latest">gemini-pro-latest (Deepest financial reasoning)</option>
-					<option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
-				</select>
-			</div>
+		<div class="stack" style="gap: 8px; font-size: 13px;">
 			<div>
-				<button type="submit" class="btn btn-primary btn-sm" disabled={savingGemini}>
-					{savingGemini ? 'Saving…' : 'Save Gemini Settings'}
-				</button>
+				<div class="dim" style="font-size: 11.5px; margin-bottom: 3px;">Streamable HTTP MCP Endpoint</div>
+				<div class="row" style="gap: 8px;">
+					<code class="mono" style="flex: 1; padding: 6px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; text-overflow: ellipsis;">
+						{mcpUrl}
+					</code>
+					<button type="button" class="btn btn-xs" onclick={() => copyText(mcpUrl)}>
+						Copy
+					</button>
+				</div>
 			</div>
-		</form>
+			<div class="dim" style="font-size: 12.5px; line-height: 1.5;">
+				Includes self-documenting guide (<code>get_app_guide</code>), full read/write tools (rename/hide accounts, check off bills, categorize transactions, create rules &amp; scenarios, ingest Google Photos receipts), and interactive <strong>MCP Apps</strong> widgets:
+			</div>
+			<div class="row" style="gap: 6px; flex-wrap: wrap;">
+				<span class="badge badge-sky">ui://budget/dashboard</span>
+				<span class="badge badge-sky">ui://budget/bills</span>
+				<span class="badge badge-sky">ui://budget/debt-planner</span>
+			</div>
+		</div>
 	</section>
 </div>
 

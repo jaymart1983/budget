@@ -658,7 +658,7 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                     "client_id": cimd_id,
                     "redirect_uri": cimd_redir,
                     "scope": "budget:read budget:write",
-                    "resource": "http://localhost:8000/mcp",
+                    "resource": "http://127.0.0.1:8000/mcp",
                     "code_challenge": cimd_challenge,
                     "code_challenge_method": "S256",
                     "state": "cimd-state-123",
@@ -671,20 +671,22 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             cimd_auth_post = await client.post(
                 "/authorize",
                 data={
-                    "action": "approve",
+                    "decision": "approve",
+                    "response_type": "code",
+                    "scope": "budget:read budget:write",
                     "csrf_token": cimd_csrf_m.group(1),
                     "client_id": cimd_id,
                     "redirect_uri": cimd_redir,
                     "state": "cimd-state-123",
                     "code_challenge": cimd_challenge,
                     "code_challenge_method": "S256",
-                    "resource": "http://localhost:8000/mcp",
+                    "resource": "http://127.0.0.1:8000/mcp",
                     "scopes": ["budget:read", "budget:write"],
                 },
                 headers=origin_hdr,
                 follow_redirects=False,
             )
-            assert cimd_auth_post.status_code == 302
+            assert cimd_auth_post.status_code == 303
             cimd_code = parse_qs(urlsplit(cimd_auth_post.headers["location"]).query)["code"][0]
 
             cimd_tok = await client.post(
@@ -695,7 +697,7 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                     "client_id": cimd_id,
                     "redirect_uri": cimd_redir,
                     "code_verifier": cimd_verifier,
-                    "resource": "http://localhost:8000/mcp",
+                    "resource": "http://127.0.0.1:8000/mcp",
                 },
             )
             assert cimd_tok.status_code == 200
@@ -707,6 +709,7 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                 json={"jsonrpc": "2.0", "id": 14, "method": "tools/list"},
             )
             assert cimd_mcp.status_code == 200
+
 
 
 

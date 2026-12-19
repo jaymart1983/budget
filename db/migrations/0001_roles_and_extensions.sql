@@ -29,7 +29,8 @@ CREATE SCHEMA IF NOT EXISTS fin AUTHORIZATION budget_owner;
 CREATE SCHEMA IF NOT EXISTS ops AUTHORIZATION budget_owner;
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO budget_owner, budget_app, budget_worker, budget_readonly;
+GRANT USAGE, CREATE ON SCHEMA public TO budget_owner;
+GRANT USAGE ON SCHEMA public TO budget_app, budget_worker, budget_readonly;
 
 -- Strict role boundaries: budget_readonly NEVER gets access to schema auth.
 GRANT USAGE, CREATE ON SCHEMA auth TO budget_owner;

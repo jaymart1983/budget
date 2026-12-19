@@ -85,6 +85,7 @@ async def list_transactions(
     account_id: int | None = Query(default=None),
     category_id: int | None = Query(default=None),
     month: str | None = Query(default=None),
+    include_hidden: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     _user: UserContext = Depends(require_user),
@@ -92,6 +93,8 @@ async def list_transactions(
 ) -> dict[str, Any]:
     where = ["1=1"]
     params: list[Any] = []
+    if account_id is None and not include_hidden:
+        where.append("a.is_active = TRUE")
     if q.strip():
         like = f"%{q.strip()}%"
         where.append("(t.merchant_name ILIKE %s OR t.description ILIKE %s OR t.notes ILIKE %s)")
@@ -112,7 +115,10 @@ async def list_transactions(
 
     async with db.connection() as conn:
         async with conn.cursor() as cur:
-            await cur.execute(f"SELECT COUNT(*) AS cnt FROM fin.transactions t WHERE {where_sql}", params)  # noqa: S608
+            await cur.execute(
+                f"SELECT COUNT(*) AS cnt FROM fin.transactions t JOIN fin.accounts a ON a.id = t.account_id WHERE {where_sql}",  # noqa: S608
+                params,
+            )
             total = int((await cur.fetchone())["cnt"])
 
             await cur.execute(

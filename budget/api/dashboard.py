@@ -171,10 +171,13 @@ async def get_dashboard(
             await cur.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) AS inflow,
-                    COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) AS spending
-                FROM fin.transactions
-                WHERE posted_date >= %s AND posted_date < %s AND is_transfer = FALSE
+                    COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflow,
+                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spending
+                FROM fin.transactions t
+                JOIN fin.accounts a ON a.id = t.account_id
+                WHERE a.is_active = TRUE
+                  AND t.posted_date >= %s AND t.posted_date < %s
+                  AND t.is_transfer = FALSE
                 """,
                 (month_start, month_end),
             )
@@ -203,6 +206,7 @@ async def get_dashboard(
                     ON t.category_id = c.id
                     AND t.posted_date >= %s AND t.posted_date < %s
                     AND t.is_transfer = FALSE
+                    AND EXISTS (SELECT 1 FROM fin.accounts a WHERE a.id = t.account_id AND a.is_active = TRUE)
                 WHERE c.is_active = TRUE AND c.kind IN ('expense', 'debt', 'savings')
                 GROUP BY c.id
                 ORDER BY spent DESC, c.sort_order, c.name
@@ -246,6 +250,7 @@ async def get_dashboard(
                 FROM fin.transactions t
                 JOIN fin.accounts a ON a.id = t.account_id
                 LEFT JOIN fin.categories c ON c.id = t.category_id
+                WHERE a.is_active = TRUE
                 ORDER BY t.posted_date DESC, t.id DESC
                 LIMIT 12
                 """

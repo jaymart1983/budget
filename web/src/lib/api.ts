@@ -50,6 +50,7 @@ export interface Account {
 	is_asset: boolean;
 	include_in_net_worth: boolean;
 	is_active: boolean;
+	external_id?: string | null;
 	last_synced_at?: string | null;
 	notes?: string;
 	holdings?: Holding[];

@@ -417,3 +417,150 @@ async def test_gemini_chat_function_calling_preserves_thought_signature() -> Non
     assert second_contents[1]["parts"][0]["thoughtSignature"] == "sig-test-12345"
     assert second_contents[2]["parts"][0]["functionResponse"]["name"] == "update_account"
 
+
+@pytest.mark.asyncio
+async def test_simplefin_sync_skips_hidden_accounts() -> None:
+    """Hidden (is_active=False) accounts must be skipped during SimpleFIN sync (balances, holdings, txs)."""
+    from budget.services.simplefin import sync_simplefin_to_db
+
+    updated_account_ids: list[int] = []
+    snapshot_account_ids: list[int] = []
+    holding_account_ids: list[int] = []
+    tx_account_ids: list[int] = []
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._next: dict[str, object] | None = None
+
+        async def __aenter__(self) -> FakeCursor:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def execute(self, sql: str, params: tuple[object, ...] | list[object] = ()) -> None:
+            norm = " ".join(sql.split()).upper()
+            if norm.startswith("INSERT INTO OPS.SYNC_RUNS"):
+                self._next = {"id": 99}
+            elif "FROM FIN.INSTITUTIONS WHERE EXTERNAL_ORG_ID" in norm:
+                self._next = {"id": 10}
+            elif "SELECT ID, IS_ACTIVE FROM FIN.ACCOUNTS WHERE EXTERNAL_ID" in norm:
+                ext_id = params[0]
+                if ext_id == "fid-old-401k":
+                    self._next = {"id": 6, "is_active": False}
+                elif ext_id == "fid-active-ira":
+                    self._next = {"id": 7, "is_active": True}
+                else:
+                    self._next = None
+            elif norm.startswith("UPDATE FIN.ACCOUNTS"):
+                updated_account_ids.append(int(params[-1]))
+                self._next = None
+            elif norm.startswith("INSERT INTO FIN.ACCOUNT_BALANCE_SNAPSHOTS"):
+                snapshot_account_ids.append(int(params[0]))
+                self._next = None
+            elif norm.startswith("INSERT INTO FIN.HOLDINGS"):
+                holding_account_ids.append(int(params[0]))
+                self._next = None
+            elif norm.startswith("INSERT INTO FIN.TRANSACTIONS"):
+                tx_account_ids.append(int(params[0]))
+                self._next = {"was_inserted": True}
+            else:
+                self._next = None
+
+        async def fetchone(self) -> dict[str, object] | None:
+            return self._next
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.committed = 0
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        async def commit(self) -> None:
+            self.committed += 1
+
+        async def rollback(self) -> None:
+            return None
+
+    simplefin_payload = {
+        "errors": [],
+        "accounts": [
+            {
+                "id": "fid-old-401k",
+                "name": "Old Employer 401(k)",
+                "currency": "USD",
+                "balance": "12345.67",
+                "available-balance": "12345.67",
+                "balance-date": 1766102400,
+                "org": {"domain": "fidelity.com", "name": "Fidelity", "id": "fidelity-org"},
+                "holdings": [
+                    {
+                        "id": "h-old",
+                        "symbol": "FXAIX",
+                        "description": "Fidelity 500 Index",
+                        "shares": "50",
+                        "cost_basis": "10000",
+                        "market_value": "12345.67",
+                    }
+                ],
+                "transactions": [
+                    {
+                        "id": "tx-old-1",
+                        "posted": 1766102400,
+                        "amount": "-25.00",
+                        "description": "Quarterly Recordkeeping Fee",
+                    }
+                ],
+            },
+            {
+                "id": "fid-active-ira",
+                "name": "Fidelity Roth IRA",
+                "currency": "USD",
+                "balance": "54321.00",
+                "available-balance": "54321.00",
+                "balance-date": 1766102400,
+                "org": {"domain": "fidelity.com", "name": "Fidelity", "id": "fidelity-org"},
+                "holdings": [
+                    {
+                        "id": "h-act",
+                        "symbol": "FSKAX",
+                        "description": "Fidelity Total Market",
+                        "shares": "100",
+                        "cost_basis": "40000",
+                        "market_value": "54321.00",
+                    }
+                ],
+                "transactions": [
+                    {
+                        "id": "tx-act-1",
+                        "posted": 1766102400,
+                        "amount": "500.00",
+                        "description": "Monthly IRA Contribution",
+                    }
+                ],
+            },
+        ],
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=simplefin_payload)
+
+    conn = FakeConn()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        summary = await sync_simplefin_to_db(
+            conn,
+            "https://<username>:<password>@bridge.example.invalid/simplefin",
+            http_client=client,
+        )
+
+    assert summary["accounts_synced"] == 1
+    assert summary["accounts_hidden_skipped"] == 1
+    assert summary["holdings_synced"] == 1
+    assert summary["transactions_added"] == 1
+    assert updated_account_ids == [7]
+    assert snapshot_account_ids == [7]
+    assert holding_account_ids == [7]
+    assert tx_account_ids == [7]
+
+

@@ -548,3 +548,57 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             )
             assert dev_mcp.status_code == 200
 
+            # Hide / Unhide account isolation across accounts, transactions, dashboard, and views
+            old_401k_res = await client.post(
+                "/api/accounts",
+                json={
+                    "code": "FID-OLD401K",
+                    "name": "Fidelity Old Employer 401(k)",
+                    "institution_name": "Fidelity",
+                    "account_type": "retirement",
+                    "current_balance": 15000.00,
+                },
+                headers=origin_hdr,
+            )
+            assert old_401k_res.status_code == 201
+            old_401k_id = old_401k_res.json()["account"]["id"]
+
+            tx_401k = await client.post(
+                "/api/transactions",
+                json={
+                    "account_id": old_401k_id,
+                    "posted_date": today_str,
+                    "amount": -42.50,
+                    "merchant_name": "OLD 401K FEE",
+                    "description": "Quarterly plan fee",
+                },
+                headers=origin_hdr,
+            )
+            assert tx_401k.status_code == 201
+
+            # Hide the old 401(k)
+            hide_res = await client.delete(f"/api/accounts/{old_401k_id}", headers=origin_hdr)
+            assert hide_res.status_code == 200
+
+            accts_after_hide = (await client.get("/api/accounts")).json()
+            assert all(a["id"] != old_401k_id for a in accts_after_hide["accounts"])
+            assert any(a["id"] == old_401k_id for a in accts_after_hide["hidden_accounts"])
+
+            # Hidden account transactions must not appear in default /api/transactions or /api/dashboard
+            txs_after_hide = (await client.get("/api/transactions", params={"q": "OLD 401K FEE"})).json()
+            assert txs_after_hide["total"] == 0
+            assert txs_after_hide["items"] == []
+
+            dash_after_hide = (await client.get("/api/dashboard")).json()
+            assert all(t["account_id"] != old_401k_id for t in dash_after_hide["recent_transactions"])
+
+            # Restore the hidden account
+            restore_res = await client.post(f"/api/accounts/{old_401k_id}/restore", headers=origin_hdr)
+            assert restore_res.status_code == 200
+            assert restore_res.json()["account"]["is_active"] is True
+
+            accts_after_restore = (await client.get("/api/accounts")).json()
+            assert any(a["id"] == old_401k_id for a in accts_after_restore["accounts"])
+            assert all(a["id"] != old_401k_id for a in accts_after_restore["hidden_accounts"])
+
+

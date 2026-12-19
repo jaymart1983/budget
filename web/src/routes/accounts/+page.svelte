@@ -12,6 +12,10 @@
 	import { appState } from '$lib/state.svelte';
 
 	let accounts = $state<Account[]>([]);
+	let hiddenAccounts = $state<Account[]>([]);
+	let showHidden = $state(false);
+	let hidingId = $state<number | null>(null);
+	let restoringId = $state<number | null>(null);
 	let holdingsByAccount = $state<Record<number, Holding[]>>({});
 	let loading = $state(true);
 	let syncing = $state(false);
@@ -50,8 +54,11 @@
 		loading = true;
 		errorMsg = '';
 		try {
-			const res = await apiFetch<{ items?: Account[] } | Account[]>('/api/accounts');
+			const res = await apiFetch<
+				{ items?: Account[]; hidden_accounts?: Account[] } | Account[]
+			>('/api/accounts');
 			accounts = Array.isArray(res) ? res : (res.items ?? []);
+			hiddenAccounts = Array.isArray(res) ? [] : (res.hidden_accounts ?? []);
 			const map: Record<number, Holding[]> = {};
 			for (const a of accounts) {
 				if (a.holdings && a.holdings.length > 0) {
@@ -81,8 +88,16 @@
 	async function syncSimpleFin() {
 		syncing = true;
 		try {
-			await apiFetch('/api/sync/simplefin', { method: 'POST' });
-			appState.notify('SimpleFIN bank sync complete');
+			const res = await apiFetch<{ accounts_synced?: number; accounts_hidden_skipped?: number }>(
+				'/api/sync/simplefin',
+				{ method: 'POST' }
+			);
+			const skipped = res?.accounts_hidden_skipped ?? 0;
+			appState.notify(
+				skipped > 0
+					? `SimpleFIN sync complete (${skipped} hidden account${skipped === 1 ? '' : 's'} skipped)`
+					: 'SimpleFIN bank sync complete'
+			);
 			await loadAccounts();
 		} catch (err) {
 			appState.notify(
@@ -167,17 +182,51 @@
 		}
 	}
 
+	async function hideAccount(acc: Account) {
+		hidingId = acc.id;
+		try {
+			await apiFetch(`/api/accounts/${acc.id}`, { method: 'DELETE' });
+			appState.notify(
+				`Hidden "${acc.name}" — excluded from totals & skipped on future SimpleFIN syncs`
+			);
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to hide account', 'err');
+		} finally {
+			hidingId = null;
+		}
+	}
+
+	async function restoreAccount(acc: Account) {
+		restoringId = acc.id;
+		try {
+			await apiFetch(`/api/accounts/${acc.id}/restore`, { method: 'POST' });
+			appState.notify(
+				acc.external_id
+					? `Restored "${acc.name}" — will resume syncing on next SimpleFIN sync`
+					: `Restored "${acc.name}"`
+			);
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to restore account', 'err');
+		} finally {
+			restoringId = null;
+		}
+	}
+
 	async function archiveEditAccount() {
 		if (!editModalAcc) return;
 		archivingAcc = true;
 		try {
 			const label = editModalAcc.name;
 			await apiFetch(`/api/accounts/${editModalAcc.id}`, { method: 'DELETE' });
-			appState.notify(`Archived "${label}"`);
+			appState.notify(
+				`Hidden "${label}" — excluded from totals & skipped on future SimpleFIN syncs`
+			);
 			editModalAcc = null;
 			await loadAccounts();
 		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to archive account', 'err');
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to hide account', 'err');
 		} finally {
 			archivingAcc = false;
 		}
@@ -267,7 +316,7 @@
 	<div>
 		<h2 style="margin: 0; font-size: 20px;">Accounts, Investments &amp; Net Worth</h2>
 		<p class="card-subtitle">
-			Click <strong>Rename / Edit</strong> on any account to set a friendly name or short code (e.g. WF-J, WF-CC) — custom names are preserved across SimpleFIN syncs
+			Click <strong>Rename / Edit</strong> to set friendly names or <strong>Hide</strong> on any synced account (like old 401(k)s) to exclude it from totals and automatically skip it on future SimpleFIN syncs
 		</p>
 	</div>
 	<div class="row">
@@ -288,7 +337,9 @@
 	<div class="kpi-card accent">
 		<span class="kpi-label">Net Worth</span>
 		<span class="kpi-value num">{fmtMoney(netWorth, true)}</span>
-		<span class="kpi-meta muted">{accounts.length} active accounts</span>
+		<span class="kpi-meta muted">
+			{accounts.length} active{#if hiddenAccounts.length > 0} · {hiddenAccounts.length} hidden{/if}
+		</span>
 	</div>
 	<div class="kpi-card">
 		<span class="kpi-label">Total Assets</span>
@@ -420,6 +471,15 @@
 												Holdings ({holdings.length})
 											</button>
 										{/if}
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs hide-btn"
+											title="Hide account and automatically skip it on future SimpleFIN syncs"
+											disabled={hidingId === acc.id}
+											onclick={() => hideAccount(acc)}
+										>
+											{hidingId === acc.id ? 'Hiding…' : 'Hide'}
+										</button>
 									{/if}
 								</div>
 							</div>
@@ -460,6 +520,71 @@
 			{/if}
 		</section>
 	{/each}
+
+	{#if hiddenAccounts.length > 0}
+		<section class="card hidden-drawer">
+			<div class="row-between" style="align-items: center;">
+				<div>
+					<h3 class="card-title" style="margin: 0;">
+						Hidden / Ignored Accounts ({hiddenAccounts.length})
+					</h3>
+					<p class="card-subtitle" style="margin: 3px 0 0;">
+						Excluded from Net Worth, Dashboard, Ledger, Debt Payoff, and skipped automatically on future SimpleFIN syncs.
+					</p>
+				</div>
+				<button
+					type="button"
+					class="btn btn-sm"
+					onclick={() => (showHidden = !showHidden)}
+				>
+					{showHidden ? 'Collapse' : `Show (${hiddenAccounts.length})`}
+				</button>
+			</div>
+
+			{#if showHidden}
+				<div class="stack" style="gap: 8px; margin-top: 12px;">
+					{#each hiddenAccounts as acc (acc.id)}
+						<div class="acct-row hidden-row">
+							<div class="row-between">
+								<div>
+									<div class="row" style="gap: 8px;">
+										<span class="badge">{acc.code}</span>
+										<strong class="muted">{acc.name}</strong>
+										{#if acc.institution_name}
+											<span class="dim" style="font-size: 12px;">{acc.institution_name}</span>
+										{/if}
+										{#if acc.external_id}
+											<span class="badge badge-amber">SimpleFIN ignored</span>
+										{/if}
+									</div>
+									<div class="dim" style="font-size: 12px; margin-top: 3px;">
+										Type: {acc.account_type.replace('_', ' ')}
+										{#if acc.last_synced_at}
+											· Last synced before hiding: {fmtDateTime(acc.last_synced_at)}
+										{/if}
+									</div>
+								</div>
+
+								<div class="row">
+									<span class="num dim" style="font-size: 15px;">
+										{fmtMoney(Math.abs(acc.current_balance))}
+									</span>
+									<button
+										type="button"
+										class="btn btn-primary btn-xs"
+										disabled={restoringId === acc.id}
+										onclick={() => restoreAccount(acc)}
+									>
+										{restoringId === acc.id ? 'Restoring…' : 'Unhide / Restore'}
+									</button>
+								</div>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</section>
+	{/if}
 {/if}
 
 {#if editModalAcc}
@@ -522,7 +647,7 @@
 					disabled={archivingAcc || savingEdit}
 					onclick={archiveEditAccount}
 				>
-					{archivingAcc ? 'Archiving…' : 'Archive / Hide'}
+					{archivingAcc ? 'Hiding…' : 'Hide Account'}
 				</button>
 				<div class="row">
 					<button type="button" class="btn" onclick={() => (editModalAcc = null)}>Cancel</button>
@@ -600,5 +725,22 @@
 		border: 1px solid var(--border);
 		border-radius: 12px;
 		padding: 13px 15px;
+	}
+
+	.hide-btn {
+		color: var(--muted);
+	}
+
+	.hide-btn:hover {
+		color: var(--red, #f87171);
+	}
+
+	.hidden-drawer {
+		border-style: dashed;
+		opacity: 0.92;
+	}
+
+	.hidden-row {
+		opacity: 0.85;
 	}
 </style>

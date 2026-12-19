@@ -500,7 +500,8 @@ async def detect_and_pair_transfers(conn: Any, days_window: int = 4) -> int:
                    t.description, t.category_id, a.account_type
             FROM fin.transactions t
             JOIN fin.accounts a ON a.id = t.account_id
-            WHERE t.transfer_pair_id IS NULL
+            WHERE a.is_active = TRUE
+              AND t.transfer_pair_id IS NULL
               AND t.amount <> 0
             ORDER BY t.posted_date ASC, t.id ASC
             """
@@ -648,7 +649,9 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             """
             SELECT t.id, t.account_id, t.posted_date, t.amount, t.merchant_name, t.description
             FROM fin.transactions t
-            WHERE t.posted_date >= %s
+            JOIN fin.accounts a ON a.id = t.account_id
+            WHERE a.is_active = TRUE
+              AND t.posted_date >= %s
               AND t.posted_date < %s
               AND t.amount < 0
               AND t.is_transfer = FALSE
@@ -837,8 +840,10 @@ async def match_receipt_to_transaction(
             SELECT t.id, t.posted_date, t.transacted_date, t.amount, t.merchant_name,
                    t.description, COALESCE(c.name, '') AS category_name
             FROM fin.transactions t
+            JOIN fin.accounts a ON a.id = t.account_id
             LEFT JOIN fin.categories c ON c.id = t.category_id
-            WHERE (t.posted_date BETWEEN %s AND %s OR t.transacted_date BETWEEN %s AND %s)
+            WHERE a.is_active = TRUE
+              AND (t.posted_date BETWEEN %s AND %s OR t.transacted_date BETWEEN %s AND %s)
               AND t.amount < 0
               AND t.is_transfer = FALSE
               AND NOT EXISTS (

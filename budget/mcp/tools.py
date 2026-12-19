@@ -164,10 +164,13 @@ def register_tools(server: MCPServer) -> None:
                     await cur.execute(
                         """
                         SELECT
-                            COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) AS inflow,
-                            COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) AS spending
-                        FROM fin.transactions
-                        WHERE posted_date >= %s AND posted_date < %s AND is_transfer = FALSE
+                            COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflow,
+                            COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spending
+                        FROM fin.transactions t
+                        JOIN fin.accounts a ON a.id = t.account_id
+                        WHERE a.is_active = TRUE
+                          AND t.posted_date >= %s AND t.posted_date < %s
+                          AND t.is_transfer = FALSE
                         """,
                         (ms, me),
                     )
@@ -350,6 +353,7 @@ def register_tools(server: MCPServer) -> None:
                             ON t.category_id = c.id
                             AND t.posted_date >= %s AND t.posted_date < %s
                             AND t.is_transfer = FALSE
+                            AND EXISTS (SELECT 1 FROM fin.accounts a WHERE a.id = t.account_id AND a.is_active = TRUE)
                         WHERE c.is_active = TRUE AND c.kind IN ('expense', 'debt', 'savings')
                         GROUP BY c.id
                         ORDER BY spent DESC, c.name
@@ -361,13 +365,15 @@ def register_tools(server: MCPServer) -> None:
                     await cur.execute(
                         """
                         SELECT
-                            merchant_name,
+                            t.merchant_name,
                             COUNT(*) AS tx_count,
-                            SUM(ABS(amount)) AS total_spent
-                        FROM fin.transactions
-                        WHERE posted_date >= %s AND posted_date < %s
-                          AND is_transfer = FALSE AND amount < 0
-                        GROUP BY merchant_name
+                            SUM(ABS(t.amount)) AS total_spent
+                        FROM fin.transactions t
+                        JOIN fin.accounts a ON a.id = t.account_id
+                        WHERE a.is_active = TRUE
+                          AND t.posted_date >= %s AND t.posted_date < %s
+                          AND t.is_transfer = FALSE AND t.amount < 0
+                        GROUP BY t.merchant_name
                         ORDER BY total_spent DESC
                         LIMIT 25
                         """,

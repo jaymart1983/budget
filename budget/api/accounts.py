@@ -95,13 +95,25 @@ async def list_accounts(
             await cur.execute(
                 """
                 SELECT
+                    a.*, COALESCE(i.name, 'Manual') AS institution_name
+                FROM fin.accounts a
+                LEFT JOIN fin.institutions i ON i.id = a.institution_id
+                WHERE a.is_active = FALSE
+                ORDER BY COALESCE(i.name, 'Manual'), a.name
+                """
+            )
+            hidden_accounts = serialize_rows(await cur.fetchall())
+
+            await cur.execute(
+                """
+                SELECT
                     s.snapshot_date AS date,
                     COALESCE(SUM(CASE WHEN a.is_asset THEN s.balance ELSE 0 END), 0) AS assets,
                     COALESCE(SUM(CASE WHEN NOT a.is_asset THEN ABS(s.balance) ELSE 0 END), 0) AS liabilities,
                     COALESCE(SUM(CASE WHEN a.is_asset THEN s.balance ELSE -ABS(s.balance) END), 0) AS net_worth
                 FROM fin.account_balance_snapshots s
                 JOIN fin.accounts a ON a.id = s.account_id
-                WHERE a.include_in_net_worth = TRUE
+                WHERE a.is_active = TRUE AND a.include_in_net_worth = TRUE
                 GROUP BY s.snapshot_date
                 ORDER BY s.snapshot_date ASC
                 LIMIT 180
@@ -115,7 +127,13 @@ async def list_accounts(
             for a in accounts:
                 a["holdings"] = by_acct_holdings.get(int(a["id"]), [])
 
-    return {"items": accounts, "accounts": accounts, "holdings": holdings, "net_worth_history": history}
+    return {
+        "items": accounts,
+        "accounts": accounts,
+        "hidden_accounts": hidden_accounts,
+        "holdings": holdings,
+        "net_worth_history": history,
+    }
 
 
 @router.get("/api/accounts/{account_id}/holdings")
@@ -271,6 +289,25 @@ async def deactivate_account(
                 raise HTTPException(status_code=404, detail="Account not found")
         await conn.commit()
     return {"ok": True}
+
+
+@router.post("/api/accounts/{account_id}/restore")
+async def restore_account(
+    account_id: int,
+    _user: UserContext = Depends(require_user),
+    db: DatabasePools = Depends(get_db),
+) -> dict[str, Any]:
+    async with db.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE fin.accounts SET is_active = TRUE, updated_at = NOW() WHERE id = %s RETURNING *",
+                (account_id,),
+            )
+            acct = await cur.fetchone()
+            if not acct:
+                raise HTTPException(status_code=404, detail="Account not found")
+        await conn.commit()
+    return {"ok": True, "account": serialize_row(acct)}
 
 
 @router.post("/api/accounts/{account_id}/balance")

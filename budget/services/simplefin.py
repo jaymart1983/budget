@@ -490,14 +490,18 @@ async def sync_simplefin_to_db(
                     inst_id = int((await cur.fetchone())["id"])
                 inst_id_by_ext[inst["external_org_id"]] = inst_id
 
+            accounts_hidden_skipped = 0
             for acct in data["accounts"]:
                 inst_id = inst_id_by_ext.get(acct["institution_external_id"])
                 await cur.execute(
-                    "SELECT id FROM fin.accounts WHERE external_id = %s LIMIT 1",
+                    "SELECT id, is_active FROM fin.accounts WHERE external_id = %s LIMIT 1",
                     (acct["external_id"],),
                 )
                 existing_acct = await cur.fetchone()
                 if existing_acct:
+                    if not existing_acct.get("is_active", True):
+                        accounts_hidden_skipped += 1
+                        continue
                     acct_id = int(existing_acct["id"])
                     await cur.execute(
                         """
@@ -693,6 +697,7 @@ async def sync_simplefin_to_db(
         "sync_run_id": sync_run_id,
         "status": "succeeded",
         "accounts_synced": len(acct_id_by_ext),
+        "accounts_hidden_skipped": accounts_hidden_skipped,
         "transactions_added": tx_added,
         "transactions_updated": tx_updated,
         "holdings_synced": holdings_synced,

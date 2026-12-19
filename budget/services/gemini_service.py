@@ -486,8 +486,10 @@ async def build_financial_context_snapshot(
             SELECT COALESCE(c.name, 'Uncategorized') AS category_name,
                    SUM(ABS(t.amount)) AS spent
             FROM fin.transactions t
+            JOIN fin.accounts a ON a.id = t.account_id
             LEFT JOIN fin.categories c ON c.id = t.category_id
-            WHERE t.is_transfer = FALSE
+            WHERE a.is_active = TRUE
+              AND t.is_transfer = FALSE
               AND t.amount < 0
               AND t.posted_date >= %s
               AND t.posted_date < (%s + INTERVAL '1 month')
@@ -507,6 +509,7 @@ async def build_financial_context_snapshot(
             FROM fin.transactions t
             JOIN fin.accounts a ON a.id = t.account_id
             LEFT JOIN fin.categories c ON c.id = t.category_id
+            WHERE a.is_active = TRUE
             ORDER BY t.posted_date DESC, t.id DESC
             LIMIT 25
             """

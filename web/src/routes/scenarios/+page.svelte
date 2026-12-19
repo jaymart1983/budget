@@ -10,6 +10,7 @@
 		type ScenarioItem
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
+	import MoneyInput from '$lib/components/MoneyInput.svelte';
 
 	let activeTab = $state<'scenarios' | 'retirement' | 'mortgage' | 'debt'>('scenarios');
 	let scenarios = $state<BudgetScenario[]>([]);
@@ -77,26 +78,67 @@
 	} | null>(null);
 	let calcMortBusy = $state(false);
 
-	// Debt Payoff (Avalanche vs Snowball)
+	// Debt Payoff (Avalanche vs Snowball) — directly backed by live liability accounts
 	interface DebtEntry {
+		key: string;
+		account_id: number | null;
+		account_code: string;
+		account_type: string;
 		name: string;
 		balance: number;
 		apr: number;
+		saved_apr: number | null;
 		min_payment: number;
+		included: boolean;
 	}
-	let debts = $state<DebtEntry[]>([
-		{ name: 'Student Loan A (SoFi)', balance: 24000, apr: 6.5, min_payment: 320 },
-		{ name: 'Student Loan B (Aidvantage)', balance: 14500, apr: 4.9, min_payment: 185 },
-		{ name: 'Auto Loan', balance: 16000, apr: 5.4, min_payment: 360 }
-	]);
+
+	interface PayoffOrderRow {
+		name: string;
+		starting_balance: number;
+		apr: number;
+		paid_off_month: number;
+		paid_off_date: string;
+		total_interest_paid: number;
+	}
+
+	let debts = $state<DebtEntry[]>([]);
 	let debtExtraMonthly = $state(400);
 	let loadingAccountDebts = $state(false);
+	let savingAprAccountId = $state<number | null>(null);
+	let orderView = $state<'avalanche' | 'snowball'>('avalanche');
 	let debtResult = $state<{
-		avalanche: { months: number; total_interest: number; total_paid: number };
-		snowball: { months: number; total_interest: number; total_paid: number };
-		interest_savings_avalanche?: number;
+		avalanche: {
+			months: number;
+			debt_free_date: string;
+			total_interest: number;
+			total_paid: number;
+			capped: boolean;
+			order: PayoffOrderRow[];
+		};
+		snowball: {
+			months: number;
+			debt_free_date: string;
+			total_interest: number;
+			total_paid: number;
+			capped: boolean;
+			order: PayoffOrderRow[];
+		};
+		interest_savings_avalanche: number;
+		months_saved_by_avalanche: number;
 	} | null>(null);
 	let calcDebtBusy = $state(false);
+
+	let includedDebts = $derived(debts.filter((d) => d.included && Number(d.balance) > 0));
+	let totalSelectedDebt = $derived(includedDebts.reduce((s, d) => s + Number(d.balance), 0));
+	let totalSelectedMin = $derived(includedDebts.reduce((s, d) => s + Number(d.min_payment), 0));
+	let totalMonthlyDebtCommit = $derived(totalSelectedMin + Number(debtExtraMonthly || 0));
+
+	function fmtMonthYear(isoDate: string): string {
+		if (!isoDate) return '—';
+		const parsed = new Date(`${isoDate}T00:00:00`);
+		if (Number.isNaN(parsed.getTime())) return isoDate;
+		return parsed.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+	}
 
 	async function loadMortgageRates() {
 		try {
@@ -118,49 +160,120 @@
 		void calcMortgage();
 	}
 
-	async function loadDebtsFromAccounts() {
+	async function loadDebtsFromAccounts(silent = false) {
 		loadingAccountDebts = true;
 		try {
 			const res = await apiFetch<{ items?: Array<Record<string, unknown>> }>('/api/accounts');
 			const list = res.items ?? [];
 			const liabilities = list.filter(
 				(a) =>
-					!a.is_asset &&
+					(!a.is_asset || ['credit_card', 'loan', 'mortgage'].includes(String(a.account_type ?? ''))) &&
 					['credit_card', 'loan', 'mortgage'].includes(String(a.account_type ?? '')) &&
 					Math.abs(Number(a.current_balance ?? 0)) > 0
 			);
-			if (liabilities.length === 0) {
-				appState.notify('No active debt accounts with positive balances found.', 'info');
-				return;
+			const existingById = new Map<number, DebtEntry>();
+			for (const d of debts) {
+				if (d.account_id != null) existingById.set(d.account_id, d);
 			}
-			debts = liabilities.map((a) => {
+			const customRows = debts.filter((d) => d.account_id === null);
+
+			const mapped: DebtEntry[] = liabilities.map((a) => {
+				const accId = Number(a.id);
+				const prev = existingById.get(accId);
+				const accType = String(a.account_type ?? 'loan');
 				const bal = Math.round(Math.abs(Number(a.current_balance ?? 0)) * 100) / 100;
-				const rawApr = Number(a.interest_rate ?? 0);
-				const aprPct =
-					rawApr > 0
+				const rawApr = a.interest_rate != null && a.interest_rate !== '' ? Number(a.interest_rate) : null;
+				const savedAprPct =
+					rawApr != null && rawApr > 0
 						? rawApr > 1
-							? rawApr
+							? Math.round(rawApr * 100) / 100
 							: Math.round(rawApr * 10000) / 100
-						: String(a.account_type) === 'credit_card'
-							? 21.99
-							: String(a.account_type) === 'mortgage'
-								? 6.5
-								: 6.0;
-				const estMin = Math.max(25, Math.round(bal * (String(a.account_type) === 'credit_card' ? 0.025 : 0.012)));
+						: null;
+				const fallbackApr = accType === 'credit_card' ? 21.99 : accType === 'mortgage' ? 6.5 : 6.0;
+				const estMin =
+					accType === 'credit_card'
+						? Math.max(25, Math.round(bal * 0.025 * 100) / 100)
+						: accType === 'mortgage'
+							? Math.max(100, Math.round(bal * 0.0063 * 100) / 100)
+							: Math.max(25, Math.round(bal * 0.015 * 100) / 100);
 				return {
+					key: `acct-${accId}`,
+					account_id: accId,
+					account_code: String(a.code ?? ''),
+					account_type: accType,
 					name: String(a.name ?? a.code ?? 'Debt'),
 					balance: bal,
-					apr: aprPct,
-					min_payment: estMin
+					apr: savedAprPct ?? prev?.apr ?? fallbackApr,
+					saved_apr: savedAprPct,
+					min_payment: prev?.min_payment ?? estMin,
+					included: prev ? prev.included : accType !== 'mortgage'
 				};
 			});
-			appState.notify(`Loaded ${debts.length} debt accounts (review APR & min payments)`);
-			await calcDebtPayoff();
+
+			// Sort: non-mortgage debts first (highest APR -> smallest balance), mortgage at the bottom
+			mapped.sort((a, b) => {
+				if ((a.account_type === 'mortgage') !== (b.account_type === 'mortgage')) {
+					return a.account_type === 'mortgage' ? 1 : -1;
+				}
+				return b.apr - a.apr || a.balance - b.balance;
+			});
+
+			debts = [...mapped, ...customRows];
+			if (!silent) {
+				appState.notify(
+					mapped.length > 0
+						? `Synced ${mapped.length} live debt accounts from Accounts`
+						: 'No active debt accounts with positive balances found.',
+					mapped.length > 0 ? 'ok' : 'info'
+				);
+			}
+			if (debts.some((d) => d.included && d.balance > 0)) {
+				await calcDebtPayoff();
+			} else {
+				debtResult = null;
+			}
 		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to load accounts', 'err');
+			if (!silent) {
+				appState.notify(err instanceof ApiError ? err.detail : 'Failed to load accounts', 'err');
+			}
 		} finally {
 			loadingAccountDebts = false;
 		}
+	}
+
+	async function saveDebtAprToAccount(d: DebtEntry) {
+		if (d.account_id == null) return;
+		savingAprAccountId = d.account_id;
+		try {
+			await apiFetch(`/api/accounts/${d.account_id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ interest_rate: Number(d.apr) / 100 })
+			});
+			d.saved_apr = Number(d.apr);
+			appState.notify(`Saved ${Number(d.apr).toFixed(2)}% APR to ${d.account_code || d.name}`);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to save APR', 'err');
+		} finally {
+			savingAprAccountId = null;
+		}
+	}
+
+	function addCustomDebt() {
+		debts = [
+			...debts,
+			{
+				key: `custom-${Date.now()}`,
+				account_id: null,
+				account_code: 'CUSTOM',
+				account_type: 'loan',
+				name: 'Custom Debt',
+				balance: 5000,
+				apr: 7.25,
+				saved_apr: null,
+				min_payment: 125,
+				included: true
+			}
+		];
 	}
 
 	async function loadScenarios() {
@@ -379,40 +492,61 @@
 
 	async function calcDebtPayoff(e?: SubmitEvent) {
 		e?.preventDefault();
+		const active = debts.filter((d) => d.included && Number(d.balance) > 0);
+		if (active.length === 0) {
+			debtResult = null;
+			if (e) appState.notify('Select at least one debt with a balance above $0.', 'info');
+			return;
+		}
 		calcDebtBusy = true;
 		try {
 			const raw = await apiFetch<Record<string, unknown>>('/api/calculators/debt-payoff', {
 				method: 'POST',
 				body: JSON.stringify({
-					extra_monthly_budget: Number(debtExtraMonthly),
-					extra_monthly_payment: Number(debtExtraMonthly),
+					extra_monthly_budget: Number(debtExtraMonthly) || 0,
 					strategy: 'avalanche',
-					debts: debts.map((d) => ({
-						name: d.name,
-						balance: Number(d.balance),
-						apr: Number(d.apr) / 100,
-						annual_rate: Number(d.apr) / 100,
-						min_payment: Number(d.min_payment)
+					debts: active.map((d) => ({
+						name: d.name.trim() || d.account_code || 'Debt',
+						balance: Number(d.balance) || 0,
+						apr: (Number(d.apr) || 0) / 100,
+						min_payment: Number(d.min_payment) || 0
 					}))
 				})
 			});
 			const comp = (raw.comparison ?? {}) as Record<string, unknown>;
-			const aval = (raw.avalanche ?? {}) as Record<string, unknown>;
-			const snow = (raw.snowball ?? {}) as Record<string, unknown>;
+			const parseOrder = (arr: unknown): PayoffOrderRow[] =>
+				Array.isArray(arr)
+					? arr.map((r) => {
+							const o = r as Record<string, unknown>;
+							return {
+								name: String(o.name ?? ''),
+								starting_balance: Number(o.starting_balance ?? 0),
+								apr: Number(o.apr ?? 0),
+								paid_off_month: Number(o.paid_off_month ?? 0),
+								paid_off_date: String(o.paid_off_date ?? ''),
+								total_interest_paid: Number(o.total_interest_paid ?? 0)
+							};
+						})
+					: [];
 			debtResult = {
 				avalanche: {
-					months: Number(comp.avalanche_months ?? aval.months ?? aval.months_to_debt_free ?? 0),
-					total_interest: Number(comp.avalanche_interest ?? aval.total_interest ?? aval.total_interest_paid ?? 0),
-					total_paid: Number(comp.avalanche_total_paid ?? aval.total_paid ?? 0)
+					months: Number(comp.avalanche_months ?? 0),
+					debt_free_date: String(comp.avalanche_debt_free_date ?? ''),
+					total_interest: Number(comp.avalanche_interest ?? 0),
+					total_paid: Number(comp.avalanche_total_paid ?? 0),
+					capped: Boolean(comp.avalanche_capped),
+					order: parseOrder(raw.avalanche_payoff_order ?? raw.payoff_order)
 				},
 				snowball: {
-					months: Number(comp.snowball_months ?? snow.months ?? snow.months_to_debt_free ?? 0),
-					total_interest: Number(comp.snowball_interest ?? snow.total_interest ?? snow.total_interest_paid ?? 0),
-					total_paid: Number(comp.snowball_total_paid ?? snow.total_paid ?? 0)
+					months: Number(comp.snowball_months ?? 0),
+					debt_free_date: String(comp.snowball_debt_free_date ?? ''),
+					total_interest: Number(comp.snowball_interest ?? 0),
+					total_paid: Number(comp.snowball_total_paid ?? 0),
+					capped: Boolean(comp.snowball_capped),
+					order: parseOrder(raw.snowball_payoff_order)
 				},
-				interest_savings_avalanche: Number(
-					comp.interest_saved_by_avalanche ?? raw.interest_savings_avalanche ?? 0
-				)
+				interest_savings_avalanche: Number(comp.interest_saved_by_avalanche ?? 0),
+				months_saved_by_avalanche: Number(comp.months_saved_by_avalanche ?? 0)
 			};
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Debt payoff calc failed', 'err');
@@ -429,6 +563,7 @@
 		const _v = appState.dataVersion;
 		if (_v > 0) {
 			void loadScenarios();
+			void loadDebtsFromAccounts(true);
 		}
 	});
 
@@ -437,7 +572,7 @@
 		void loadMortgageRates();
 		void calcRetirement();
 		void calcMortgage();
-		void calcDebtPayoff();
+		void loadDebtsFromAccounts(true);
 	});
 </script>
 
@@ -545,12 +680,12 @@
 			<h3 class="card-title">401(k) &amp; Retirement Growth Inputs</h3>
 			<div class="form-row">
 				<div class="field">
-					<label for="r-cur">Current Balance ($)</label>
-					<input id="r-cur" type="number" step="100" bind:value={retCurrent} />
+					<label for="r-cur">Current Balance</label>
+					<MoneyInput id="r-cur" mode="currency" bind:value={retCurrent} />
 				</div>
 				<div class="field">
-					<label for="r-mo">Monthly Contribution + Match ($)</label>
-					<input id="r-mo" type="number" step="50" bind:value={retMonthly} />
+					<label for="r-mo">Monthly Contribution + Match</label>
+					<MoneyInput id="r-mo" mode="currency" bind:value={retMonthly} />
 				</div>
 			</div>
 			<div class="form-row-3">
@@ -559,12 +694,12 @@
 					<input id="r-yr" type="number" min="1" max="50" bind:value={retYears} />
 				</div>
 				<div class="field">
-					<label for="r-rate">Expected Return (%)</label>
-					<input id="r-rate" type="number" step="0.1" bind:value={retRatePct} />
+					<label for="r-rate">Expected Return</label>
+					<MoneyInput id="r-rate" mode="percent" bind:value={retRatePct} />
 				</div>
 				<div class="field">
-					<label for="r-swr">Safe Withdrawal (%)</label>
-					<input id="r-swr" type="number" step="0.1" bind:value={retSwrPct} />
+					<label for="r-swr">Safe Withdrawal</label>
+					<MoneyInput id="r-swr" mode="percent" bind:value={retSwrPct} />
 				</div>
 			</div>
 			<button type="submit" class="btn btn-primary" disabled={calcRetBusy}>
@@ -640,36 +775,36 @@
 
 			<div class="form-row">
 				<div class="field">
-					<label for="m-hp">Home Price / Value ($)</label>
-					<input id="m-hp" type="number" step="1000" bind:value={mortHomePrice} />
+					<label for="m-hp">Home Price / Value</label>
+					<MoneyInput id="m-hp" mode="currency" bind:value={mortHomePrice} />
 				</div>
 				<div class="field">
-					<label for="m-p">Loan Principal ($)</label>
-					<input id="m-p" type="number" step="1000" bind:value={mortPrincipal} />
+					<label for="m-p">Loan Principal</label>
+					<MoneyInput id="m-p" mode="currency" bind:value={mortPrincipal} />
 				</div>
 			</div>
 			<div class="form-row-3">
 				<div class="field">
-					<label for="m-apr">Interest Rate (%)</label>
-					<input id="m-apr" type="number" step="0.01" bind:value={mortAprPct} />
+					<label for="m-apr">Interest Rate</label>
+					<MoneyInput id="m-apr" mode="percent" bind:value={mortAprPct} />
 				</div>
 				<div class="field">
 					<label for="m-term">Term (Years)</label>
 					<input id="m-term" type="number" min="5" max="40" bind:value={mortTermYears} />
 				</div>
 				<div class="field">
-					<label for="m-extra">Extra Principal / mo ($)</label>
-					<input id="m-extra" type="number" step="25" bind:value={mortExtraMonthly} />
+					<label for="m-extra">Extra Principal / mo</label>
+					<MoneyInput id="m-extra" mode="currency" bind:value={mortExtraMonthly} />
 				</div>
 			</div>
 			<div class="form-row">
 				<div class="field">
-					<label for="m-tax">Property Tax / yr ($)</label>
-					<input id="m-tax" type="number" step="100" bind:value={mortTaxAnnual} />
+					<label for="m-tax">Property Tax / yr</label>
+					<MoneyInput id="m-tax" mode="currency" bind:value={mortTaxAnnual} />
 				</div>
 				<div class="field">
-					<label for="m-ins">Home Insurance / yr ($)</label>
-					<input id="m-ins" type="number" step="100" bind:value={mortInsAnnual} />
+					<label for="m-ins">Home Insurance / yr</label>
+					<MoneyInput id="m-ins" mode="currency" bind:value={mortInsAnnual} />
 				</div>
 			</div>
 			<div class="form-row">
@@ -683,18 +818,18 @@
 				</div>
 				{#if mortPmiMode === 'rate'}
 					<div class="field">
-						<label for="m-pmi-rate">Annual PMI Rate (%)</label>
-						<input id="m-pmi-rate" type="number" step="0.05" min="0" max="3" bind:value={mortPmiRatePct} />
+						<label for="m-pmi-rate">Annual PMI Rate</label>
+						<MoneyInput id="m-pmi-rate" mode="percent" bind:value={mortPmiRatePct} />
 					</div>
 				{:else if mortPmiMode === 'fixed'}
 					<div class="field">
-						<label for="m-pmi-fix">Monthly PMI ($)</label>
-						<input id="m-pmi-fix" type="number" step="5" min="0" bind:value={mortPmiFixedMonthly} />
+						<label for="m-pmi-fix">Monthly PMI</label>
+						<MoneyInput id="m-pmi-fix" mode="currency" bind:value={mortPmiFixedMonthly} />
 					</div>
 				{:else}
 					<div class="field">
 						<label for="m-pmi-off">PMI Status</label>
-						<input id="m-pmi-off" type="text" value="$0/mo (disabled)" disabled />
+						<input id="m-pmi-off" type="text" value="$0.00/mo (disabled)" disabled />
 					</div>
 				{/if}
 			</div>
@@ -758,105 +893,272 @@
 		</div>
 	</div>
 {:else if activeTab === 'debt'}
-	<div class="grid-2">
+	<div class="debt-layout">
 		<form class="card stack" onsubmit={calcDebtPayoff}>
 			<div class="row-between">
 				<div>
-					<h3 class="card-title">Household Debts</h3>
-					<p class="card-subtitle">Enter each loan's balance, annual APR %, and minimum monthly payment</p>
+					<h3 class="card-title">Live Household Debts (from Accounts)</h3>
+					<p class="card-subtitle">
+						Synced directly from your <strong>Accounts</strong> page — uncheck any debt (like your mortgage) to model consumer payoff only, or tweak exact balances, APRs &amp; minimums
+					</p>
 				</div>
 				<div class="row" style="gap: 6px;">
 					<button
 						type="button"
 						class="btn btn-xs"
 						disabled={loadingAccountDebts}
-						onclick={loadDebtsFromAccounts}
+						onclick={() => loadDebtsFromAccounts(false)}
 					>
-						{loadingAccountDebts ? 'Loading…' : 'Load From My Accounts'}
+						{loadingAccountDebts ? 'Syncing…' : '↻ Refresh from Accounts'}
 					</button>
-					<button
-						type="button"
-						class="btn btn-xs"
-						onclick={() =>
-							(debts = [...debts, { name: 'New Debt', balance: 5000, apr: 7.0, min_payment: 120 }])}
-					>
-						+ Add Debt
+					<button type="button" class="btn btn-xs" onclick={addCustomDebt}>
+						+ Add Custom Debt
 					</button>
 				</div>
 			</div>
 
-			<div class="debt-row debt-header" aria-hidden="true">
-				<span>Debt / Loan Name</span>
-				<span>Balance ($)</span>
-				<span>APR (%)</span>
-				<span>Min / mo ($)</span>
-				<span></span>
-			</div>
-
-			{#each debts as d, idx (idx)}
-				<div class="debt-row">
-					<input type="text" aria-label="Debt name" placeholder="Loan name" bind:value={d.name} />
-					<input type="number" step="100" aria-label="Remaining balance in dollars" placeholder="Balance ($)" bind:value={d.balance} />
-					<input type="number" step="0.1" aria-label="Annual interest rate percent" placeholder="APR %" bind:value={d.apr} />
-					<input type="number" step="10" aria-label="Minimum monthly payment in dollars" placeholder="Min/mo ($)" bind:value={d.min_payment} />
-					<button
-						type="button"
-						class="btn btn-ghost btn-xs"
-						title="Remove debt"
-						onclick={() => (debts = debts.filter((_, i) => i !== idx))}
-					>
-						✕
-					</button>
+			{#if loadingAccountDebts && debts.length === 0}
+				<div class="empty-state">Loading your active debts from Accounts…</div>
+			{:else if debts.length === 0}
+				<div class="empty-state">
+					No active debt accounts with a positive balance found yet. Add a loan/card on the <a href="/accounts">Accounts</a> page or click <strong>+ Add Custom Debt</strong>.
 				</div>
-			{/each}
+			{:else}
+				<div class="debt-list">
+					{#each debts as d, idx (d.key)}
+						{@const aprChanged =
+							d.account_id != null &&
+							(d.saved_apr === null || Math.abs(Number(d.apr) - Number(d.saved_apr)) > 0.004)}
+						<div class="debt-item" class:excluded={!d.included}>
+							<div class="row-between" style="gap: 8px;">
+								<label class="debt-title-row">
+									<input
+										type="checkbox"
+										bind:checked={d.included}
+										onchange={() => void calcDebtPayoff()}
+										style="width: auto;"
+									/>
+									{#if d.account_code}
+										<span class="badge" class:badge-sky={d.account_id != null}>
+											{d.account_code}
+										</span>
+									{/if}
+									{#if d.account_id != null}
+										<strong>{d.name}</strong>
+									{:else}
+										<input
+											type="text"
+											aria-label="Custom debt name"
+											placeholder="Debt name"
+											bind:value={d.name}
+											style="max-width: 240px; padding: 5px 8px;"
+										/>
+									{/if}
+									{#if d.account_type === 'mortgage'}
+										<span class="dim" style="font-size: 11.5px;">(Mortgage)</span>
+									{/if}
+								</label>
 
-			<div class="field">
-				<label for="d-extra">Extra Monthly Snowball / Avalanche Budget ($)</label>
-				<input id="d-extra" type="number" step="25" bind:value={debtExtraMonthly} />
+								<div class="row" style="gap: 6px; flex-wrap: nowrap;">
+									{#if aprChanged && d.account_id != null}
+										<button
+											type="button"
+											class="btn btn-xs"
+											title="Save this APR back to your Accounts page"
+											disabled={savingAprAccountId === d.account_id}
+											onclick={() => saveDebtAprToAccount(d)}
+										>
+											{savingAprAccountId === d.account_id ? 'Saving…' : 'Save APR'}
+										</button>
+									{/if}
+									{#if d.account_id === null}
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs"
+											title="Remove custom debt"
+											onclick={() => (debts = debts.filter((_, i) => i !== idx))}
+										>
+											✕
+										</button>
+									{/if}
+								</div>
+							</div>
+
+							<div class="debt-inputs-grid">
+								<div class="field">
+									<label for={`db-bal-${d.key}`}>Balance</label>
+									<MoneyInput
+										id={`db-bal-${d.key}`}
+										mode="currency"
+										ariaLabel={`${d.name} remaining balance`}
+										bind:value={d.balance}
+									/>
+								</div>
+								<div class="field">
+									<label for={`db-apr-${d.key}`}>Interest Rate (APR)</label>
+									<MoneyInput
+										id={`db-apr-${d.key}`}
+										mode="percent"
+										ariaLabel={`${d.name} APR percent`}
+										bind:value={d.apr}
+									/>
+								</div>
+								<div class="field">
+									<label for={`db-min-${d.key}`}>Min Payment / mo</label>
+									<MoneyInput
+										id={`db-min-${d.key}`}
+										mode="currency"
+										ariaLabel={`${d.name} minimum monthly payment`}
+										bind:value={d.min_payment}
+									/>
+								</div>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
+
+			<div class="debt-summary-strip num">
+				<div>
+					<span class="dim">Selected Debt ({includedDebts.length})</span>
+					<strong>{fmtMoney(totalSelectedDebt)}</strong>
+				</div>
+				<div>
+					<span class="dim">Total Minimums / mo</span>
+					<strong>{fmtMoney(totalSelectedMin)}</strong>
+				</div>
+				<div>
+					<span class="dim">Total Payoff Budget / mo</span>
+					<strong class="pos">{fmtMoney(totalMonthlyDebtCommit)}</strong>
+				</div>
 			</div>
-			<button type="submit" class="btn btn-primary" disabled={calcDebtBusy}>
-				{calcDebtBusy ? 'Comparing…' : 'Compare Avalanche vs Snowball'}
-			</button>
+
+			<div class="form-row" style="align-items: flex-end;">
+				<div class="field">
+					<label for="d-extra">Extra Monthly Snowball / Avalanche Payment</label>
+					<MoneyInput id="d-extra" mode="currency" bind:value={debtExtraMonthly} />
+				</div>
+				<button type="submit" class="btn btn-primary" disabled={calcDebtBusy || includedDebts.length === 0}>
+					{calcDebtBusy ? 'Comparing…' : 'Compare Avalanche vs Snowball'}
+				</button>
+			</div>
 		</form>
 
 		<div class="card stack">
 			<h3 class="card-title">Avalanche vs Snowball Comparison</h3>
 			<p class="card-subtitle" style="margin-top: -6px;">
-				<strong>Avalanche</strong> puts all extra cash toward the highest-APR debt first (minimizes total interest).
-				<strong>Snowball</strong> targets the smallest balance first (eliminates individual bills sooner for momentum).
+				<strong>Avalanche</strong> attacks the highest APR first to minimize total interest.
+				<strong>Snowball</strong> attacks the smallest balance first to clear individual bills sooner.
 			</p>
 			{#if debtResult}
 				<div class="grid-2">
 					<div class="kpi-card accent">
 						<span class="kpi-label">Avalanche (Highest APR First)</span>
-						<span class="kpi-value num" style="font-size: 22px;">{debtResult.avalanche.months} mo</span>
+						<span class="kpi-value num" style="font-size: 22px;">
+							{debtResult.avalanche.months} mo
+							<span class="muted" style="font-size: 13px; font-weight: 500;">
+								({(debtResult.avalanche.months / 12).toFixed(1)} yrs)
+							</span>
+						</span>
 						<div class="kpi-meta num">
-							<span>Interest {fmtMoney(debtResult.avalanche.total_interest, true)}</span>
+							<span>Debt-free: <strong>{fmtMonthYear(debtResult.avalanche.debt_free_date)}</strong></span>
+							<span>Interest: <strong class="neg">{fmtMoney(debtResult.avalanche.total_interest)}</strong></span>
 						</div>
 					</div>
 					<div class="kpi-card">
 						<span class="kpi-label">Snowball (Smallest Bal First)</span>
-						<span class="kpi-value num" style="font-size: 22px;">{debtResult.snowball.months} mo</span>
+						<span class="kpi-value num" style="font-size: 22px;">
+							{debtResult.snowball.months} mo
+							<span class="muted" style="font-size: 13px; font-weight: 500;">
+								({(debtResult.snowball.months / 12).toFixed(1)} yrs)
+							</span>
+						</span>
 						<div class="kpi-meta num">
-							<span>Interest {fmtMoney(debtResult.snowball.total_interest, true)}</span>
+							<span>Debt-free: <strong>{fmtMonthYear(debtResult.snowball.debt_free_date)}</strong></span>
+							<span>Interest: <strong class="neg">{fmtMoney(debtResult.snowball.total_interest)}</strong></span>
 						</div>
 					</div>
 				</div>
-				<div class="banner banner-green num">
-					<span>
-						Avalanche saves
-						<strong>
-							{fmtMoney(
-								debtResult.interest_savings_avalanche ??
-									Math.max(0, debtResult.snowball.total_interest - debtResult.avalanche.total_interest),
-								true
-							)}
-						</strong>
-						in interest compared to Snowball.
-					</span>
-				</div>
+
+				{#if debtResult.avalanche.capped || debtResult.snowball.capped}
+					<div class="banner banner-amber">
+						<span>
+							Warning: Total monthly payment is too low to cover monthly interest on one or more debts (capped at 50 years). Increase minimum payments or extra monthly budget.
+						</span>
+					</div>
+				{:else if debtResult.interest_savings_avalanche > 0}
+					<div class="banner banner-green num">
+						<span>
+							Avalanche saves <strong>{fmtMoney(debtResult.interest_savings_avalanche)}</strong> in interest
+							{#if debtResult.months_saved_by_avalanche > 0}
+								and finishes <strong>{debtResult.months_saved_by_avalanche} mo sooner</strong>
+							{/if}
+							compared to Snowball.
+						</span>
+					</div>
+				{:else}
+					<div class="banner banner-green num">
+						<span>Both Avalanche and Snowball produce the exact same payoff timeline and total interest ({fmtMoney(debtResult.avalanche.total_interest)}).</span>
+					</div>
+				{/if}
+
+				{@const activeOrder = orderView === 'avalanche' ? debtResult.avalanche.order : debtResult.snowball.order}
+				{#if activeOrder.length > 0}
+					<div class="stack" style="gap: 8px;">
+						<div class="row-between">
+							<strong style="font-size: 13.5px;">Payoff Order Breakdown</strong>
+							<div class="row" style="gap: 4px;">
+								<button
+									type="button"
+									class="btn btn-xs"
+									class:btn-primary={orderView === 'avalanche'}
+									onclick={() => (orderView = 'avalanche')}
+								>
+									Avalanche Order
+								</button>
+								<button
+									type="button"
+									class="btn btn-xs"
+									class:btn-primary={orderView === 'snowball'}
+									onclick={() => (orderView = 'snowball')}
+								>
+									Snowball Order
+								</button>
+							</div>
+						</div>
+						<div class="table-wrap">
+							<table>
+								<thead>
+									<tr>
+										<th>#</th>
+										<th>Debt</th>
+										<th class="right">Balance</th>
+										<th class="right">APR</th>
+										<th class="right">Paid Off</th>
+										<th class="right">Interest</th>
+									</tr>
+								</thead>
+								<tbody>
+									{#each activeOrder as row, i (row.name + i)}
+										<tr>
+											<td class="num muted">{i + 1}</td>
+											<td><strong>{row.name}</strong></td>
+											<td class="right num">{fmtMoney(row.starting_balance)}</td>
+											<td class="right num">{fmtPct(row.apr * 100, 2)}</td>
+											<td class="right num">
+												<strong>{fmtMonthYear(row.paid_off_date)}</strong>
+												<span class="dim"> ({row.paid_off_month}m)</span>
+											</td>
+											<td class="right num neg">{fmtMoney(row.total_interest_paid)}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					</div>
+				{/if}
 			{:else}
-				<div class="empty-state">Run the comparison to see payoff months and total interest saved.</div>
+				<div class="empty-state">Select your debts on the left and click <strong>Compare Avalanche vs Snowball</strong> to see exact payoff dates and total interest saved.</div>
 			{/if}
 		</div>
 	</div>
@@ -896,17 +1198,17 @@
 			<div class="form-row-3">
 				<div class="field">
 					<label for="sc-rb">401(k) Current ($)</label>
-					<input id="sc-rb" type="number" step="100" bind:value={scRetBal} />
+					<input id="sc-rb" type="number" step="0.01" bind:value={scRetBal} />
 				</div>
 				<div class="field">
 					<label for="sc-rc">401(k) Monthly ($)</label>
-					<input id="sc-rc" type="number" step="50" bind:value={scRetContrib} />
+					<input id="sc-rc" type="number" step="0.01" bind:value={scRetContrib} />
 				</div>
 				<div class="field">
 					<label for="sc-ry">Horizon (Yrs) / Return %</label>
 					<div class="row" style="flex-wrap: nowrap;">
 						<input id="sc-ry" type="number" bind:value={scRetYears} />
-						<input type="number" step="0.1" bind:value={scRetRate} />
+						<input type="number" step="0.01" bind:value={scRetRate} />
 					</div>
 				</div>
 			</div>
@@ -986,6 +1288,66 @@
 		border: 1px solid var(--border);
 	}
 
+	.debt-layout {
+		display: grid;
+		grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+		gap: 18px;
+		align-items: start;
+	}
+
+	.debt-list {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.debt-item {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 12px;
+		padding: 12px 13px;
+		transition: opacity 0.14s ease, border-color 0.14s ease;
+	}
+
+	.debt-item.excluded {
+		opacity: 0.52;
+	}
+
+	.debt-title-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+		cursor: pointer;
+		font-size: 13.5px;
+	}
+
+	.debt-inputs-grid {
+		display: grid;
+		grid-template-columns: 1.25fr 0.9fr 1.05fr;
+		gap: 10px;
+	}
+
+	.debt-summary-strip {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 10px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 11px;
+		padding: 10px 12px;
+		font-size: 13px;
+	}
+
+	.debt-summary-strip > div {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
 	.debt-row {
 		display: grid;
 		grid-template-columns: 1.5fr 1fr 0.8fr 0.9fr auto;
@@ -1002,7 +1364,17 @@
 		padding: 0 2px;
 	}
 
+	@media (max-width: 980px) {
+		.debt-layout {
+			grid-template-columns: 1fr;
+		}
+	}
+
 	@media (max-width: 680px) {
+		.debt-inputs-grid,
+		.debt-summary-strip {
+			grid-template-columns: 1fr;
+		}
 		.debt-row {
 			grid-template-columns: 1fr 1fr;
 		}

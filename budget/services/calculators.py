@@ -506,9 +506,13 @@ def _simulate_debt_strategy(
         )
 
     capped = any(d["balance"] > ZERO for d in active)
+    today = date.today()
+    for item in payoff_order:
+        item["paid_off_date"] = _add_months(today, int(item["paid_off_month"])).isoformat()
     return {
         "strategy": strategy,
         "months_to_debt_free": month,
+        "debt_free_date": _add_months(today, month).isoformat(),
         "total_interest_paid": q2(total_interest_all),
         "total_paid": q2(total_paid_all),
         "payoff_order": payoff_order,
@@ -535,13 +539,19 @@ def calculate_debt_payoff(
     return {
         **primary,
         "extra_monthly_budget": q2(extra),
+        "avalanche_payoff_order": avalanche_res["payoff_order"],
+        "snowball_payoff_order": snowball_res["payoff_order"],
         "comparison": {
             "avalanche_months": avalanche_res["months_to_debt_free"],
+            "avalanche_debt_free_date": avalanche_res["debt_free_date"],
             "avalanche_interest": avalanche_res["total_interest_paid"],
             "avalanche_total_paid": avalanche_res["total_paid"],
+            "avalanche_capped": avalanche_res["capped"],
             "snowball_months": snowball_res["months_to_debt_free"],
+            "snowball_debt_free_date": snowball_res["debt_free_date"],
             "snowball_interest": snowball_res["total_interest_paid"],
             "snowball_total_paid": snowball_res["total_paid"],
+            "snowball_capped": snowball_res["capped"],
             "interest_saved_by_avalanche": q2(
                 snowball_res["total_interest_paid"] - avalanche_res["total_interest_paid"]
             ),

@@ -58,7 +58,7 @@ class Settings:
 
     # Optional external API keys / secrets (worker secret files or env fallback)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
     simplefin_access_url: str = ""
 
     # Storage & runtime
@@ -136,7 +136,7 @@ def load_settings() -> Settings:
         readonly_database_url=ro_url,
         worker_database_url=wk_url,
         gemini_api_key=gemini_key,
-        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
         simplefin_access_url=simplefin_url,
         web_dist_dir=os.environ.get("BUDGET_WEB_DIST_DIR", "/opt/budget/web").strip(),
         uploads_dir=os.environ.get("BUDGET_UPLOADS_DIR", "/data/uploads").strip(),

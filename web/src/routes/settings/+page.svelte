@@ -469,10 +469,11 @@
 			<div class="field">
 				<label for="gem-model">Gemini Model</label>
 				<select id="gem-model" bind:value={geminiModel}>
-					<option value="gemini-2.5-flash">gemini-2.5-flash (Recommended — fast &amp; accurate)</option>
-					<option value="gemini-2.5-pro">gemini-2.5-pro (Deepest financial reasoning)</option>
-					<option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Lowest cost)</option>
-					<option value="gemini-2.0-flash">gemini-2.0-flash</option>
+					<option value="gemini-3.5-flash">gemini-3.5-flash (Recommended — fast &amp; accurate)</option>
+					<option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fastest &amp; lowest cost)</option>
+					<option value="gemini-flash-latest">gemini-flash-latest (Auto-tracks latest Flash)</option>
+					<option value="gemini-pro-latest">gemini-pro-latest (Deepest financial reasoning)</option>
+					<option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
 				</select>
 			</div>
 			<div>

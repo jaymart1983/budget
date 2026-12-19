@@ -27,7 +27,7 @@ class SimpleFINClaimRequest(BaseModel):
 
 class GeminiConfigRequest(BaseModel):
     api_key: str | None = None
-    model: str = Field(default="gemini-2.5-flash", min_length=3, max_length=80)
+    model: str = Field(default="gemini-3.5-flash", min_length=3, max_length=80)
 
 
 @router.get("/api/settings/integrations")

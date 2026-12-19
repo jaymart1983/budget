@@ -72,6 +72,8 @@ def test_crypto_and_pkce_rfc7636() -> None:
 
 
 def test_oauth_config_gemini_and_claude_rules() -> None:
+    from budget.auth.oauth_config import resolve_cimd_client
+
     assert is_google_redirect("https://oauth-redirect.googleusercontent.com/r/my-gemini-app") is True
     assert is_google_redirect("https://oauth-redirect.googleusercontent.com/a/abc123") is True
     assert is_google_redirect("https://oauth-redirect.googleusercontent.com/x/bad") is False
@@ -80,6 +82,17 @@ def test_oauth_config_gemini_and_claude_rules() -> None:
     assert rotates_refresh([CLAUDE_CIMD.redirect_uris[0]]) is True
     assert redirect_uri_problem("http://evil.example/cb") is not None
     assert redirect_uri_problem("http://127.0.0.1:9999/cb") is None
+    assert resolve_cimd_client(CLAUDE_CIMD.client_id) == CLAUDE_CIMD
+    gem_cid = "https://accountlinking.google.com/clientidmetadata/user_bound_provider/user_bound_custom-mcp-abc123"
+    gem = resolve_cimd_client(gem_cid)
+    assert gem is not None
+    assert gem.client_kind == "gemini"
+    assert "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123" in gem.redirect_uris
+    assert "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-abc123" in gem.redirect_uris
+    assert rotates_refresh(gem.redirect_uris) is False
+    assert resolve_cimd_client("https://evil.example/clientidmetadata/user_bound_provider/foo1234") is None
+    assert resolve_cimd_client("https://accountlinking.google.com/clientidmetadata/user_bound_provider/a..b") is None
+    assert resolve_cimd_client(gem_cid + "?x=1") is None
     assert is_safe_next_path("/bills?month=2026-12") is True
     assert is_safe_next_path("//evil.com") is False
     assert is_safe_next_path("https://evil.com") is False

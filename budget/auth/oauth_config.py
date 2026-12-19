@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from urllib.parse import urlsplit
@@ -39,6 +40,8 @@ REGISTER_DEFAULT_MINUTES = 15
 # Google redirect prefix for Gemini custom MCP apps (only /r/ and /a/ paths)
 GOOGLE_REDIRECT_PREFIX = "https://oauth-redirect.googleusercontent.com/"
 GOOGLE_REDIRECT_PATHS: tuple[str, ...] = ("/r/", "/a/")
+GOOGLE_CIMD_HOST = "accountlinking.google.com"
+GOOGLE_CIMD_PATH_RE = re.compile(r"^/clientidmetadata/[A-Za-z0-9._-]+/([A-Za-z0-9._-]{4,160})$")
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,51 @@ CLAUDE_CIMD = CimdClient(
 
 CIMD_ALLOWLIST: dict[str, CimdClient] = {CLAUDE_CIMD.client_id: CLAUDE_CIMD}
 AI_APP_REDIRECT_URIS: tuple[str, ...] = (CLAUDE_CIMD.redirect_uris[0],)
+
+
+def resolve_cimd_client(client_id: str) -> CimdClient | None:
+    """Resolve a pinned CIMD client without making any outbound HTTP requests.
+
+    Supports:
+    - Pinned Claude CIMD (`https://claude.ai/oauth/mcp-oauth-client-metadata`)
+    - Pinned Google Gemini CIMD (`https://accountlinking.google.com/clientidmetadata/<ns>/<provider_id>`)
+      strictly bound to `https://oauth-redirect.googleusercontent.com/r/<provider_id>` and `/a/<provider_id>`.
+    """
+    if not client_id or len(client_id) > 300:
+        return None
+    exact = CIMD_ALLOWLIST.get(client_id)
+    if exact is not None:
+        return exact
+    if "?" in client_id or "#" in client_id or not client_id.startswith("https://"):
+        return None
+    try:
+        parts = urlsplit(client_id)
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "https"
+        or parts.netloc != GOOGLE_CIMD_HOST
+        or parts.query
+        or parts.fragment
+        or parts.username
+        or parts.password
+    ):
+        return None
+    match = GOOGLE_CIMD_PATH_RE.match(parts.path)
+    if not match:
+        return None
+    provider_id = match.group(1)
+    if ".." in provider_id:
+        return None
+    return CimdClient(
+        client_id=client_id,
+        client_name="Google Gemini",
+        client_kind="gemini",
+        redirect_uris=(
+            f"https://oauth-redirect.googleusercontent.com/r/{provider_id}",
+            f"https://oauth-redirect.googleusercontent.com/a/{provider_id}",
+        ),
+    )
 
 
 def issuer(origin: str) -> str:
@@ -142,7 +190,7 @@ def client_kind_for_redirect(uri: str) -> str:
 
 def client_kind_for(client_id: str, redirect_uris: tuple[str, ...] | list[str]) -> str:
     """Derive client_kind from a pinned CIMD client ID or registered redirect URIs."""
-    pinned = CIMD_ALLOWLIST.get(client_id)
+    pinned = resolve_cimd_client(client_id)
     if pinned is not None:
         return pinned.client_kind
     if not redirect_uris:

@@ -131,9 +131,8 @@ def _serialize_pat(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def ensure_claude_cimd_client(conn: Any) -> dict[str, Any]:
-    """Ensure the pinned Claude CIMD public client exists and matches pinned metadata."""
-    pinned = cfg.CLAUDE_CIMD
+async def ensure_cimd_client(conn: Any, pinned: cfg.CimdClient) -> dict[str, Any]:
+    """Ensure a pinned CIMD public client (Claude or Google Gemini) exists and matches pinned metadata."""
     cur = await conn.execute(
         """
         INSERT INTO auth.oauth_clients
@@ -167,6 +166,11 @@ async def ensure_claude_cimd_client(conn: Any) -> dict[str, Any]:
     return dict(existing)
 
 
+async def ensure_claude_cimd_client(conn: Any) -> dict[str, Any]:
+    """Ensure the pinned Claude CIMD public client exists and matches pinned metadata."""
+    return await ensure_cimd_client(conn, cfg.CLAUDE_CIMD)
+
+
 async def add_oauth_client(
     conn: Any,
     settings: Settings,
@@ -194,7 +198,7 @@ async def add_oauth_client(
         raw_secret = generate_token(cfg.CLIENT_SECRET_PREFIX, 32)
         secret_hash = hmac_hash(settings.app_session_key, raw_secret)
 
-    if cid in cfg.CIMD_ALLOWLIST or cleaned_uris:
+    if cfg.resolve_cimd_client(cid) is not None or cleaned_uris:
         kind = cfg.client_kind_for(cid, cleaned_uris)
     else:
         kind = "mcp_other" if confidential else "public"
@@ -219,11 +223,12 @@ async def get_oauth_client(
     *,
     include_deleted: bool = False,
 ) -> dict[str, Any] | None:
-    """Look up an OAuth client by client_id. Auto-registers pinned Claude CIMD on first lookup."""
+    """Look up an OAuth client by client_id. Auto-registers pinned Claude & Google Gemini CIMD on first lookup."""
     if not client_id or len(client_id) > 300:
         return None
-    if client_id in cfg.CIMD_ALLOWLIST:
-        row = await ensure_claude_cimd_client(conn)
+    pinned = cfg.resolve_cimd_client(client_id)
+    if pinned is not None:
+        row = await ensure_cimd_client(conn, pinned)
         if not include_deleted and row.get("deleted_at") is not None:
             return None
         return row

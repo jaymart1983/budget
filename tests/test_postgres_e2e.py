@@ -645,5 +645,69 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             assert paid_data["ok"] is True
             assert paid_data["occurrence"]["is_paid"] is True
 
+            # Verify Google Gemini CIMD 1-click OAuth flow without prior /register
+            cimd_id = "https://accountlinking.google.com/clientidmetadata/user_bound_provider/user_bound_custom-mcp-e2etest01"
+            cimd_redir = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e2etest01"
+            cimd_verifier = "gemini-cimd-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+            cimd_challenge = pkce_s256(cimd_verifier)
+
+            cimd_auth_get = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": cimd_id,
+                    "redirect_uri": cimd_redir,
+                    "scope": "budget:read budget:write",
+                    "resource": "http://localhost:8000/mcp",
+                    "code_challenge": cimd_challenge,
+                    "code_challenge_method": "S256",
+                    "state": "cimd-state-123",
+                },
+            )
+            assert cimd_auth_get.status_code == 200
+            cimd_csrf_m = re.search(r'name="csrf_token"\s+value="([^"]+)"', cimd_auth_get.text)
+            assert cimd_csrf_m is not None
+
+            cimd_auth_post = await client.post(
+                "/authorize",
+                data={
+                    "action": "approve",
+                    "csrf_token": cimd_csrf_m.group(1),
+                    "client_id": cimd_id,
+                    "redirect_uri": cimd_redir,
+                    "state": "cimd-state-123",
+                    "code_challenge": cimd_challenge,
+                    "code_challenge_method": "S256",
+                    "resource": "http://localhost:8000/mcp",
+                    "scopes": ["budget:read", "budget:write"],
+                },
+                headers=origin_hdr,
+                follow_redirects=False,
+            )
+            assert cimd_auth_post.status_code == 302
+            cimd_code = parse_qs(urlsplit(cimd_auth_post.headers["location"]).query)["code"][0]
+
+            cimd_tok = await client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": cimd_code,
+                    "client_id": cimd_id,
+                    "redirect_uri": cimd_redir,
+                    "code_verifier": cimd_verifier,
+                    "resource": "http://localhost:8000/mcp",
+                },
+            )
+            assert cimd_tok.status_code == 200
+            cimd_at = cimd_tok.json()["access_token"]
+            assert cimd_at.startswith("bg_at_")
+            cimd_mcp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {cimd_at}", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 14, "method": "tools/list"},
+            )
+            assert cimd_mcp.status_code == 200
+
+
 
 

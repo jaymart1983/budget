@@ -42,7 +42,8 @@ jobs:
           ALTER ROLE budget_backup   WITH LOGIN PASSWORD 'ci_backup_pw';
           SQL
           export PGPASSWORD=ci_owner_pw
-          for f in db/migrations/0002_*.sql db/migrations/0003_*.sql db/migrations/0004_*.sql db/migrations/0005_*.sql db/migrations/0006_*.sql; do
+          for f in db/migrations/*.sql; do
+            [[ "$f" == *"/0001_"* ]] && continue
             awk '/-- migrate:down/{exit} {print}' "$f" | psql -h 127.0.0.1 -U budget_owner -d budget_test -v ON_ERROR_STOP=1
           done
       - name: Run unit and PostgreSQL 16 E2E tests

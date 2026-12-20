@@ -820,8 +820,8 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             assert m_res.status_code == 200
             m_data = m_res.json()
             assert m_data["exists"] is True
-            assert "surplus" in m_data
-            assert "projected_surplus" in m_data["surplus"]
+            assert "projected_surplus" in m_data
+            assert "checking_balance" in m_data
 
             next_m_res = await client.post(
                 "/api/budget/month/create",

@@ -383,12 +383,12 @@ async def test_simplefin_sync_skips_hidden_accounts() -> None:
                 self._next = {"id": 99}
             elif "FROM FIN.INSTITUTIONS WHERE EXTERNAL_ORG_ID" in norm:
                 self._next = {"id": 10}
-            elif "SELECT ID, IS_ACTIVE FROM FIN.ACCOUNTS WHERE EXTERNAL_ID" in norm:
+            elif "FROM FIN.ACCOUNTS" in norm and "EXTERNAL_ID = %S" in norm:
                 ext_id = params[0]
                 if ext_id == "fid-old-401k":
-                    self._next = {"id": 6, "is_active": False}
+                    self._next = {"id": 6, "is_active": False, "auto_amortize": False}
                 elif ext_id == "fid-active-ira":
-                    self._next = {"id": 7, "is_active": True}
+                    self._next = {"id": 7, "is_active": True, "auto_amortize": False}
                 else:
                     self._next = None
             elif norm.startswith("UPDATE FIN.ACCOUNTS"):

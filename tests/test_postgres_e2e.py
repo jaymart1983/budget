@@ -813,3 +813,187 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                 )
             ).json()["items"]
             assert [t["merchant_name"] for t in uncat_drill_txs] == ["MYSTERY SHOP"]
+
+            # --- V2 E2E verification ---
+            # 1. This Month budget sheet auto-creation + EOM surplus + Create Next Month early
+            m_res = await client.get("/api/budget/month", params={"month": "2026-04"})
+            assert m_res.status_code == 200
+            m_data = m_res.json()
+            assert m_data["exists"] is True
+            assert "surplus" in m_data
+            assert "projected_surplus" in m_data["surplus"]
+
+            next_m_res = await client.post(
+                "/api/budget/month/create",
+                json={"month": "2027-02"},
+                headers=origin_hdr,
+            )
+            assert next_m_res.status_code in (200, 201)
+
+            # 2. Main Budget + Named Alternate Budget + Promote to Main
+            main_res = await client.get("/api/budget/main")
+            assert main_res.status_code == 200
+            assert "bills" in main_res.json()
+
+            alt_create = await client.post(
+                "/api/budget/alternates",
+                json={"name": "Utah Move 2027", "source": "main", "description": "Relocation model"},
+                headers=origin_hdr,
+            )
+            assert alt_create.status_code in (200, 201)
+            alt_id = alt_create.json()["alternate"]["id"]
+            alt_detail = (await client.get(f"/api/budget/alternates/{alt_id}")).json()
+            assert alt_detail["alternate"]["name"] == "Utah Move 2027"
+            assert "comparison" in alt_detail
+
+            alt_item_res = await client.post(
+                f"/api/budget/alternates/{alt_id}/items",
+                json={
+                    "name": "Utah Fiber Internet",
+                    "item_kind": "bill",
+                    "cadence": "monthly",
+                    "cut_flexibility": "essential",
+                    "expected_amount": 70.00,
+                    "account_label": "WF-J",
+                },
+                headers=origin_hdr,
+            )
+            assert alt_item_res.status_code in (200, 201)
+
+            promo_res = await client.post(
+                f"/api/budget/alternates/{alt_id}/promote",
+                headers=origin_hdr,
+            )
+            assert promo_res.status_code == 200
+            assert promo_res.json()["ok"] is True
+
+            # 3. Assets profile + Debts auto-amortize & manual reconciliation
+            assets_res = await client.get("/api/wealth/assets")
+            assert assets_res.status_code == 200
+            prof_res = await client.put(
+                f"/api/wealth/assets/{home_res.json()['account']['id']}/profile",
+                json={"asset_class": "real_estate", "zip_code": "83616", "bedrooms": 4, "sqft": 2800},
+                headers=origin_hdr,
+            )
+            assert prof_res.status_code == 200
+
+            aid_acct = await client.post(
+                "/api/accounts",
+                json={
+                    "code": "AIDV",
+                    "name": "Aidvantage Loans",
+                    "account_type": "loan",
+                    "current_balance": 20000.0,
+                    "interest_rate": 5.25,
+                },
+                headers=origin_hdr,
+            )
+            assert aid_acct.status_code == 201
+            aid_id = aid_acct.json()["account"]["id"]
+            dp_res = await client.put(
+                f"/api/wealth/debts/{aid_id}/profile",
+                json={
+                    "apr": 5.25,
+                    "scheduled_payment": 256.19,
+                    "payment_match_pattern": "AIDVANTAGE",
+                    "auto_amortize": True,
+                    "tax_interest_category": "student_loan_1098e",
+                },
+                headers=origin_hdr,
+            )
+            assert dp_res.status_code == 200
+
+            rec_res = await client.post(
+                f"/api/wealth/debts/{aid_id}/reconcile",
+                json={"new_balance": 19500.0, "notes": "Annual exact balance check"},
+                headers=origin_hdr,
+            )
+            assert rec_res.status_code == 200
+            assert float(rec_res.json()["reconciliation"]["new_balance"]) == 19500.0
+
+            # 4. Retirement plan + versioned Goal Statement history
+            ret_get = await client.get("/api/retirement")
+            assert ret_get.status_code == 200
+            ret_put = await client.put(
+                "/api/retirement",
+                json={
+                    "target_retirement_date": "2044-06-01",
+                    "inflation_rate": 0.028,
+                    "goal_statement": "Retire in June 2044 with $8,500/mo in today's dollars and paid-off home.",
+                },
+                headers=origin_hdr,
+            )
+            assert ret_put.status_code == 200
+            ret_after = (await client.get("/api/retirement")).json()
+            assert len(ret_after["goal_history"]) >= 1
+            assert "projected_nest_egg_real" in ret_after["summary"]
+
+            # 5. Income paystub + Multi-State Taxes (2026 ID + 2027 ID/UT) + Apply Strategy
+            stub_res = await client.post(
+                "/api/income/paystubs",
+                json={
+                    "earner_name": "Earner 1",
+                    "employer_name": "Acme Corp",
+                    "pay_date": "2026-04-01",
+                    "gross_pay": 6500.0,
+                    "pretax_deductions": 900.0,
+                    "trad_401k": 650.0,
+                    "hsa_employee": 250.0,
+                    "federal_tax_withheld": 820.0,
+                    "state_tax_withheld": 280.0,
+                    "state_code": "ID",
+                    "social_security_tax": 403.0,
+                    "medicare_tax": 94.25,
+                    "net_pay": 4002.75,
+                },
+                headers=origin_hdr,
+            )
+            assert stub_res.status_code == 201
+
+            inc_sum = (await client.get("/api/income/summary", params={"year": 2026})).json()
+            assert inc_sum["ytd_summary"]["gross_pay"] >= 6500.0
+
+            tax_2026 = (await client.get("/api/taxes/estimate", params={"year": 2026})).json()
+            assert tax_2026["estimate"]["states"][0]["state"] == "ID"
+
+            adj_res = await client.post(
+                "/api/taxes/adjustments",
+                json={
+                    "tax_year": 2026,
+                    "title": "Add $3,000 to Idaho 529",
+                    "adjustment_type": "state_529",
+                    "amount": 3000.0,
+                    "state_code": "ID",
+                    "is_applied": True,
+                },
+                headers=origin_hdr,
+            )
+            assert adj_res.status_code == 201
+
+            tax_2027 = (await client.get("/api/taxes/estimate", params={"year": 2027})).json()
+            assert {s["state"] for s in tax_2027["estimate"]["states"]} == {"ID", "UT"}
+
+            # 6. Settings: Preferences (Theme + Primary Checking), AI Key & Gmail slot (never returns secrets)
+            pref_put = await client.put(
+                "/api/settings/preferences",
+                json={"default_theme": "daylight-clean", "primary_checking_account_ids": [wf_id]},
+                headers=origin_hdr,
+            )
+            assert pref_put.status_code == 200
+            assert pref_put.json()["preferences"]["default_theme"] == "daylight-clean"
+
+            gm_put = await client.put(
+                "/api/settings/gmail/1",
+                json={
+                    "email_address": "bills@example.com",
+                    "display_label": "Primary Bills",
+                    "auth_mode": "imap_app_password",
+                    "secret": "test-app-password-16ch",
+                    "gmail_label": "Budget",
+                },
+                headers=origin_hdr,
+            )
+            assert gm_put.status_code == 200
+            gm_get = (await client.get("/api/settings/gmail")).json()
+            assert "test-app-password-16ch" not in json.dumps(gm_get)
+

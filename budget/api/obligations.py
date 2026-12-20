@@ -22,6 +22,8 @@ router = APIRouter(prefix="/api/bills", tags=["bills"])
 class RecurringBillCreate(BaseModel):
     name: str = Field(min_length=1, max_length=140)
     cadence: str = Field(default="monthly")
+    item_kind: str = Field(default="bill")
+    cut_flexibility: str = Field(default="essential")
     expected_amount: Decimal = Decimal("0")
     due_day: int | None = Field(default=1, ge=1, le=31)
     renewal_date: date | None = None
@@ -38,6 +40,8 @@ class RecurringBillCreate(BaseModel):
 class RecurringBillUpdate(BaseModel):
     name: str | None = None
     cadence: str | None = None
+    item_kind: str | None = None
+    cut_flexibility: str | None = None
     expected_amount: Decimal | None = None
     due_day: int | None = None
     renewal_date: date | None = None
@@ -323,16 +327,18 @@ async def create_bill(
             await cur.execute(
                 """
                 INSERT INTO fin.recurring_bills (
-                    name, cadence, expected_amount, due_day, renewal_date,
+                    name, cadence, item_kind, cut_flexibility, expected_amount, due_day, renewal_date,
                     account_id, account_label, category_id, match_pattern,
                     is_variable, is_autopay, sort_order, notes
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     body.name.strip(),
                     body.cadence,
+                    body.item_kind,
+                    body.cut_flexibility,
                     body.expected_amount,
                     body.due_day,
                     body.renewal_date,

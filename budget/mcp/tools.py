@@ -53,7 +53,8 @@ request_ctx_var: contextvars.ContextVar[McpRequestContext | None] = contextvars.
 # Guardrail regex blocking DDL/DML/auth-schema references in query_ledger_sql
 _FORBIDDEN_SQL_RE = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|execute|set\s+role|"
-    r"reset\s+role|pg_read_file|pg_ls_dir|lo_import|lo_export)\b|\bauth\s*\.|\bkv_settings\b",
+    r"reset\s+role|pg_read_file|pg_ls_dir|lo_import|lo_export)\b|\bauth\s*\.|\bkv_settings\b|"
+    r"\bgmail_connections\b|\bintake_documents\b",
     re.IGNORECASE,
 )
 
@@ -1683,3 +1684,132 @@ def register_tools(server: MCPServer) -> None:
         except Exception as exc:
             await _audit_call(ctx, "update_category_budget", started, "error", str(exc))
             raise
+
+    @server.tool(
+        name="get_tax_estimate",
+        description=(
+            "Return the live Federal Form 1040 + Idaho/Utah state tax estimate, Standard vs Itemized comparison, "
+            "W-4 Withholding Tuner recommendation, detected ledger deductions, and active Apply-to-Estimate strategies."
+        ),
+    )
+    async def get_tax_estimate_tool(year: int | None = None) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            from budget.api.income_taxes import get_tax_estimate as api_get_tax_estimate
+            from budget.auth.sessions import UserContext
+
+            fake_user = UserContext(
+                id=ctx.caller.user_id,
+                email=ctx.caller.email,
+                display_name=ctx.caller.email,
+                role=ctx.caller.role,
+            )
+            data = await api_get_tax_estimate(year=year or date.today().year, _user=fake_user, db=ctx.db)
+            await _audit_call(ctx, "get_tax_estimate", started)
+            return json.dumps(serialize_value(data), indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "get_tax_estimate", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="get_retirement_plan_and_goals",
+        description=(
+            "Return the household retirement plan (target date, inflation-adjusted real vs nominal nest egg, "
+            "Social Security, real estate investments) and the full versioned Retirement Goal Statement history."
+        ),
+    )
+    async def get_retirement_plan_and_goals_tool() -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            from budget.api.wealth_v2 import get_retirement as api_get_retirement
+            from budget.auth.sessions import UserContext
+
+            fake_user = UserContext(
+                id=ctx.caller.user_id,
+                email=ctx.caller.email,
+                display_name=ctx.caller.email,
+                role=ctx.caller.role,
+            )
+            data = await api_get_retirement(_user=fake_user, db=ctx.db)
+            await _audit_call(ctx, "get_retirement_plan_and_goals", started)
+            return json.dumps(serialize_value(data), indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "get_retirement_plan_and_goals", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="get_monthly_budget_surplus",
+        description=(
+            "Return the V2 This Month budget sheet including the End-of-Month Projected Surplus equation "
+            "(Checking Balance - Remaining This Month + 1st Paychecks - Next Month Budget), Variable Buckets with pace, "
+            "Recurring Bills with price-drift flags, Discretionary spending, and Alternate Budget list."
+        ),
+    )
+    async def get_monthly_budget_surplus_tool(month: str | None = None) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_READ)
+        try:
+            from budget.api.budgets_v2 import get_monthly_budget, list_alternate_budgets
+            from budget.auth.sessions import UserContext
+
+            fake_user = UserContext(
+                id=ctx.caller.user_id,
+                email=ctx.caller.email,
+                display_name=ctx.caller.email,
+                role=ctx.caller.role,
+            )
+            month_data = await get_monthly_budget(month=month, _user=fake_user, db=ctx.db)
+            alts = await list_alternate_budgets(_user=fake_user, db=ctx.db)
+            await _audit_call(ctx, "get_monthly_budget_surplus", started)
+            return json.dumps(serialize_value({"monthly_budget": month_data, "alternates": alts}), indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "get_monthly_budget_surplus", started, "error", str(exc))
+            raise
+
+    @server.tool(
+        name="propose_tax_strategy",
+        description=(
+            "Save a structured tax-saving strategy card onto the Taxes page so the user can toggle "
+            "'Apply to Estimate' in the UI and immediately recalculate Form 1040, ID/UT state tax, and W-4 withholding."
+        ),
+    )
+    async def propose_tax_strategy_tool(
+        tax_year: int,
+        title: str,
+        adjustment_type: str,
+        amount: float,
+        description: str = "",
+        state_code: str = "",
+        is_applied: bool = False,
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        try:
+            from budget.api.income_taxes import TaxAdjustmentIn, create_tax_adjustment
+            from budget.auth.sessions import UserContext
+
+            fake_user = UserContext(
+                id=ctx.caller.user_id,
+                email=ctx.caller.email,
+                display_name=ctx.caller.email,
+                role=ctx.caller.role,
+            )
+            body = TaxAdjustmentIn(
+                tax_year=tax_year,
+                title=title,
+                description=description,
+                adjustment_type=adjustment_type,
+                amount=to_decimal(amount),
+                state_code=state_code.upper().strip(),
+                is_applied=is_applied,
+                source="ai",
+            )
+            res = await create_tax_adjustment(body=body, _user=fake_user, db=ctx.db)
+            await _audit_call(ctx, "propose_tax_strategy", started)
+            return json.dumps(serialize_value(res), indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "propose_tax_strategy", started, "error", str(exc))
+            raise
+

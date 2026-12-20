@@ -15,11 +15,34 @@
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
 
+	interface MonthBudgetSnapshot {
+		exists: boolean;
+		month: string;
+		checking_balance: number;
+		remaining_this_month: number;
+		expected_first_paychecks: number;
+		next_month_budget_total: number;
+		projected_surplus: number;
+		paid_bills_total?: number;
+		unpaid_bills_total?: number;
+		bills_expected_total?: number;
+		buckets_expected_total?: number;
+		buckets_spent_total?: number;
+		buckets_remaining_total?: number;
+		sinking_funds_total?: number;
+		discretionary_spending?: {
+			total: number;
+			count: number;
+		};
+	}
+
+	let activeTab = $state<'overview' | 'analytics'>('overview');
 	let summary = $state<DashboardSummary | null>(null);
+	let monthBudget = $state<MonthBudgetSnapshot | null>(null);
 	let loading = $state(true);
 	let errorMsg = $state('');
 
-	// Category drill-down state
+	// Category drill-down state (Overview tab)
 	let expandedCategoryId = $state<number | null>(null);
 	let drillTransactions = $state<Transaction[]>([]);
 	let drillCategories = $state<Category[]>([]);
@@ -31,9 +54,14 @@
 		if (!silent) loading = true;
 		errorMsg = '';
 		try {
-			summary = await apiFetch<DashboardSummary>(
-				`/api/dashboard/summary?month=${encodeURIComponent(month)}`
-			);
+			const [dashRes, budgetRes] = await Promise.all([
+				apiFetch<DashboardSummary>(`/api/dashboard/summary?month=${encodeURIComponent(month)}`),
+				apiFetch<MonthBudgetSnapshot>(`/api/budget/month?month=${encodeURIComponent(month)}`).catch(
+					() => null
+				)
+			]);
+			summary = dashRes;
+			monthBudget = budgetRes;
 		} catch (err) {
 			errorMsg = err instanceof ApiError ? err.detail : 'Failed to load dashboard summary.';
 		} finally {
@@ -106,7 +134,7 @@
 		} else {
 			params.set('category_id', String(cat.category_id));
 		}
-		return `/transactions?${params.toString()}`;
+		return `/ledger?${params.toString()}`;
 	}
 
 	async function dismissInsight(id: number) {
@@ -127,6 +155,15 @@
 		}
 	}
 
+	function insightSourceLabel(source: string | undefined): string {
+		if (!source) return 'AI Insight';
+		if (source.toLowerCase().includes('mcp')) return 'Logged via MCP';
+		if (source.toLowerCase().includes('gemini') || source.toLowerCase().includes('worker')) {
+			return 'AI Background Review';
+		}
+		return source;
+	}
+
 	$effect(() => {
 		const m = appState.month;
 		void appState.dataVersion;
@@ -143,18 +180,152 @@
 			(summary.monthly_bills.paid_total / summary.monthly_bills.expected_total) * 100
 		);
 	});
+
+	// Analytics: Net Worth Composition
+	let assetSlices = $derived.by(() => {
+		if (!summary) return [];
+		const nw = summary.net_worth;
+		const liquid = Math.max(0, nw.liquid_cash ?? 0);
+		const invest = Math.max(0, nw.investments ?? 0);
+		const prop = Math.max(0, nw.property_and_vehicles ?? 0);
+		const other = Math.max(0, nw.total_assets - (liquid + invest + prop));
+		const total = Math.max(nw.total_assets, liquid + invest + prop + other);
+		const raw = [
+			{ key: 'liquid', label: 'Liquid Cash', amount: liquid, color: 'var(--emerald)' },
+			{ key: 'invest', label: 'Investments & Retirement', amount: invest, color: 'var(--sky)' },
+			{ key: 'prop', label: 'Property & Vehicles', amount: prop, color: 'var(--violet)' },
+			...(other > 0.5
+				? [{ key: 'other', label: 'Other Assets', amount: other, color: 'var(--amber)' }]
+				: [])
+		];
+		return raw.map((item) => ({
+			...item,
+			pct: total > 0 ? (item.amount / total) * 100 : 0
+		}));
+	});
+
+	let liabilitySlices = $derived.by(() => {
+		if (!summary) return [];
+		const nw = summary.net_worth;
+		const cc = Math.max(0, nw.credit_card_debt ?? 0);
+		const loans = Math.max(0, nw.loans_and_mortgage ?? 0);
+		const total = Math.max(nw.total_liabilities, cc + loans);
+		return [
+			{ key: 'cc', label: 'Credit Cards', amount: cc, color: 'var(--amber)' },
+			{ key: 'loans', label: 'Loans & Mortgage', amount: loans, color: 'var(--red)' }
+		].map((item) => ({
+			...item,
+			pct: total > 0 ? (item.amount / total) * 100 : 0
+		}));
+	});
+
+	// Analytics: Monthly Budgeted vs Variable vs Discretionary Breakdown
+	let spendingSplit = $derived.by(() => {
+		const paidBills = Math.max(0, monthBudget?.paid_bills_total ?? 0);
+		const unpaidBills = Math.max(0, monthBudget?.unpaid_bills_total ?? 0);
+		const fixedTotal = paidBills + unpaidBills;
+		const varSpent = Math.max(0, monthBudget?.buckets_spent_total ?? 0);
+		const varRem = Math.max(0, monthBudget?.buckets_remaining_total ?? 0);
+		const disc = Math.max(0, monthBudget?.discretionary_spending?.total ?? 0);
+		const sinking = Math.max(0, monthBudget?.sinking_funds_total ?? 0);
+
+		const totalOutflowPlan = fixedTotal + varSpent + varRem + disc + sinking;
+		const rows = [
+			{
+				key: 'fixed_paid',
+				label: 'Budgeted Bills (Paid)',
+				amount: paidBills,
+				color: 'var(--emerald)',
+				sub: 'Cleared recurring & one-off bills'
+			},
+			{
+				key: 'fixed_unpaid',
+				label: 'Budgeted Bills (Remaining)',
+				amount: unpaidBills,
+				color: 'var(--sky)',
+				sub: 'Still due this month'
+			},
+			{
+				key: 'var_spent',
+				label: 'Variable Buckets (Spent)',
+				amount: varSpent,
+				color: 'var(--violet)',
+				sub: `Remaining target: ${fmtMoney(varRem)}`
+			},
+			{
+				key: 'disc',
+				label: 'Discretionary / Unbudgeted',
+				amount: disc,
+				color: 'var(--amber)',
+				sub: `${monthBudget?.discretionary_spending?.count ?? 0} unbudgeted transactions`
+			},
+			...(sinking > 0
+				? [
+						{
+							key: 'sinking',
+							label: 'Sinking Fund Reserves',
+							amount: sinking,
+							color: 'var(--text-muted)',
+							sub: 'Monthly prorated annual obligations'
+						}
+					]
+				: [])
+		];
+
+		return {
+			total: totalOutflowPlan,
+			rows: rows.map((r) => ({
+				...r,
+				pct: totalOutflowPlan > 0 ? (r.amount / totalOutflowPlan) * 100 : 0
+			}))
+		};
+	});
+
+	// Analytics: Top Spending Categories Share
+	let topSpendingCategories = $derived.by(() => {
+		const cats = (summary?.category_progress ?? []).filter((c) => c.spent > 0);
+		const totalSpent = cats.reduce((acc, c) => acc + c.spent, 0);
+		return {
+			totalSpent,
+			items: cats.slice(0, 12).map((c) => ({
+				...c,
+				sharePct: totalSpent > 0 ? (c.spent / totalSpent) * 100 : 0
+			}))
+		};
+	});
 </script>
 
+<!-- Header + 2-Tab Bar -->
 <div class="row-between">
 	<div>
 		<h2 style="margin: 0; font-size: 20px; letter-spacing: -0.02em;">
-			{monthLabel(appState.month)} Overview
+			{monthLabel(appState.month)} Dashboard
 		</h2>
-		<p class="card-subtitle">Household cashflow, bills by account, targets &amp; net worth</p>
+		<p class="card-subtitle">Household net worth, projected cash surplus, spending targets &amp; insights</p>
 	</div>
 	<div class="row">
-		<a class="btn btn-sm" href="/bills">Check Off Bills</a>
-		<a class="btn btn-sm" href="/transactions">Import Data</a>
+		<div class="tabs" role="tablist" aria-label="Dashboard View">
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === 'overview'}
+				class="tab-btn"
+				class:active={activeTab === 'overview'}
+				onclick={() => (activeTab = 'overview')}
+			>
+				Overview
+			</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === 'analytics'}
+				class="tab-btn"
+				class:active={activeTab === 'analytics'}
+				onclick={() => (activeTab = 'analytics')}
+			>
+				Analytics
+			</button>
+		</div>
 		<button type="button" class="btn btn-sm" onclick={() => loadDashboard(appState.month)}>
 			Refresh
 		</button>
@@ -172,12 +343,17 @@
 
 {#if loading && !summary}
 	<div class="card">
-		<p class="muted" style="margin: 0;">Loading financial overview…</p>
+		<p class="muted" style="margin: 0;">Loading financial dashboard…</p>
 	</div>
-{:else if summary}
-	<!-- KPI Strip -->
+{:else if summary && activeTab === 'overview'}
+	<!-- =====================================================================
+	     OVERVIEW TAB
+	     ===================================================================== -->
+
+	<!-- 4 KPI Cards -->
 	<section class="grid-kpi" aria-label="Key Financial Metrics">
-		<div class="kpi-card accent">
+		<!-- 1. Net Worth -->
+		<div class="kpi-tile accent">
 			<span class="kpi-label">Net Worth</span>
 			<span class="kpi-value num">{fmtMoney(summary.net_worth.net_worth, true)}</span>
 			<div class="kpi-meta num">
@@ -186,18 +362,54 @@
 			</div>
 			{#if (summary.net_worth.property_and_vehicles ?? 0) > 0}
 				<div class="kpi-meta num" style="margin-top: 2px;">
-					<span class="muted">Includes {fmtMoney(summary.net_worth.property_and_vehicles ?? 0, true)} home &amp; vehicles</span>
+					<span class="muted">
+						Includes {fmtMoney(summary.net_worth.property_and_vehicles ?? 0, true)} home &amp; vehicles
+					</span>
+					<a href="/net-worth" style="color: var(--sky); font-weight: 600;">Details →</a>
 				</div>
-			{:else if (summary.net_worth.loans_and_mortgage ?? 0) > 0}
+			{:else}
 				<div style="margin-top: 4px; font-size: 12px;">
-					<a href="/accounts?add=asset" style="color: var(--sky); font-weight: 600;">
-						+ Add home &amp; vehicles to Net Worth →
+					<a href="/net-worth" style="color: var(--sky); font-weight: 600;">
+						+ Add home &amp; vehicles →
 					</a>
 				</div>
 			{/if}
 		</div>
 
-		<div class="kpi-card">
+		<!-- 2. End-of-Month Projected Surplus -->
+		<a class="kpi-tile kpi-link" href="/budget">
+			<div class="row-between" style="gap: 6px;">
+				<span class="kpi-label">Projected EOM Surplus</span>
+				<span class="dim" style="font-size: 11.5px; font-weight: 600;">Budget →</span>
+			</div>
+			{#if monthBudget}
+				<span
+					class="kpi-value num"
+					class:pos={monthBudget.projected_surplus >= 0}
+					class:neg={monthBudget.projected_surplus < 0}
+				>
+					{fmtSignedMoney(monthBudget.projected_surplus)}
+				</span>
+				<div class="kpi-meta num">
+					<span>Checking {fmtMoney(monthBudget.checking_balance, true)}</span>
+					<span>Left {fmtMoney(monthBudget.remaining_this_month, true)}</span>
+				</div>
+			{:else}
+				<span
+					class="kpi-value num"
+					class:pos={summary.cashflow.monthly_extra >= 0}
+					class:neg={summary.cashflow.monthly_extra < 0}
+				>
+					{fmtSignedMoney(summary.cashflow.monthly_extra)}
+				</span>
+				<div class="kpi-meta">
+					<span>Open This Month working sheet</span>
+				</div>
+			{/if}
+		</a>
+
+		<!-- 3. Known Monthly Outgoing -->
+		<div class="kpi-tile">
 			<span class="kpi-label">Known Monthly Outgoing</span>
 			<span class="kpi-value num">{fmtMoney(summary.monthly_bills.expected_total)}</span>
 			<div class="progress progress-sm">
@@ -209,22 +421,8 @@
 			</div>
 		</div>
 
-		<div class="kpi-card">
-			<span class="kpi-label">Monthly Extra / Disposable</span>
-			<span
-				class="kpi-value num"
-				class:pos={summary.cashflow.monthly_extra >= 0}
-				class:neg={summary.cashflow.monthly_extra < 0}
-			>
-				{fmtSignedMoney(summary.cashflow.monthly_extra)}
-			</span>
-			<div class="kpi-meta num">
-				<span>Net Income {fmtMoney(summary.cashflow.monthly_net_income)}</span>
-				<span>Annual/12 {fmtMoney(summary.monthly_bills.annual_prorated_monthly)}</span>
-			</div>
-		</div>
-
-		<div class="kpi-card">
+		<!-- 4. Annual Savings Capability -->
+		<div class="kpi-tile">
 			<span class="kpi-label">Annual Savings Capability</span>
 			<span
 				class="kpi-value num"
@@ -240,66 +438,17 @@
 		</div>
 	</section>
 
-	<!-- Per-Account Cash Needed Matrix -->
-	<section class="card">
-		<div class="card-header">
-			<div>
-				<h3 class="card-title">Per-Account Cash Needed Matrix</h3>
-				<p class="card-subtitle">
-					Exact cash required per checking or credit account for {monthLabel(appState.month)}
-				</p>
-			</div>
-			<a class="btn btn-sm" href="/bills">Open Bills Checklist →</a>
-		</div>
-
-		{#if summary.account_matrix.length === 0}
-			<div class="empty-state">
-				No recurring bills assigned to accounts yet. Add bills or import your Family Budget Excel sheet in
-				<a href="/transactions">Ledger</a>.
-			</div>
-		{:else}
-			<div class="grid-auto">
-				{#each summary.account_matrix as acc (acc.account_label)}
-					{@const pct = acc.expected_total > 0 ? Math.min(100, (acc.paid_total / acc.expected_total) * 100) : 0}
-					<div class="acct-matrix-card">
-						<div class="row-between">
-							<span class="badge badge-sky">{acc.account_label || 'Unassigned'}</span>
-							<span class="muted num" style="font-size: 12px;">
-								{acc.paid_count}/{acc.bill_count} paid
-							</span>
-						</div>
-						<div class="acct-remaining num">
-							<span class="dim" style="font-size: 11.5px;">Remaining</span>
-							<strong class:pos={acc.remaining_total <= 0} class:warn={acc.remaining_total > 0}>
-								{fmtMoney(acc.remaining_total)}
-							</strong>
-						</div>
-						<div class="progress progress-sm">
-							<div
-								class="progress-fill"
-								class:amber={pct < 100 && pct > 0}
-								style:width="{pct}%"
-							></div>
-						</div>
-						<div class="row-between num" style="font-size: 12px; color: var(--text-muted);">
-							<span>Exp {fmtMoney(acc.expected_total)}</span>
-							<span class="pos">Paid {fmtMoney(acc.paid_total)}</span>
-						</div>
-					</div>
-				{/each}
-			</div>
-		{/if}
-	</section>
-
-	<!-- MCP Insights Strip (populated by Gemini via 1-Click MCP) -->
+	<!-- AI Insights Strip (from MCP & background worker) -->
 	{#if summary.insights.length > 0}
 		<section class="card">
 			<div class="card-header">
 				<div>
-					<h3 class="card-title">AI Insights (via MCP)</h3>
-					<p class="card-subtitle">Savings opportunities, bill creep alerts &amp; spending anomalies logged by Gemini over MCP</p>
+					<h3 class="card-title">AI Insights</h3>
+					<p class="card-subtitle">
+						Savings opportunities, bill creep alerts &amp; reviews from Gemini MCP &amp; background worker
+					</p>
 				</div>
-				<a class="btn btn-sm" href="/settings">MCP Settings →</a>
+				<a class="btn btn-sm" href="/settings">AI &amp; MCP Settings →</a>
 			</div>
 
 			<div class="grid-3">
@@ -324,7 +473,7 @@
 						<h4 style="margin: 6px 0 4px; font-size: 14px;">{insight.title}</h4>
 						<p class="muted" style="margin: 0; font-size: 13px; flex: 1;">{insight.body}</p>
 						<div class="row-between" style="margin-top: 10px;">
-							<span class="dim" style="font-size: 11.5px;">Logged via MCP</span>
+							<span class="dim" style="font-size: 11.5px;">{insightSourceLabel(insight.source)}</span>
 							<button
 								type="button"
 								class="btn btn-ghost btn-xs"
@@ -340,14 +489,16 @@
 	{/if}
 
 	<div class="grid-2">
-		<!-- Category Spending vs Monthly Target -->
+		<!-- Category Spending vs Target (with tap-to-drill-down + inline recategorize) -->
 		<section class="card">
 			<div class="card-header">
 				<div>
 					<h3 class="card-title">Category Spending vs Target</h3>
 					<p class="card-subtitle">Tap any category to see transactions · Green &lt;80%, amber 80–99%, red over</p>
 				</div>
-				<a class="btn btn-ghost btn-sm" href="/transactions">View Ledger</a>
+				<a class="btn btn-ghost btn-sm" href="/ledger?month={encodeURIComponent(appState.month)}">
+					View Ledger
+				</a>
 			</div>
 
 			{#if summary.category_progress.length === 0}
@@ -434,9 +585,9 @@
 														</div>
 														<div class="drill-tx-meta">
 															<span class="num">{fmtDate(tx.posted_date)}</span>
-															{#if tx.account_code}
+															{#if tx.account_name || tx.account_code}
 																<span>·</span>
-																<span>{tx.account_code}</span>
+																<span>{tx.account_name || tx.account_code}</span>
 															{/if}
 															{#if tx.is_pending}
 																<span class="badge badge-amber" style="font-size: 10px; padding: 1px 5px;">Pending</span>
@@ -504,13 +655,13 @@
 					<h3 class="card-title">Recent Transactions</h3>
 					<p class="card-subtitle">Latest synced &amp; imported ledger activity</p>
 				</div>
-				<a class="btn btn-ghost btn-sm" href="/transactions">All Transactions →</a>
+				<a class="btn btn-ghost btn-sm" href="/ledger">All Transactions →</a>
 			</div>
 
 			{#if summary.recent_transactions.length === 0}
 				<div class="empty-state">
 					No transactions yet. Connect SimpleFIN in <a href="/settings">Settings</a> or import CSV/OFX in
-					<a href="/transactions">Ledger</a>.
+					<a href="/ledger">Ledger</a>.
 				</div>
 			{:else}
 				<div class="table-wrap">
@@ -530,8 +681,10 @@
 									<td>
 										<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
 										<div class="row" style="gap: 5px; margin-top: 2px;">
-											{#if tx.account_code}
-												<span class="dim" style="font-size: 11.5px;">{tx.account_code}</span>
+											{#if tx.account_name || tx.account_code}
+												<span class="dim" style="font-size: 11.5px;">
+													{tx.account_name || tx.account_code}
+												</span>
 											{/if}
 											{#if tx.is_transfer}
 												<span class="badge">Transfer</span>
@@ -545,14 +698,14 @@
 										{#if tx.category_id}
 											<a
 												class="muted"
-												href="/transactions?month={encodeURIComponent(appState.month)}&category_id={tx.category_id}"
+												href="/ledger?month={encodeURIComponent(appState.month)}&category_id={tx.category_id}"
 											>
 												{tx.category_name || 'Uncategorized'}
 											</a>
 										{:else}
 											<a
 												class="muted"
-												href="/transactions?month={encodeURIComponent(appState.month)}&uncategorized=1"
+												href="/ledger?month={encodeURIComponent(appState.month)}&uncategorized=1"
 											>
 												Uncategorized
 											</a>
@@ -574,24 +727,269 @@
 			{/if}
 		</section>
 	</div>
+{:else if summary && activeTab === 'analytics'}
+	<!-- =====================================================================
+	     ANALYTICS TAB
+	     ===================================================================== -->
+	<div class="grid-2">
+		<!-- 1. Net Worth Composition -->
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<h3 class="card-title">Net Worth Composition</h3>
+					<p class="card-subtitle">
+						Assets <strong class="num pos">{fmtMoney(summary.net_worth.total_assets, true)}</strong> vs.
+						Liabilities <strong class="num neg">{fmtMoney(summary.net_worth.total_liabilities, true)}</strong>
+					</p>
+				</div>
+				<a class="btn btn-sm" href="/net-worth">Assets &amp; Debts →</a>
+			</div>
+
+			<div class="analytics-group">
+				<div class="row-between" style="margin-bottom: 6px;">
+					<span class="kpi-label">Assets Breakdown</span>
+					<strong class="num pos">{fmtMoney(summary.net_worth.total_assets, true)}</strong>
+				</div>
+
+				{#if summary.net_worth.total_assets > 0}
+					<div class="stacked-bar" aria-label="Asset allocation bar">
+						{#each assetSlices as slice (slice.key)}
+							{#if slice.pct > 0}
+								<div
+									class="stacked-seg"
+									style:width="{slice.pct}%"
+									style:background={slice.color}
+									title="{slice.label}: {fmtMoney(slice.amount, true)} ({fmtPct(slice.pct, 1)})"
+								></div>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+
+				<div class="share-list">
+					{#each assetSlices as slice (slice.key)}
+						<div class="share-row">
+							<div class="row-between" style="font-size: 13px;">
+								<div class="row" style="gap: 7px;">
+									<span class="cat-dot" style:background={slice.color}></span>
+									<span>{slice.label}</span>
+								</div>
+								<div class="row num" style="gap: 8px;">
+									<strong>{fmtMoney(slice.amount, true)}</strong>
+									<span class="dim" style="min-width: 42px; text-align: right;">
+										{fmtPct(slice.pct, 0)}
+									</span>
+								</div>
+							</div>
+							<div class="progress progress-sm">
+								<div
+									class="progress-fill"
+									style:width="{Math.min(100, slice.pct)}%"
+									style:background={slice.color}
+								></div>
+							</div>
+						</div>
+					{/each}
+				</div>
+			</div>
+
+			<div class="analytics-group" style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
+				<div class="row-between" style="margin-bottom: 6px;">
+					<span class="kpi-label">Liabilities Breakdown</span>
+					<strong class="num neg">{fmtMoney(summary.net_worth.total_liabilities, true)}</strong>
+				</div>
+
+				{#if summary.net_worth.total_liabilities > 0}
+					<div class="stacked-bar" aria-label="Liabilities breakdown bar">
+						{#each liabilitySlices as slice (slice.key)}
+							{#if slice.pct > 0}
+								<div
+									class="stacked-seg"
+									style:width="{slice.pct}%"
+									style:background={slice.color}
+									title="{slice.label}: {fmtMoney(slice.amount, true)} ({fmtPct(slice.pct, 1)})"
+								></div>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+
+				<div class="share-list">
+					{#each liabilitySlices as slice (slice.key)}
+						<div class="share-row">
+							<div class="row-between" style="font-size: 13px;">
+								<div class="row" style="gap: 7px;">
+									<span class="cat-dot" style:background={slice.color}></span>
+									<span>{slice.label}</span>
+								</div>
+								<div class="row num" style="gap: 8px;">
+									<strong>{fmtMoney(slice.amount, true)}</strong>
+									<span class="dim" style="min-width: 42px; text-align: right;">
+										{fmtPct(slice.pct, 0)}
+									</span>
+								</div>
+							</div>
+							<div class="progress progress-sm">
+								<div
+									class="progress-fill"
+									style:width="{Math.min(100, slice.pct)}%"
+									style:background={slice.color}
+								></div>
+							</div>
+						</div>
+					{/each}
+				</div>
+			</div>
+		</section>
+
+		<!-- 2. Monthly Budgeted vs Variable vs Discretionary Breakdown -->
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<h3 class="card-title">Budgeted vs. Variable vs. Discretionary</h3>
+					<p class="card-subtitle">
+						{monthLabel(appState.month)} cash allocation from your active monthly sheet
+					</p>
+				</div>
+				<a class="btn btn-sm" href="/budget">Open Budget →</a>
+			</div>
+
+			{#if !monthBudget || spendingSplit.total <= 0}
+				<div class="empty-state">
+					No monthly sheet data recorded for {monthLabel(appState.month)} yet.
+				</div>
+			{:else}
+				<div class="stacked-bar stacked-lg" aria-label="Monthly spending composition">
+					{#each spendingSplit.rows as row (row.key)}
+						{#if row.pct > 0}
+							<div
+								class="stacked-seg"
+								style:width="{row.pct}%"
+								style:background={row.color}
+								title="{row.label}: {fmtMoney(row.amount)} ({fmtPct(row.pct, 1)})"
+							></div>
+						{/if}
+					{/each}
+				</div>
+
+				<div class="share-list" style="margin-top: 14px;">
+					{#each spendingSplit.rows as row (row.key)}
+						<div class="share-row">
+							<div class="row-between" style="font-size: 13.5px;">
+								<div class="row" style="gap: 8px;">
+									<span class="cat-dot" style:background={row.color}></span>
+									<div>
+										<div style="font-weight: 600;">{row.label}</div>
+										<div class="dim" style="font-size: 11.5px;">{row.sub}</div>
+									</div>
+								</div>
+								<div class="row num" style="gap: 8px;">
+									<strong>{fmtMoney(row.amount)}</strong>
+									<span class="dim" style="min-width: 42px; text-align: right;">
+										{fmtPct(row.pct, 0)}
+									</span>
+								</div>
+							</div>
+							<div class="progress progress-sm">
+								<div
+									class="progress-fill"
+									style:width="{Math.min(100, row.pct)}%"
+									style:background={row.color}
+								></div>
+							</div>
+						</div>
+					{/each}
+				</div>
+
+				<div class="split-summary-bar">
+					<span class="muted" style="font-size: 12.5px;">Total Tracked Monthly Outflow</span>
+					<strong class="num" style="font-size: 15px;">{fmtMoney(spendingSplit.total)}</strong>
+				</div>
+			{/if}
+		</section>
+	</div>
+
+	<!-- 3. Top Spending Categories Share Bars -->
+	<section class="card">
+		<div class="card-header">
+			<div>
+				<h3 class="card-title">Top Spending Categories</h3>
+				<p class="card-subtitle">
+					Share of {fmtMoney(topSpendingCategories.totalSpent)} total spending in {monthLabel(appState.month)} ·
+					Tap any category to open in Ledger
+				</p>
+			</div>
+			<a class="btn btn-sm" href="/ledger?month={encodeURIComponent(appState.month)}">
+				Open Ledger →
+			</a>
+		</div>
+
+		{#if topSpendingCategories.items.length === 0}
+			<div class="empty-state">
+				No outgoing category spending recorded in {monthLabel(appState.month)} yet.
+			</div>
+		{:else}
+			<div class="top-cat-grid">
+				{#each topSpendingCategories.items as cat (cat.category_id)}
+					<a class="top-cat-link" href={ledgerDrillHref(cat)}>
+						<div class="row-between" style="gap: 8px;">
+							<div class="row" style="gap: 7px; min-width: 0;">
+								<span
+									class="cat-dot"
+									style:background={cat.color || 'var(--emerald)'}
+								></span>
+								<strong class="cat-name">{cat.category_name}</strong>
+								{#if (cat.transaction_count ?? 0) > 0}
+									<span class="cat-count num">{cat.transaction_count}</span>
+								{/if}
+							</div>
+							<div class="row num" style="gap: 8px; flex-shrink: 0;">
+								<strong>{fmtMoney(cat.spent)}</strong>
+								<span class="badge num">{fmtPct(cat.sharePct, 1)}</span>
+							</div>
+						</div>
+						<div class="progress progress-sm" style="margin-top: 7px;">
+							<div
+								class="progress-fill"
+								style:width="{Math.min(100, cat.sharePct)}%"
+								style:background={cat.color || 'var(--emerald)'}
+							></div>
+						</div>
+					</a>
+				{/each}
+			</div>
+		{/if}
+	</section>
 {/if}
 
 <style>
-	.acct-matrix-card {
-		background: var(--surface-2);
+	/* Theme-safe KPI Tiles */
+	.kpi-tile {
+		background: var(--surface);
 		border: 1px solid var(--border);
-		border-radius: 12px;
-		padding: 13px 14px;
+		border-radius: var(--radius);
+		padding: 16px 18px;
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: 6px;
+		box-shadow: var(--shadow);
 	}
 
-	.acct-remaining {
-		display: flex;
-		align-items: baseline;
-		justify-content: space-between;
-		font-size: 19px;
+	.kpi-tile.accent {
+		border-color: var(--emerald-border);
+		background: linear-gradient(180deg, var(--emerald-bg), var(--surface) 75%);
+	}
+
+	.kpi-link {
+		text-decoration: none;
+		color: inherit;
+		transition: border-color 0.14s ease, transform 0.1s ease;
+	}
+
+	.kpi-link:hover {
+		text-decoration: none;
+		border-color: var(--emerald-border);
+		transform: translateY(-1px);
 	}
 
 	.insight-card {
@@ -617,7 +1015,7 @@
 	}
 
 	.cat-row.expanded {
-		background: rgba(22, 32, 51, 0.55);
+		background: var(--surface-2);
 		border-radius: 10px;
 		border-bottom-color: transparent;
 		margin: 4px -6px;
@@ -664,7 +1062,8 @@
 	.cat-count {
 		font-size: 11px;
 		color: var(--text-dim);
-		background: rgba(148, 163, 184, 0.12);
+		background: var(--surface-2);
+		border: 1px solid var(--border);
 		padding: 1px 6px;
 		border-radius: 999px;
 		flex-shrink: 0;
@@ -767,6 +1166,7 @@
 		background: var(--surface-2);
 		color: var(--text-muted);
 		border: 1px solid var(--border);
+		color-scheme: inherit;
 	}
 
 	.drill-footer {
@@ -777,5 +1177,77 @@
 		padding-top: 8px;
 		margin-top: 4px;
 		border-top: 1px solid var(--border);
+	}
+
+	/* Analytics Tab Visuals */
+	.analytics-group {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.stacked-bar {
+		display: flex;
+		width: 100%;
+		height: 11px;
+		border-radius: 999px;
+		overflow: hidden;
+		background: var(--surface-2);
+		gap: 2px;
+	}
+
+	.stacked-bar.stacked-lg {
+		height: 14px;
+	}
+
+	.stacked-seg {
+		height: 100%;
+		min-width: 4px;
+		transition: width 0.25s ease;
+	}
+
+	.share-list {
+		display: flex;
+		flex-direction: column;
+		gap: 11px;
+		margin-top: 4px;
+	}
+
+	.share-row {
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+	}
+
+	.split-summary-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		margin-top: 14px;
+		padding-top: 12px;
+		border-top: 1px solid var(--border);
+	}
+
+	.top-cat-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+		gap: 10px;
+	}
+
+	.top-cat-link {
+		display: block;
+		padding: 11px 13px;
+		border-radius: 11px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		color: inherit;
+		text-decoration: none;
+		transition: border-color 0.14s ease, background 0.14s ease;
+	}
+
+	.top-cat-link:hover {
+		text-decoration: none;
+		border-color: var(--emerald-border);
+		background: var(--surface-hover);
 	}
 </style>

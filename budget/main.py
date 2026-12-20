@@ -16,11 +16,15 @@ from budget import __version__
 from budget.api import (
     accounts,
     ai,
+    budgets_v2,
     dashboard,
+    income_taxes,
+    intake_gmail,
     obligations,
     receipts,
     scenarios,
     transactions,
+    wealth_v2,
 )
 from budget.api import (
     settings as settings_api,
@@ -105,8 +109,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(oidc_router)
     app.include_router(oauth_router)
 
-    # Mount financial & AI REST APIs
+    # Mount financial & AI REST APIs (V1 + V2)
     app.include_router(dashboard.router)
+    app.include_router(budgets_v2.router)
+    app.include_router(wealth_v2.router)
+    app.include_router(income_taxes.router)
+    app.include_router(intake_gmail.router)
     app.include_router(accounts.router)
     app.include_router(obligations.router)
     app.include_router(transactions.router)

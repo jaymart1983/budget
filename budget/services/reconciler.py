@@ -592,7 +592,7 @@ def _next_month_first(month_start: date) -> date:
 
 
 async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str, Any]:
-    """Ensure monthly bill occurrences, auto-match transactions, and log bill-creep insights."""
+    """Ensure monthly bill occurrences, auto-match transactions, track price drift, and sync monthly sheets."""
     month_start = date(budget_month.year, budget_month.month, 1)
     month_end = _next_month_first(month_start)
     window_start = month_start - timedelta(days=3)
@@ -601,14 +601,25 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
     occurrences_ensured = 0
     matched_bills: list[dict[str, Any]] = []
     bill_creep_alerts = 0
+    price_drift_updates = 0
 
     async with conn.cursor() as cur:
-        # 1. Ensure occurrence rows exist for all active monthly bills
+        # Check if a V2 monthly budget sheet exists for this month
+        await cur.execute(
+            "SELECT id FROM fin.monthly_budgets WHERE budget_month = %s LIMIT 1",
+            (month_start,),
+        )
+        mb_row = await cur.fetchone()
+        monthly_budget_id = int(mb_row["id"]) if mb_row else None
+
+        # 1. Ensure occurrence rows exist for all active monthly bills (excluding variable buckets)
         await cur.execute(
             """
             SELECT id, name, expected_amount, due_day, account_id, match_pattern, is_variable
             FROM fin.recurring_bills
-            WHERE is_active = TRUE AND cadence = 'monthly'
+            WHERE is_active = TRUE
+              AND cadence = 'monthly'
+              AND item_kind = 'bill'
             ORDER BY sort_order ASC, id ASC
             """
         )
@@ -627,10 +638,11 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             )
             occurrences_ensured += 1
 
-        # 2. Load unmatched occurrences for this month
+        # 2. Load unmatched bill occurrences for this month
         await cur.execute(
             """
             SELECT o.id AS occ_id, o.recurring_bill_id, o.expected_amount,
+                   b.expected_amount AS bill_expected_amount,
                    b.name, b.due_day, b.account_id, b.match_pattern, b.is_variable
             FROM fin.recurring_bill_occurrences o
             JOIN fin.recurring_bills b ON b.id = o.recurring_bill_id
@@ -638,23 +650,24 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
               AND o.matched_transaction_id IS NULL
               AND o.is_paid = FALSE
               AND b.is_active = TRUE
+              AND b.item_kind = 'bill'
             ORDER BY b.sort_order ASC, b.id ASC
             """,
             (month_start,),
         )
         unmatched_occs = await cur.fetchall()
 
-        # 3. Load candidate unlinked outgoing transactions in window
+        # 3. Load candidate unlinked outgoing transactions in window (transfers allowed for explicit patterns)
         await cur.execute(
             """
-            SELECT t.id, t.account_id, t.posted_date, t.amount, t.merchant_name, t.description
+            SELECT t.id, t.account_id, t.posted_date, t.amount, t.merchant_name,
+                   t.description, t.is_transfer
             FROM fin.transactions t
             JOIN fin.accounts a ON a.id = t.account_id
             WHERE a.is_active = TRUE
               AND t.posted_date >= %s
               AND t.posted_date < %s
               AND t.amount < 0
-              AND t.is_transfer = FALSE
               AND NOT EXISTS (
                   SELECT 1 FROM fin.recurring_bill_occurrences rbo
                   WHERE rbo.matched_transaction_id = t.id
@@ -670,6 +683,7 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             bill_id = int(occ["recurring_bill_id"])
             bill_name = str(occ["name"])
             expected = abs(q2(to_decimal(occ["expected_amount"])))
+            bill_expected = abs(q2(to_decimal(occ["bill_expected_amount"])))
             is_variable = bool(occ["is_variable"])
             match_pattern = str(occ["match_pattern"] or "").strip()
             bill_account_id = occ["account_id"]
@@ -680,6 +694,8 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             for tx in tx_candidates:
                 tx_id = int(tx["id"])
                 if tx_id in used_tx_ids:
+                    continue
+                if bool(tx["is_transfer"]) and not match_pattern:
                     continue
 
                 tx_text = f"{tx['merchant_name']} {tx['description']}".strip()
@@ -741,6 +757,63 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
                 (actual, paid_date, tx_id, int(occ["occ_id"])),
             )
 
+            price_drifted = (not is_variable) and (abs(actual - bill_expected) >= Decimal("0.01"))
+            if price_drifted:
+                await cur.execute(
+                    """
+                    UPDATE fin.recurring_bills
+                    SET previous_expected_amount = expected_amount,
+                        expected_amount = %s,
+                        price_review_status = 'needs_review',
+                        price_changed_at = NOW(),
+                        last_seen_tx_id = %s,
+                        last_seen_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (actual, tx_id, bill_id),
+                )
+                price_drift_updates += 1
+            else:
+                await cur.execute(
+                    """
+                    UPDATE fin.recurring_bills
+                    SET last_seen_tx_id = %s,
+                        last_seen_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (tx_id, bill_id),
+                )
+
+            if monthly_budget_id is not None:
+                await cur.execute(
+                    """
+                    UPDATE fin.monthly_budget_lines
+                    SET is_paid = TRUE,
+                        actual_amount = %s,
+                        paid_date = %s,
+                        matched_transaction_id = %s,
+                        price_changed = CASE WHEN %s THEN TRUE ELSE price_changed END,
+                        previous_amount = CASE
+                            WHEN %s THEN COALESCE(previous_amount, expected_amount)
+                            ELSE previous_amount
+                        END,
+                        updated_at = NOW()
+                    WHERE monthly_budget_id = %s
+                      AND recurring_bill_id = %s
+                    """,
+                    (
+                        actual,
+                        paid_date,
+                        tx_id,
+                        price_drifted,
+                        price_drifted,
+                        monthly_budget_id,
+                        bill_id,
+                    ),
+                )
+
             creep_detected = False
             if expected > Decimal("0") and actual > expected:
                 delta = q2(actual - expected)
@@ -797,6 +870,7 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
                     "actual_amount": actual,
                     "paid_date": paid_date.isoformat(),
                     "bill_creep": creep_detected,
+                    "price_changed": price_drifted,
                 }
             )
 
@@ -806,6 +880,7 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
         "occurrences_ensured": occurrences_ensured,
         "matched_count": len(matched_bills),
         "bill_creep_alerts": bill_creep_alerts,
+        "price_drift_updates": price_drift_updates,
         "matched_bills": matched_bills,
     }
 
@@ -921,3 +996,166 @@ async def match_receipt_to_transaction(
 
     await conn.commit()
     return (best_tx_id, rounded_conf)
+
+
+async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[str, Any]:
+    """Apply matching outgoing Ledger payments to auto-amortizing debt accounts using exact APR math."""
+    applied_events: list[dict[str, Any]] = []
+
+    async with conn.cursor() as cur:
+        params: list[Any] = []
+        extra_where = ""
+        if account_id is not None:
+            extra_where = "AND dp.account_id = %s"
+            params.append(account_id)
+
+        await cur.execute(
+            f"""
+            SELECT
+                dp.id AS profile_id,
+                dp.account_id,
+                dp.apr,
+                dp.payment_match_pattern,
+                dp.last_amortized_tx_id,
+                dp.last_amortized_date,
+                a.name AS account_name,
+                a.current_balance
+            FROM fin.debt_profiles dp
+            JOIN fin.accounts a ON a.id = dp.account_id
+            WHERE dp.auto_amortize = TRUE
+              AND a.is_active = TRUE
+              AND TRIM(dp.payment_match_pattern) <> ''
+              {extra_where}
+            ORDER BY dp.account_id ASC
+            """,  # noqa: S608
+            params,
+        )
+        profiles = await cur.fetchall()
+
+        for dp in profiles:
+            debt_account_id = int(dp["account_id"])
+            profile_id = int(dp["profile_id"])
+            pattern = str(dp["payment_match_pattern"] or "").strip()
+            if not pattern:
+                continue
+
+            apr_raw = max(Decimal("0"), to_decimal(dp["apr"]))
+            annual_rate = apr_raw / Decimal("100") if apr_raw > Decimal("1") else apr_raw
+            balance = abs(q2(to_decimal(dp["current_balance"])))
+            cutoff_date = dp["last_amortized_date"] or date(1900, 1, 1)
+
+            await cur.execute(
+                """
+                SELECT t.id, t.posted_date, t.amount, t.merchant_name, t.description
+                FROM fin.transactions t
+                JOIN fin.accounts a ON a.id = t.account_id
+                WHERE a.is_active = TRUE
+                  AND t.amount < 0
+                  AND t.posted_date > %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM fin.debt_reconciliations dr
+                      WHERE dr.transaction_id = t.id
+                  )
+                ORDER BY t.posted_date ASC, t.id ASC
+                """,
+                (cutoff_date,),
+            )
+            txs = await cur.fetchall()
+
+            last_tx_id: int | None = dp["last_amortized_tx_id"]
+            last_date: date | None = dp["last_amortized_date"]
+            debt_changed = False
+
+            for tx in txs:
+                tx_text = f"{tx['merchant_name']} {tx['description']}".strip()
+                if not _pattern_matches(pattern, tx_text):
+                    continue
+
+                payment = abs(q2(to_decimal(tx["amount"])))
+                if payment <= Decimal("0"):
+                    continue
+
+                prev_balance = balance
+                monthly_interest = q2(prev_balance * annual_rate / Decimal("12"))
+                principal = q2(max(Decimal("0"), payment - monthly_interest))
+                new_balance = q2(max(Decimal("0"), prev_balance - principal))
+
+                tx_id = int(tx["id"])
+                rec_date: date = tx["posted_date"]
+                label = str(tx["merchant_name"] or tx["description"] or "Ledger payment").strip()[:120]
+
+                await cur.execute(
+                    """
+                    INSERT INTO fin.debt_reconciliations (
+                        account_id, reconcile_date, kind, previous_balance, new_balance,
+                        payment_amount, principal_paid, interest_paid, transaction_id, notes
+                    )
+                    VALUES (%s, %s, 'auto_payment', %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        debt_account_id,
+                        rec_date,
+                        prev_balance,
+                        new_balance,
+                        payment,
+                        principal,
+                        monthly_interest,
+                        tx_id,
+                        f"Auto-amortized from {label}",
+                    ),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, source)
+                    VALUES (%s, %s, %s, 'auto_amortize')
+                    ON CONFLICT (account_id, snapshot_date)
+                    DO UPDATE SET balance = EXCLUDED.balance, source = EXCLUDED.source
+                    """,
+                    (debt_account_id, rec_date, new_balance),
+                )
+
+                balance = new_balance
+                last_tx_id = tx_id
+                last_date = rec_date
+                debt_changed = True
+                applied_events.append(
+                    {
+                        "account_id": debt_account_id,
+                        "account_name": str(dp["account_name"]),
+                        "transaction_id": tx_id,
+                        "reconcile_date": rec_date.isoformat(),
+                        "previous_balance": prev_balance,
+                        "new_balance": new_balance,
+                        "payment_amount": payment,
+                        "principal_paid": principal,
+                        "interest_paid": monthly_interest,
+                    }
+                )
+
+            if debt_changed:
+                await cur.execute(
+                    """
+                    UPDATE fin.accounts
+                    SET current_balance = %s, updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (balance, debt_account_id),
+                )
+                await cur.execute(
+                    """
+                    UPDATE fin.debt_profiles
+                    SET last_amortized_tx_id = %s,
+                        last_amortized_date = %s,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (last_tx_id, last_date, profile_id),
+                )
+
+    await conn.commit()
+    return {
+        "debts_checked": len(profiles),
+        "payments_applied": len(applied_events),
+        "events": applied_events,
+    }
+

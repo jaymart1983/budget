@@ -12,9 +12,16 @@ from typing import Any
 
 from budget.config import Settings, load_settings
 from budget.db import DatabasePools
+from budget.services.ai_worker import (
+    process_intake_document,
+    resolve_gemini_config,
+    valuate_asset_with_gemini,
+)
 from budget.services.crypto import decrypt_secret, encrypt_secret
+from budget.services.gmail_sync import sync_gmail_connections
 from budget.services.reconciler import (
     apply_categorization_rules,
+    auto_amortize_debts,
     auto_match_recurring_bills,
     detect_and_pair_transfers,
     match_receipt_to_transaction,
@@ -58,11 +65,12 @@ async def resolve_simplefin_url(conn: Any, settings: Settings) -> str:
 
 
 async def run_reconciliation_pass(conn: Any, target_month: date | None = None) -> dict[str, Any]:
-    """Run rules, transfer pairing, recurring bill matching, and unmatched receipt linking."""
+    """Run rules, transfer pairing, recurring bill matching, debt amortization, and receipt linking."""
     month_start = (target_month or date.today()).replace(day=1)
     categorized = await apply_categorization_rules(conn)
     transfers_paired = await detect_and_pair_transfers(conn)
     bills_res = await auto_match_recurring_bills(conn, month_start)
+    debts_res = await auto_amortize_debts(conn)
 
     receipts_matched = 0
     async with conn.cursor() as cur:
@@ -80,12 +88,13 @@ async def run_reconciliation_pass(conn: Any, target_month: date | None = None) -
         "categorized": categorized,
         "transfers_paired": transfers_paired,
         "bills": bills_res,
+        "debts_amortized": debts_res,
         "receipts_matched": receipts_matched,
     }
 
 
 async def run_full_sync_cycle(conn: Any, settings: Settings, *, lookback_days: int = 42) -> dict[str, Any]:
-    """Run SimpleFIN sync (if configured) followed by full reconciliation."""
+    """Run SimpleFIN sync, Gmail sync, reconciliation, intake queue, and monthly AI asset valuations."""
     access_url = await resolve_simplefin_url(conn, settings)
     sync_result: dict[str, Any] = {"skipped": True, "reason": "SimpleFIN not configured"}
     if access_url:
@@ -94,8 +103,64 @@ async def run_full_sync_cycle(conn: Any, settings: Settings, *, lookback_days: i
         except SimpleFINError as exc:
             log.error("SimpleFIN sync failed: %s", exc)
             sync_result = {"skipped": False, "error": str(exc)}
+
     reconcile_result = await run_reconciliation_pass(conn)
-    return {"sync": sync_result, "reconcile": reconcile_result}
+
+    # Sync configured Gmail accounts (IMAP or OAuth)
+    gmail_result: dict[str, Any] = {"skipped": True}
+    try:
+        gmail_result = await sync_gmail_connections(conn, settings)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Gmail sync pass skipped/failed: %s", exc)
+        gmail_result = {"error": str(exc)}
+
+    # Process any queued AI intake documents & monthly asset valuations if Gemini API key is configured
+    intake_processed = 0
+    assets_valuated = 0
+    try:
+        api_key, _ = await resolve_gemini_config(conn, settings)
+        if api_key:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM ops.intake_documents WHERE status = 'queued' ORDER BY id ASC LIMIT 10"
+                )
+                queued_docs = await cur.fetchall()
+            for row in queued_docs:
+                try:
+                    await process_intake_document(conn, int(row["id"]), settings)
+                    intake_processed += 1
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Intake doc %s processing failed: %s", row["id"], exc)
+
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT ap.account_id
+                    FROM fin.asset_profiles ap
+                    JOIN fin.accounts a ON a.id = ap.account_id
+                    WHERE a.is_active = TRUE
+                      AND ap.auto_valuate = TRUE
+                      AND (ap.last_valuated_at IS NULL OR ap.last_valuated_at < NOW() - INTERVAL '28 days')
+                    LIMIT 3
+                    """
+                )
+                due_assets = await cur.fetchall()
+            for row in due_assets:
+                try:
+                    await valuate_asset_with_gemini(conn, int(row["account_id"]), settings)
+                    assets_valuated += 1
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Monthly asset valuation failed for account %s: %s", row["account_id"], exc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Worker AI pass error: %s", exc)
+
+    return {
+        "sync": sync_result,
+        "reconcile": reconcile_result,
+        "gmail": gmail_result,
+        "intake_processed": intake_processed,
+        "assets_valuated": assets_valuated,
+    }
 
 
 def _touch_heartbeat() -> None:

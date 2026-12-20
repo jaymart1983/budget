@@ -4,7 +4,9 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
-	import { appState } from '$lib/state.svelte';
+	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
+	import ThemePicker from '$lib/components/ThemePicker.svelte';
+	import DocumentIntakeModal from '$lib/components/DocumentIntakeModal.svelte';
 
 	let { children } = $props();
 	let moreOpen = $state(false);
@@ -15,31 +17,72 @@
 		label: string;
 		shortLabel: string;
 		icon: string;
+		matchPrefixes?: string[];
 	}
 
 	const navItems: NavItem[] = [
-		{ href: '/', label: 'Overview', shortLabel: 'Overview', icon: 'home' },
-		{ href: '/bills', label: 'Monthly Bills', shortLabel: 'Bills', icon: 'calendar' },
-		{ href: '/transactions', label: 'Ledger', shortLabel: 'Ledger', icon: 'list' },
-		{ href: '/accounts', label: 'Accounts', shortLabel: 'Accounts', icon: 'bank' },
-		{ href: '/scenarios', label: 'Scenarios', shortLabel: 'Scenarios', icon: 'sliders' },
-		{ href: '/receipts', label: 'Receipts', shortLabel: 'Receipts', icon: 'receipt' },
+		{ href: '/', label: 'Dashboards', shortLabel: 'Dashboard', icon: 'home' },
+		{
+			href: '/budget',
+			label: 'Budget',
+			shortLabel: 'Budget',
+			icon: 'calendar',
+			matchPrefixes: ['/budget', '/bills']
+		},
+		{
+			href: '/ledger',
+			label: 'Ledger',
+			shortLabel: 'Ledger',
+			icon: 'list',
+			matchPrefixes: ['/ledger', '/transactions', '/receipts']
+		},
+		{
+			href: '/income-taxes',
+			label: 'Income & Taxes',
+			shortLabel: 'Income',
+			icon: 'tax',
+			matchPrefixes: ['/income-taxes']
+		},
+		{
+			href: '/net-worth',
+			label: 'Assets & Debts',
+			shortLabel: 'Net Worth',
+			icon: 'bank',
+			matchPrefixes: ['/net-worth', '/accounts', '/scenarios']
+		},
+		{
+			href: '/retirement',
+			label: 'Retirement & Goals',
+			shortLabel: 'Retirement',
+			icon: 'trend',
+			matchPrefixes: ['/retirement']
+		},
 		{ href: '/settings', label: 'Settings', shortLabel: 'Settings', icon: 'cog' }
 	];
 
-	const primaryMobileHrefs = ['/', '/bills', '/transactions', '/accounts', '/scenarios'];
-	const secondaryMobileItems = navItems.filter((item) => !primaryMobileHrefs.includes(item.href));
+	const primaryMobileOrder = ['/budget', '/ledger', '/income-taxes', '/'];
+	const primaryMobileItems = primaryMobileOrder
+		.map((h) => navItems.find((i) => i.href === h))
+		.filter((i): i is NavItem => Boolean(i));
+	const secondaryMobileItems = navItems.filter((item) => !primaryMobileOrder.includes(item.href));
 
 	let isLoginPage = $derived($page.url.pathname.startsWith('/login'));
 	let currentTitle = $derived.by(() => {
 		const path = $page.url.pathname;
-		const hit = navItems.find((n) => (n.href === '/' ? path === '/' : path.startsWith(n.href)));
+		const hit = navItems.find((n) => isActiveItem(n, path));
 		return hit?.label ?? 'Household Budget';
 	});
-
-	function isActive(href: string): boolean {
+	let showMonthPicker = $derived.by(() => {
 		const path = $page.url.pathname;
-		return href === '/' ? path === '/' : path.startsWith(href);
+		return path === '/' || path.startsWith('/budget') || path.startsWith('/ledger') || path.startsWith('/transactions');
+	});
+
+	function isActiveItem(item: NavItem, path = $page.url.pathname): boolean {
+		if (item.href === '/') return path === '/';
+		if (item.matchPrefixes) {
+			return item.matchPrefixes.some((p) => path.startsWith(p));
+		}
+		return path.startsWith(item.href);
 	}
 
 	async function loadAuth() {
@@ -58,6 +101,35 @@
 		if (!appState.user && !window.location.pathname.startsWith('/login')) {
 			const next = encodeURIComponent(window.location.pathname + window.location.search);
 			await goto(`/login?next=${next}`, { replaceState: true });
+			return;
+		}
+
+		if (appState.user) {
+			// Load saved theme preference from server if local storage wasn't explicitly set
+			try {
+				const pref = await apiFetch<{ preferences?: { default_theme?: string } }>(
+					'/api/settings/preferences',
+					{ skipAuthRedirect: true }
+				);
+				const serverTheme = pref?.preferences?.default_theme as ThemeId | undefined;
+				if (
+					serverTheme &&
+					!window.localStorage.getItem('budget_theme') &&
+					THEMES.some((t) => t.id === serverTheme)
+				) {
+					appState.applyTheme(serverTheme);
+				}
+			} catch {
+				// Ignore optional preference fetch error
+			}
+
+			// Mobile PWA default: land straight on Budget -> This Month on first visit to /
+			const isMobile = window.innerWidth <= 860;
+			const alreadyRouted = window.sessionStorage.getItem('budget_mobile_landed') === '1';
+			if (isMobile && !alreadyRouted && window.location.pathname === '/') {
+				window.sessionStorage.setItem('budget_mobile_landed', '1');
+				await goto('/budget', { replaceState: true });
+			}
 		}
 	}
 
@@ -83,6 +155,7 @@
 	}
 
 	onMount(() => {
+		appState.initTheme();
 		void loadAuth();
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.register('/sw.js').catch(() => undefined);
@@ -104,27 +177,25 @@
 				<img class="brand-mark" src="/icons/icon.svg" alt="Household Budget" />
 				<div>
 					<div class="brand-title">Household Budget</div>
-					<div class="brand-sub">Private Finance PWA</div>
+					<div class="brand-sub">V2 Zero-Based Finance</div>
 				</div>
 			</div>
 
 			<nav class="nav-list">
 				{#each navItems as item (item.href)}
-					<a class="nav-link" class:active={isActive(item.href)} href={item.href}>
+					<a class="nav-link" class:active={isActiveItem(item)} href={item.href}>
 						{#if item.icon === 'home'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></svg>
 						{:else if item.icon === 'calendar'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
 						{:else if item.icon === 'list'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
-						{:else if item.icon === 'receipt'}
-							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2V3z" /><path d="M9 8h6M9 12h6M9 16h4" /></svg>
+						{:else if item.icon === 'tax'}
+							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M9 15h6M9 11h3" /></svg>
 						{:else if item.icon === 'bank'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
-						{:else if item.icon === 'sliders'}
-							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></svg>
-						{:else if item.icon === 'spark'}
-							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z" /></svg>
+						{:else if item.icon === 'trend'}
+							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8" /><path d="M14 7h7v7" /></svg>
 						{:else}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
 						{/if}
@@ -159,28 +230,37 @@
 					<h1 class="topbar-title">{currentTitle}</h1>
 				</div>
 				<div class="topbar-actions">
-					<div class="month-picker" aria-label="Budget Month Selector">
-						<button
-							type="button"
-							title="Previous month"
-							onclick={() => (appState.month = shiftMonth(appState.month, -1))}
-						>
-							‹
-						</button>
-						<input
-							type="month"
-							aria-label="Select month"
-							bind:value={appState.month}
-						/>
-						<button
-							type="button"
-							title="Next month"
-							onclick={() => (appState.month = shiftMonth(appState.month, 1))}
-						>
-							›
-						</button>
-					</div>
-					<a class="btn btn-primary btn-sm" href="/receipts?capture=1">+ Receipt</a>
+					{#if showMonthPicker}
+						<div class="month-picker" aria-label="Budget Month Selector">
+							<button
+								type="button"
+								title="Previous month"
+								onclick={() => (appState.month = shiftMonth(appState.month, -1))}
+							>
+								‹
+							</button>
+							<input
+								type="month"
+								aria-label="Select month"
+								bind:value={appState.month}
+							/>
+							<button
+								type="button"
+								title="Next month"
+								onclick={() => (appState.month = shiftMonth(appState.month, 1))}
+							>
+								›
+							</button>
+						</div>
+					{/if}
+					<ThemePicker compact={true} />
+					<button
+						type="button"
+						class="btn btn-primary btn-sm"
+						onclick={() => appState.openIntake('auto')}
+					>
+						+ Scan
+					</button>
 				</div>
 			</header>
 
@@ -190,18 +270,16 @@
 		</div>
 
 		<nav class="bottom-nav" aria-label="Mobile Navigation">
-			{#each navItems.filter((i) => primaryMobileHrefs.includes(i.href)) as item (item.href)}
-				<a class="bottom-nav-item" class:active={isActive(item.href)} href={item.href}>
+			{#each primaryMobileItems as item (item.href)}
+				<a class="bottom-nav-item" class:active={isActiveItem(item)} href={item.href}>
 					{#if item.icon === 'home'}
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></svg>
 					{:else if item.icon === 'calendar'}
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
 					{:else if item.icon === 'list'}
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
-					{:else if item.icon === 'bank'}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
 					{:else}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></svg>
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M9 15h6M9 11h3" /></svg>
 					{/if}
 					<span>{item.shortLabel}</span>
 				</a>
@@ -209,7 +287,7 @@
 			<button
 				type="button"
 				class="bottom-nav-item"
-				class:active={moreOpen || secondaryMobileItems.some((s) => isActive(s.href))}
+				class:active={moreOpen || secondaryMobileItems.some((s) => isActiveItem(s))}
 				onclick={() => (moreOpen = !moreOpen)}
 			>
 				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" /><circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /></svg>
@@ -238,13 +316,28 @@
 					{#each secondaryMobileItems as item (item.href)}
 						<a
 							class="nav-link"
-							class:active={isActive(item.href)}
+							class:active={isActiveItem(item)}
 							href={item.href}
 							onclick={() => (moreOpen = false)}
 						>
 							<span>{item.label}</span>
 						</a>
 					{/each}
+					<div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border);">
+						<span class="muted" style="font-size: 13px;">Theme</span>
+						<div class="row" style="gap: 6px;">
+							{#each THEMES as t (t.id)}
+								<button
+									type="button"
+									class="btn btn-xs"
+									class:btn-primary={appState.theme === t.id}
+									onclick={() => appState.applyTheme(t.id)}
+								>
+									{t.name.split(' ')[0]}
+								</button>
+							{/each}
+						</div>
+					</div>
 					<div class="row-between" style="padding-top: 10px; border-top: 1px solid var(--border);">
 						<div class="muted" style="font-size: 12.5px;">{appState.user.email}</div>
 						<button type="button" class="btn btn-danger btn-sm" onclick={handleLogout}>Sign Out</button>
@@ -253,6 +346,8 @@
 			</div>
 		{/if}
 	</div>
+
+	<DocumentIntakeModal />
 {/if}
 
 {#if appState.toasts.length > 0}

@@ -6,6 +6,67 @@ export interface ToastItem {
 	kind: 'ok' | 'err' | 'info';
 }
 
+export type ThemeId =
+	| 'midnight-emerald'
+	| 'obsidian-violet'
+	| 'nordic-slate'
+	| 'daylight-clean'
+	| 'warm-parchment';
+
+export interface ThemeOption {
+	id: ThemeId;
+	name: string;
+	mode: 'dark' | 'light';
+	swatchBg: string;
+	swatchAccent: string;
+	themeColor: string;
+}
+
+export const THEMES: ThemeOption[] = [
+	{
+		id: 'midnight-emerald',
+		name: 'Midnight Emerald',
+		mode: 'dark',
+		swatchBg: '#070d18',
+		swatchAccent: '#10b981',
+		themeColor: '#0b1220'
+	},
+	{
+		id: 'obsidian-violet',
+		name: 'Obsidian Violet',
+		mode: 'dark',
+		swatchBg: '#09090f',
+		swatchAccent: '#8b5cf6',
+		themeColor: '#11111b'
+	},
+	{
+		id: 'nordic-slate',
+		name: 'Nordic Slate',
+		mode: 'dark',
+		swatchBg: '#111827',
+		swatchAccent: '#38bdf8',
+		themeColor: '#162032'
+	},
+	{
+		id: 'daylight-clean',
+		name: 'Daylight Clean',
+		mode: 'light',
+		swatchBg: '#f4f7fb',
+		swatchAccent: '#059669',
+		themeColor: '#ffffff'
+	},
+	{
+		id: 'warm-parchment',
+		name: 'Warm Parchment',
+		mode: 'light',
+		swatchBg: '#f7f3eb',
+		swatchAccent: '#0f766e',
+		themeColor: '#fbf8f2'
+	}
+];
+
+export type IntakeHint = 'auto' | 'paystub' | 'receipt' | 'tax_form' | 'bill_statement';
+
 class AppState {
 	user = $state<AuthUser | null>(null);
 	authChecked = $state(false);
@@ -16,7 +77,45 @@ class AppState {
 	toasts = $state<ToastItem[]>([]);
 	dataVersion = $state(0);
 
+	// Theme state
+	theme = $state<ThemeId>('midnight-emerald');
+
+	// Global Camera / PDF AI Intake modal state
+	intakeOpen = $state(false);
+	intakeHint = $state<IntakeHint>('auto');
+	intakeAutoCamera = $state(false);
+
 	private nextToastId = 1;
+
+	initTheme() {
+		if (typeof window === 'undefined') return;
+		const saved = window.localStorage.getItem('budget_theme') as ThemeId | null;
+		const valid = THEMES.find((t) => t.id === saved);
+		this.applyTheme(valid ? valid.id : 'midnight-emerald');
+	}
+
+	applyTheme(id: ThemeId) {
+		this.theme = id;
+		if (typeof window === 'undefined') return;
+		document.documentElement.setAttribute('data-theme', id);
+		window.localStorage.setItem('budget_theme', id);
+		const meta = THEMES.find((t) => t.id === id);
+		const themeMeta = document.querySelector('meta[name="theme-color"]');
+		if (themeMeta && meta) {
+			themeMeta.setAttribute('content', meta.themeColor);
+		}
+	}
+
+	openIntake(hint: IntakeHint = 'auto', autoCamera = false) {
+		this.intakeHint = hint;
+		this.intakeAutoCamera = autoCamera;
+		this.intakeOpen = true;
+	}
+
+	closeIntake() {
+		this.intakeOpen = false;
+		this.intakeAutoCamera = false;
+	}
 
 	bumpDataVersion() {
 		this.dataVersion += 1;

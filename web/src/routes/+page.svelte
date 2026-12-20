@@ -102,6 +102,17 @@
 				<span class="pos">Assets {fmtMoney(summary.net_worth.total_assets, true)}</span>
 				<span class="neg">Debt {fmtMoney(summary.net_worth.total_liabilities, true)}</span>
 			</div>
+			{#if (summary.net_worth.property_and_vehicles ?? 0) > 0}
+				<div class="kpi-meta num" style="margin-top: 2px;">
+					<span class="muted">Includes {fmtMoney(summary.net_worth.property_and_vehicles ?? 0, true)} home &amp; vehicles</span>
+				</div>
+			{:else if (summary.net_worth.loans_and_mortgage ?? 0) > 0}
+				<div style="margin-top: 4px; font-size: 12px;">
+					<a href="/accounts?add=asset" style="color: var(--sky); font-weight: 600;">
+						+ Add home &amp; vehicles to Net Worth →
+					</a>
+				</div>
+			{/if}
 		</div>
 
 		<div class="kpi-card">

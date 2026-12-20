@@ -41,6 +41,8 @@ export interface Account {
 		| 'mortgage'
 		| 'loan'
 		| 'cash'
+		| 'real_estate'
+		| 'vehicle'
 		| 'other';
 	currency: string;
 	current_balance: number;
@@ -157,6 +159,11 @@ export interface DashboardSummary {
 		total_assets: number;
 		total_liabilities: number;
 		net_worth: number;
+		liquid_cash?: number;
+		investments?: number;
+		property_and_vehicles?: number;
+		credit_card_debt?: number;
+		loans_and_mortgage?: number;
 	};
 	monthly_bills: {
 		expected_total: number;

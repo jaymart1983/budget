@@ -322,6 +322,7 @@ async def test_mcp_server_exposes_guide_write_tools_and_ui_apps() -> None:
         "simulate_debt_payoff",
         "simulate_mortgage",
         "list_accounts",
+        "create_account",
         "update_account",
         "upsert_recurring_bill",
         "mark_bill_paid",

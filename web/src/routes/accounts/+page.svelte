@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/stores';
 	import {
 		apiFetch,
 		ApiError,
@@ -9,6 +10,7 @@
 		type Account,
 		type Holding
 	} from '$lib/api';
+	import MoneyInput from '$lib/components/MoneyInput.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	let accounts = $state<Account[]>([]);
@@ -39,16 +41,49 @@
 	let savingEdit = $state(false);
 	let archivingAcc = $state(false);
 
-	// Add account modal
+	// Add account / property modal
 	let showAddModal = $state(false);
 	let accCode = $state('');
 	let accName = $state('');
 	let accType = $state<Account['account_type']>('checking');
-	let accBalance = $state('0');
+	let accBalance = $state(0);
 	let accCreditLimit = $state('');
 	let accApr = $state('');
 	let accNotes = $state('');
 	let savingAcc = $state(false);
+
+	let isAddPhysicalAsset = $derived(accType === 'real_estate' || accType === 'vehicle');
+	let isEditPhysicalAsset = $derived(editType === 'real_estate' || editType === 'vehicle');
+
+	function openAddModal(preset: 'account' | 'real_estate' | 'vehicle' = 'account') {
+		if (preset === 'real_estate') {
+			accType = 'real_estate';
+			accCode = 'HOME';
+			accName = 'Primary Residence';
+			accBalance = 0;
+			accCreditLimit = '';
+			accApr = '';
+			accNotes = 'Estimated market value';
+		} else if (preset === 'vehicle') {
+			accType = 'vehicle';
+			const carNum = accounts.filter((a) => a.account_type === 'vehicle').length + 1;
+			accCode = `CAR-${carNum}`;
+			accName = '';
+			accBalance = 0;
+			accCreditLimit = '';
+			accApr = '';
+			accNotes = 'Estimated value (KBB)';
+		} else {
+			accType = 'checking';
+			accCode = '';
+			accName = '';
+			accBalance = 0;
+			accCreditLimit = '';
+			accApr = '';
+			accNotes = '';
+		}
+		showAddModal = true;
+	}
 
 	async function loadAccounts() {
 		loading = true;
@@ -236,16 +271,18 @@
 		e.preventDefault();
 		savingAcc = true;
 		const isAsset = !['credit_card', 'mortgage', 'loan'].includes(accType);
+		const isPhysical = accType === 'real_estate' || accType === 'vehicle';
 		try {
 			await apiFetch('/api/accounts', {
 				method: 'POST',
 				body: JSON.stringify({
 					code: accCode.trim().toUpperCase(),
 					name: accName.trim(),
+					institution_name: isPhysical ? 'Property & Vehicles' : 'Manual',
 					account_type: accType,
 					current_balance: Number(accBalance) || 0,
-					credit_limit: accCreditLimit ? Number(accCreditLimit) : null,
-					interest_rate: accApr ? Number(accApr) / 100 : null,
+					credit_limit: !isPhysical && accCreditLimit ? Number(accCreditLimit) : null,
+					interest_rate: !isPhysical && accApr ? Number(accApr) / 100 : null,
 					is_asset: isAsset,
 					include_in_net_worth: true,
 					notes: accNotes.trim()
@@ -254,11 +291,11 @@
 			showAddModal = false;
 			accCode = '';
 			accName = '';
-			accBalance = '0';
+			accBalance = 0;
 			accCreditLimit = '';
 			accApr = '';
 			accNotes = '';
-			appState.notify('Account created');
+			appState.notify(isPhysical ? 'Asset added to Net Worth' : 'Account created');
 			await loadAccounts();
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to create account', 'err');
@@ -273,12 +310,20 @@
 	let investmentAccounts = $derived(
 		accounts.filter((a) => ['investment', 'retirement'].includes(a.account_type))
 	);
+	let propertyAccounts = $derived(
+		accounts.filter((a) => ['real_estate', 'vehicle'].includes(a.account_type))
+	);
 	let creditCards = $derived(accounts.filter((a) => a.account_type === 'credit_card'));
 	let loanAccounts = $derived(
 		accounts.filter((a) => ['mortgage', 'loan'].includes(a.account_type))
 	);
 	let otherAccounts = $derived(accounts.filter((a) => a.account_type === 'other'));
 
+	let totalProperty = $derived(
+		propertyAccounts
+			.filter((a) => a.include_in_net_worth)
+			.reduce((s, a) => s + Number(a.current_balance), 0)
+	);
 	let totalAssets = $derived(
 		accounts
 			.filter((a) => a.is_asset && a.include_in_net_worth)
@@ -309,21 +354,27 @@
 
 	onMount(() => {
 		void loadAccounts();
+		if ($page.url.searchParams.get('add') === 'asset') {
+			openAddModal('real_estate');
+		}
 	});
 </script>
 
 <div class="row-between">
 	<div>
-		<h2 style="margin: 0; font-size: 20px;">Accounts, Investments &amp; Net Worth</h2>
+		<h2 style="margin: 0; font-size: 20px;">Accounts, Property &amp; Net Worth</h2>
 		<p class="card-subtitle">
-			Click <strong>Rename / Edit</strong> to set friendly names or <strong>Hide</strong> on any synced account (like old 401(k)s) to exclude it from totals and automatically skip it on future SimpleFIN syncs
+			Track bank accounts, investments, your <strong>home &amp; paid-off vehicles</strong>, and loans — click <strong>Hide</strong> on any synced account (like old 401(k)s) to exclude it from totals &amp; future SimpleFIN syncs
 		</p>
 	</div>
 	<div class="row">
 		<button type="button" class="btn btn-sm" disabled={syncing} onclick={syncSimpleFin}>
 			{syncing ? 'Syncing SimpleFIN…' : 'Sync SimpleFIN Now'}
 		</button>
-		<button type="button" class="btn btn-primary btn-sm" onclick={() => (showAddModal = true)}>
+		<button type="button" class="btn btn-sm" onclick={() => openAddModal('real_estate')}>
+			+ Add Home / Vehicle
+		</button>
+		<button type="button" class="btn btn-primary btn-sm" onclick={() => openAddModal('account')}>
 			+ Add Account
 		</button>
 	</div>
@@ -344,7 +395,13 @@
 	<div class="kpi-card">
 		<span class="kpi-label">Total Assets</span>
 		<span class="kpi-value num pos">{fmtMoney(totalAssets, true)}</span>
-		<span class="kpi-meta muted">Cash + Investments</span>
+		<span class="kpi-meta muted">
+			{#if totalProperty > 0}
+				Includes {fmtMoney(totalProperty, true)} home &amp; vehicles
+			{:else}
+				Cash + Investments + Property
+			{/if}
+		</span>
 	</div>
 	<div class="kpi-card">
 		<span class="kpi-label">Total Liabilities</span>
@@ -364,24 +421,41 @@
 	<div class="card"><p class="muted" style="margin: 0;">Loading accounts…</p></div>
 {:else}
 	{#each [
-		{ title: 'Checking & Savings (Assets)', list: cashAccounts, isLiability: false },
-		{ title: 'Investments & Retirement (Fidelity / 401k / 529)', list: investmentAccounts, isLiability: false },
-		{ title: 'Credit Cards', list: creditCards, isLiability: true },
-		{ title: 'Mortgage & Student Loans (PennyMac / SoFi)', list: loanAccounts, isLiability: true },
-		...(otherAccounts.length ? [{ title: 'Other Accounts', list: otherAccounts, isLiability: false }] : [])
+		{ title: 'Checking & Savings (Assets)', list: cashAccounts, isLiability: false, kind: 'cash' },
+		{ title: 'Investments & Retirement (Fidelity / 401k / 529)', list: investmentAccounts, isLiability: false, kind: 'inv' },
+		{ title: 'Home, Vehicles & Property (Assets)', list: propertyAccounts, isLiability: false, kind: 'property' },
+		{ title: 'Credit Cards', list: creditCards, isLiability: true, kind: 'cc' },
+		{ title: 'Mortgage & Student Loans (PennyMac / SoFi / Aidvantage)', list: loanAccounts, isLiability: true, kind: 'loan' },
+		...(otherAccounts.length ? [{ title: 'Other Accounts', list: otherAccounts, isLiability: false, kind: 'other' }] : [])
 	] as group (group.title)}
 		<section class="card">
 			<div class="card-header">
 				<h3 class="card-title">{group.title}</h3>
-				<strong class="num" class:pos={!group.isLiability} class:neg={group.isLiability}>
-					{fmtMoney(
-						group.list.reduce((s, a) => s + Math.abs(Number(a.current_balance)), 0)
-					)}
-				</strong>
+				<div class="row">
+					{#if group.kind === 'property'}
+						<button type="button" class="btn btn-xs" onclick={() => openAddModal('real_estate')}>
+							+ Home
+						</button>
+						<button type="button" class="btn btn-xs" onclick={() => openAddModal('vehicle')}>
+							+ Vehicle
+						</button>
+					{/if}
+					<strong class="num" class:pos={!group.isLiability} class:neg={group.isLiability}>
+						{fmtMoney(
+							group.list.reduce((s, a) => s + Math.abs(Number(a.current_balance)), 0)
+						)}
+					</strong>
+				</div>
 			</div>
 
 			{#if group.list.length === 0}
-				<div class="empty-state">No accounts in this group yet.</div>
+				{#if group.kind === 'property'}
+					<div class="empty-state">
+						No home or vehicles added yet. Add your house and paid-off cars so Net Worth reflects your true equity alongside your mortgage.
+					</div>
+				{:else}
+					<div class="empty-state">No accounts in this group yet.</div>
+				{/if}
 			{:else}
 				<div class="stack" style="gap: 10px;">
 					{#each group.list as acc (acc.id)}
@@ -600,38 +674,47 @@
 					<input id="e-code" type="text" required placeholder="e.g. WF-J, WF-CC" bind:value={editCode} />
 				</div>
 				<div class="field">
-					<label for="e-type">Account Type</label>
+					<label for="e-type">Account / Asset Type</label>
 					<select id="e-type" bind:value={editType}>
 						<option value="checking">Checking</option>
 						<option value="savings">Savings</option>
 						<option value="credit_card">Credit Card</option>
 						<option value="investment">Investment</option>
 						<option value="retirement">Retirement / 401(k)</option>
+						<option value="real_estate">Real Estate / Home</option>
+						<option value="vehicle">Vehicle (Car / Truck / Trailer)</option>
 						<option value="mortgage">Mortgage</option>
 						<option value="loan">Student / Personal / Auto Loan</option>
 						<option value="cash">Cash</option>
-						<option value="other">Other</option>
+						<option value="other">Other Asset</option>
 					</select>
 				</div>
 			</div>
 			<div class="field">
 				<label for="e-name">Friendly Display Name</label>
-				<input id="e-name" type="text" required placeholder="e.g. Wells Fargo Joint Checking" bind:value={editName} />
+				<input id="e-name" type="text" required placeholder="e.g. Primary Residence or Wells Fargo Joint Checking" bind:value={editName} />
 			</div>
-			<div class="form-row-3">
+			{#if isEditPhysicalAsset}
 				<div class="field">
-					<label for="e-bal">Current Balance ($)</label>
+					<label for="e-bal">Estimated Market Value ($)</label>
 					<input id="e-bal" type="number" step="0.01" bind:value={editBal} />
 				</div>
-				<div class="field">
-					<label for="e-lim">Credit Limit ($)</label>
-					<input id="e-lim" type="number" step="0.01" bind:value={editLimit} />
+			{:else}
+				<div class="form-row-3">
+					<div class="field">
+						<label for="e-bal">Current Balance ($)</label>
+						<input id="e-bal" type="number" step="0.01" bind:value={editBal} />
+					</div>
+					<div class="field">
+						<label for="e-lim">Credit Limit ($)</label>
+						<input id="e-lim" type="number" step="0.01" bind:value={editLimit} />
+					</div>
+					<div class="field">
+						<label for="e-apr">APR (%)</label>
+						<input id="e-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={editApr} />
+					</div>
 				</div>
-				<div class="field">
-					<label for="e-apr">APR (%)</label>
-					<input id="e-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={editApr} />
-				</div>
-			</div>
+			{/if}
 			<div class="field">
 				<label for="e-notes">Notes</label>
 				<input id="e-notes" type="text" bind:value={editNotes} />
@@ -664,17 +747,27 @@
 	<div class="modal-backdrop" role="dialog" aria-modal="true">
 		<form class="modal" onsubmit={createAccount}>
 			<div class="modal-header">
-				<h3 class="modal-title">Add Account</h3>
+				<h3 class="modal-title">
+					{isAddPhysicalAsset ? 'Add Home, Vehicle or Physical Asset' : 'Add Account'}
+				</h3>
 				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (showAddModal = false)}>✕</button>
 			</div>
 			<div class="form-row">
 				<div class="field">
 					<label for="a-code">Short Code</label>
-					<input id="a-code" type="text" required placeholder="e.g. WF-J, CHASE, FID-401K" bind:value={accCode} />
+					<input
+						id="a-code"
+						type="text"
+						required
+						placeholder={isAddPhysicalAsset ? 'e.g. HOME, JEEP, CAR-1' : 'e.g. WF-J, CHASE, FID-401K'}
+						bind:value={accCode}
+					/>
 				</div>
 				<div class="field">
-					<label for="a-type">Account Type</label>
+					<label for="a-type">Account / Asset Type</label>
 					<select id="a-type" bind:value={accType}>
+						<option value="real_estate">Real Estate / Home</option>
+						<option value="vehicle">Vehicle (Car / Truck / Trailer)</option>
 						<option value="checking">Checking</option>
 						<option value="savings">Savings</option>
 						<option value="credit_card">Credit Card</option>
@@ -683,36 +776,54 @@
 						<option value="mortgage">Mortgage</option>
 						<option value="loan">Student / Auto Loan</option>
 						<option value="cash">Cash</option>
-						<option value="other">Other</option>
+						<option value="other">Other Asset</option>
 					</select>
 				</div>
 			</div>
 			<div class="field">
-				<label for="a-name">Account Name</label>
-				<input id="a-name" type="text" required placeholder="e.g. Wells Fargo Joint Checking" bind:value={accName} />
+				<label for="a-name">{isAddPhysicalAsset ? 'Asset Name' : 'Account Name'}</label>
+				<input
+					id="a-name"
+					type="text"
+					required
+					placeholder={isAddPhysicalAsset ? 'e.g. Primary Residence, 2022 Jeep Wrangler (Paid Off)' : 'e.g. Wells Fargo Joint Checking'}
+					bind:value={accName}
+				/>
 			</div>
-			<div class="form-row-3">
+			{#if isAddPhysicalAsset}
 				<div class="field">
-					<label for="a-bal">Current Balance ($)</label>
-					<input id="a-bal" type="number" step="0.01" required bind:value={accBalance} />
+					<label for="a-bal">Estimated Market Value ($)</label>
+					<MoneyInput id="a-bal" mode="currency" decimals={0} placeholder="650,000" bind:value={accBalance} />
 				</div>
-				<div class="field">
-					<label for="a-lim">Credit Limit ($)</label>
-					<input id="a-lim" type="number" step="0.01" bind:value={accCreditLimit} />
+			{:else}
+				<div class="form-row-3">
+					<div class="field">
+						<label for="a-bal">Current Balance ($)</label>
+						<MoneyInput id="a-bal" mode="currency" decimals={2} placeholder="0.00" bind:value={accBalance} />
+					</div>
+					<div class="field">
+						<label for="a-lim">Credit Limit ($)</label>
+						<input id="a-lim" type="number" step="0.01" bind:value={accCreditLimit} />
+					</div>
+					<div class="field">
+						<label for="a-apr">APR (%)</label>
+						<input id="a-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={accApr} />
+					</div>
 				</div>
-				<div class="field">
-					<label for="a-apr">APR (%)</label>
-					<input id="a-apr" type="number" step="0.01" placeholder="e.g. 6.25" bind:value={accApr} />
-				</div>
-			</div>
+			{/if}
 			<div class="field">
 				<label for="a-notes">Notes</label>
-				<input id="a-notes" type="text" bind:value={accNotes} />
+				<input
+					id="a-notes"
+					type="text"
+					placeholder={isAddPhysicalAsset ? 'e.g. Zillow estimate or KBB private-party value' : ''}
+					bind:value={accNotes}
+				/>
 			</div>
 			<div class="modal-footer">
 				<button type="button" class="btn" onclick={() => (showAddModal = false)}>Cancel</button>
 				<button type="submit" class="btn btn-primary" disabled={savingAcc}>
-					{savingAcc ? 'Creating…' : 'Create Account'}
+					{savingAcc ? 'Saving…' : isAddPhysicalAsset ? 'Add to Net Worth' : 'Create Account'}
 				</button>
 			</div>
 		</form>

@@ -710,6 +710,49 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             )
             assert cimd_mcp.status_code == 200
 
+            # Add Home (real_estate) via API and Paid-Off Vehicle (vehicle) via MCP create_account -> included in Net Worth!
+            home_res = await client.post(
+                "/api/accounts",
+                json={
+                    "code": "HOME",
+                    "name": "Primary Residence",
+                    "institution_name": "Property & Vehicles",
+                    "account_type": "real_estate",
+                    "current_balance": 650000.00,
+                },
+                headers=origin_hdr,
+            )
+            assert home_res.status_code == 201
+            assert home_res.json()["account"]["is_asset"] is True
+
+            car_mcp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {cimd_at}", "Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_account",
+                        "arguments": {
+                            "code": "CAR-PAID",
+                            "name": "Paid-Off SUV",
+                            "account_type": "vehicle",
+                            "current_balance": 28000.0,
+                        },
+                    },
+                },
+            )
+            assert car_mcp.status_code == 200
+            car_data = json.loads(car_mcp.json()["result"]["content"][0]["text"])
+            assert car_data["ok"] is True
+            assert car_data["account"]["is_asset"] is True
+
+            dash_prop = (await client.get("/api/dashboard")).json()
+            assert dash_prop["net_worth"]["property_and_vehicles"] == 678000.0
+            assert dash_prop["net_worth"]["total_assets"] >= 678000.0
+
+
 
 
 

@@ -157,6 +157,14 @@ def register_tools(server: MCPServer) -> None:
                         ),
                         Decimal("0"),
                     )
+                    property_and_vehicles = sum(
+                        (
+                            to_decimal(a["current_balance"])
+                            for a in accounts
+                            if a["account_type"] in ("real_estate", "vehicle")
+                        ),
+                        Decimal("0"),
+                    )
                     cc_debt = sum(
                         (
                             abs(to_decimal(a["current_balance"]))
@@ -218,6 +226,7 @@ def register_tools(server: MCPServer) -> None:
                     "liabilities": float(q2(liabilities)),
                     "liquid_cash": float(q2(liquid)),
                     "investments": float(q2(investments)),
+                    "property_and_vehicles": float(q2(property_and_vehicles)),
                     "credit_card_debt": float(q2(cc_debt)),
                     "loans_and_mortgage": float(q2(loans)),
                 },
@@ -1125,11 +1134,105 @@ def register_tools(server: MCPServer) -> None:
             raise
 
     @server.tool(
+        name="create_account",
+        description=(
+            "Create a new manual household asset or liability (for example: real_estate for your home value, "
+            "vehicle for paid-off or financed cars/trucks/trailers, cash, investment, loan, or credit_card) "
+            "and record its initial balance snapshot so Net Worth updates immediately."
+        ),
+    )
+    async def create_account(
+        code: str,
+        name: str,
+        account_type: str = "real_estate",
+        current_balance: float = 0.0,
+        institution_name: str = "Property & Assets",
+        interest_rate: float | None = None,
+        credit_limit: float | None = None,
+        include_in_net_worth: bool = True,
+        notes: str = "",
+    ) -> str:
+        started = time.monotonic()
+        ctx = _require_scope(SCOPE_WRITE)
+        valid_types = {
+            "checking", "savings", "credit_card", "investment",
+            "retirement", "mortgage", "loan", "cash", "real_estate", "vehicle", "other",
+        }
+        liability_types = {"credit_card", "mortgage", "loan"}
+        try:
+            atype = account_type.strip().lower()
+            if atype not in valid_types:
+                raise ValueError(f"Invalid account_type '{account_type}'. Use one of {sorted(valid_types)}.")
+            is_asset = atype not in liability_types
+            bal = q2(to_decimal(current_balance))
+            rate_d = None
+            if interest_rate is not None:
+                rate_d = to_decimal(interest_rate)
+                if rate_d > Decimal("1"):
+                    rate_d = rate_d / Decimal("100")
+                rate_d = rate_d.quantize(Decimal("0.0001"))
+            lim_d = q2(to_decimal(credit_limit)) if credit_limit is not None else None
+            inst_clean = (
+                institution_name.strip()
+                or ("Property & Vehicles" if atype in ("real_estate", "vehicle") else "Manual")
+            )
+            async with ctx.db.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.institutions (name, provider)
+                        VALUES (%s, 'manual')
+                        ON CONFLICT (name) DO UPDATE SET updated_at = NOW()
+                        RETURNING id
+                        """,
+                        (inst_clean[:120],),
+                    )
+                    inst_row = await cur.fetchone()
+                    inst_id = int(inst_row["id"]) if inst_row else None
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.accounts (
+                            institution_id, code, name, account_type, current_balance,
+                            credit_limit, interest_rate, is_asset, include_in_net_worth, notes
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            inst_id,
+                            code.strip().upper()[:40],
+                            name.strip()[:120],
+                            atype,
+                            bal,
+                            lim_d,
+                            rate_d,
+                            is_asset,
+                            bool(include_in_net_worth),
+                            notes.strip()[:500],
+                        ),
+                    )
+                    acct = await cur.fetchone()
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, source)
+                        VALUES (%s, CURRENT_DATE, %s, 'manual')
+                        ON CONFLICT (account_id, snapshot_date) DO UPDATE SET balance = EXCLUDED.balance
+                        """,
+                        (int(acct["id"]), bal),
+                    )
+                await conn.commit()
+            await _audit_call(ctx, "create_account", started)
+            return json.dumps({"ok": True, "account": serialize_row(acct)}, indent=2)
+        except Exception as exc:
+            await _audit_call(ctx, "create_account", started, "error", str(exc))
+            raise
+
+    @server.tool(
         name="update_account",
         description=(
             "Edit an existing household account: rename, change short code (cascades to recurring bills & autopay), "
-            "update account_type, current_balance, interest_rate APR (e.g. 6.25 for 6.25%), credit_limit, "
-            "include_in_net_worth, notes, or hide/unhide via is_active=false/true."
+            "update account_type (including real_estate and vehicle), current_balance, interest_rate APR (e.g. 6.25 for 6.25%), "
+            "credit_limit, include_in_net_worth, notes, or hide/unhide via is_active=false/true."
         ),
     )
     async def update_account(
@@ -1150,7 +1253,7 @@ def register_tools(server: MCPServer) -> None:
         ctx = _require_scope(SCOPE_WRITE)
         valid_types = {
             "checking", "savings", "credit_card", "investment",
-            "retirement", "mortgage", "loan", "cash", "other",
+            "retirement", "mortgage", "loan", "cash", "real_estate", "vehicle", "other",
         }
         liability_types = {"credit_card", "mortgage", "loan"}
         try:

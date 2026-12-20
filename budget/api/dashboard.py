@@ -57,6 +57,7 @@ async def get_dashboard(
             liabilities = Decimal("0")
             liquid_cash = Decimal("0")
             investments = Decimal("0")
+            property_and_vehicles = Decimal("0")
             credit_card_debt = Decimal("0")
             loans_and_mortgage = Decimal("0")
             for a in accounts:
@@ -70,6 +71,8 @@ async def get_dashboard(
                         liquid_cash += bal
                     elif atype in ("investment", "retirement"):
                         investments += bal
+                    elif atype in ("real_estate", "vehicle"):
+                        property_and_vehicles += bal
                 else:
                     amt = abs(bal)
                     liabilities += amt
@@ -298,6 +301,7 @@ async def get_dashboard(
             "total_liabilities": liab_f,
             "liquid_cash": float(q2(liquid_cash)),
             "investments": float(q2(investments)),
+            "property_and_vehicles": float(q2(property_and_vehicles)),
             "credit_card_debt": float(q2(credit_card_debt)),
             "loans_and_mortgage": float(q2(loans_and_mortgage)),
         },

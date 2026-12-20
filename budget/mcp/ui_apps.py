@@ -26,7 +26,7 @@ This server is **MCP-only** — you are the household's primary AI financial adv
 - **Accounts (`fin.accounts` / `fin.v_account_summary`):**
   - Each account has a human-friendly `name` and uppercase short `code` (for example `WF-J` for Wells Fargo Joint Checking, `WF-CC` for Wells Fargo Credit Card, `PENNYMAC`, `SOFI-STUD`, etc.).
   - Accounts with `is_active = FALSE` are **hidden/ignored** (e.g., old employer 401(k)s from SimpleFIN). SimpleFIN sync automatically skips hidden accounts, and all summary/ledger/dashboard queries exclude them.
-  - Asset types: `checking`, `savings`, `cash`, `investment`, `retirement`. Liability types: `credit_card`, `mortgage`, `loan`.
+  - Asset types: `checking`, `savings`, `cash`, `investment`, `retirement`, `real_estate` (homes/land), `vehicle` (paid-off or financed cars/trucks/trailers), `other`. Liability types: `credit_card`, `mortgage`, `loan`.
 - **Known Monthly Outgoing & Sinking Funds (`fin.recurring_bills` + `fin.recurring_bill_occurrences`):**
   - Tracks every predictable recurring bill (cadence `monthly`, `annual`, `quarterly`, `semi_annual`, `weekly`), which account pays it (`account_label`), expected vs. actual paid amount, and per-month paid status.
   - Annual/periodic bills are automatically prorated into a **monthly sinking-fund floor** so the household always knows its true baseline outgoing need per account.
@@ -41,7 +41,7 @@ This server is **MCP-only** — you are the household's primary AI financial adv
 ## 2. Tool Directory
 ### Read & Interactive Visual Tools
 - `get_app_guide` — Returns this handbook plus live active accounts, categories, and scenarios. Call first if you need exact account IDs/codes or category names.
-- `get_financial_overview` *(UI: `ui://budget/dashboard`)* — Net worth, assets, liabilities, monthly cash flow, known outgoing floor, and active accounts.
+- `get_financial_overview` *(UI: `ui://budget/dashboard`)* — Net worth, assets (cash, investments, home & vehicles), liabilities, monthly cash flow, known outgoing floor, and active accounts.
 - `get_monthly_obligations` *(UI: `ui://budget/bills`)* — Interactive monthly bills checklist, paid/remaining cash needed per account, and annual sinking funds.
 - `simulate_debt_payoff` *(UI: `ui://budget/debt-planner`)* — Interactive Debt Avalanche vs. Snowball planner preloaded with live household debts (or custom overrides).
 - `simulate_mortgage` — Mortgage P&I, escrow, PMI with 78% LTV drop-off, and extra-principal savings calculator.
@@ -54,7 +54,8 @@ This server is **MCP-only** — you are the household's primary AI financial adv
 - `query_ledger_sql` — Run read-only SQL `SELECT` queries under the restricted `budget_readonly` role against `fin.v_account_summary`, `fin.v_transactions_enriched`, `fin.v_receipt_items_enriched`, `fin.v_monthly_spending`, `fin.recurring_bills`, `fin.holdings`, etc.
 
 ### Write & Action Tools (require `budget:write` scope)
-- `update_account` — Rename an account, update its short `code` (auto-cascades to bills & autopay), update APR / credit limit / balance / notes, toggle Net Worth inclusion, or hide/unhide (`is_active=false/true`).
+- `create_account` — Add a new manual asset or liability (e.g. `real_estate` home value, `vehicle` paid-off car/trailer, or manual loan) into Net Worth.
+- `update_account` — Rename an account, update its short `code` (auto-cascades to bills & autopay), update APR / credit limit / balance / market value / notes, toggle Net Worth inclusion, or hide/unhide (`is_active=false/true`).
 - `upsert_recurring_bill` — Create or update a monthly/annual recurring bill.
 - `mark_bill_paid` — Mark a recurring bill paid/unpaid for a month (with optional actual amount).
 - `update_transaction` — Recategorize a transaction, clean up merchant name, add notes, or toggle `is_transfer`.

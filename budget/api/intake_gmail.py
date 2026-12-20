@@ -129,7 +129,16 @@ class GmailSlotTestRequest(BaseModel):
 
 class PreferencesUpdate(BaseModel):
     primary_checking_account_ids: list[int] | None = None
-    default_theme: Literal["system", "light", "dark"] | None = None
+    default_theme: Literal[
+        "midnight-emerald",
+        "obsidian-violet",
+        "nordic-slate",
+        "daylight-clean",
+        "warm-parchment",
+        "system",
+        "light",
+        "dark",
+    ] | None = None
     auto_create_monthly_budget: bool | None = None
 
 
@@ -671,7 +680,7 @@ async def get_preferences(
 ) -> dict[str, Any]:
     async with db.connection() as conn:
         prefs = await _load_preferences(conn)
-    return prefs
+    return {**prefs, "preferences": prefs}
 
 
 @router.put("/api/settings/preferences")
@@ -704,4 +713,4 @@ async def update_preferences(
                 (json.dumps(prefs), user.id),
             )
         await conn.commit()
-    return prefs
+    return {**prefs, "preferences": prefs}

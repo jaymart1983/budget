@@ -718,7 +718,7 @@
 		try {
 			await apiFetch('/api/settings/preferences', {
 				method: 'PUT',
-				body: JSON.stringify({ default_theme: themeObj?.mode ?? 'dark' })
+				body: JSON.stringify({ default_theme: id })
 			});
 			appState.notify(`Applied "${themeObj?.name ?? id}" theme`);
 		} catch {

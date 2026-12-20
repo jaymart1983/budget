@@ -1,21 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#06221c"/>
+      <stop offset="0%" stop-color="#0b1526"/>
+      <stop offset="55%" stop-color="#0a252a"/>
+      <stop offset="100%" stop-color="#073126"/>
     </linearGradient>
-    <linearGradient id="accent" x1="96" y1="96" x2="416" y2="416" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#10b981"/>
+    <linearGradient id="bar" x1="120" y1="392" x2="392" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="60%" stop-color="#22d399"/>
+      <stop offset="100%" stop-color="#5eead4"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <rect x="20" y="20" width="472" height="472" rx="96" stroke="#10b981" stroke-opacity="0.28" stroke-width="6"/>
-  <!-- Stylized ledger bars & upward growth trend -->
-  <rect x="116" y="284" width="56" height="112" rx="14" fill="#1e293b" stroke="#334155" stroke-width="4"/>
-  <rect x="196" y="228" width="56" height="168" rx="14" fill="#065f46" stroke="#10b981" stroke-width="4"/>
-  <rect x="276" y="176" width="56" height="220" rx="14" fill="url(#accent)"/>
-  <rect x="356" y="128" width="40" height="268" rx="14" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-width="4"/>
-  <path d="M126 226 L216 176 L300 132 L382 96" stroke="#6ee7b7" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="382" cy="96" r="16" fill="#6ee7b7"/>
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <!-- Rising bars with integrated upward trend arrow -->
+  <rect x="128" y="298" width="46" height="86" rx="12" fill="url(#bar)"/>
+  <rect x="190" y="256" width="46" height="128" rx="12" fill="url(#bar)"/>
+  <path d="M252 372V216c0-6.6 5.4-12 12-12h29l49-49-16-16c-4.5-4.5-2.1-12.2 4.2-13.2l56-9c5.6-.9 10.4 3.9 9.5 9.5l-9 56c-1 6.3-8.7 8.7-13.2 4.2l-16-16-59 59v142.5c0 6.6-5.4 12-12 12h-22.5c-6.6 0-12-5.4-12-12Z" fill="url(#bar)"/>
+  <path d="M315 262l43-43v153c0 6.6-5.4 12-12 12h-19c-6.6 0-12-5.4-12-12V262Z" fill="url(#bar)"/>
+  <!-- Subtle golden spark -->
+  <path d="M410 98c2.2 12.2 6.8 16.8 19 19-12.2 2.2-16.8 6.8-19 19-2.2-12.2-6.8-16.8-19-19 12.2-2.2 16.8-6.8 19-19Z" fill="#fde047"/>
 </svg>

@@ -222,6 +222,9 @@ def _render_consent_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
   <title>Authorize {safe_client} — {safe_app}</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0;
@@ -229,7 +232,9 @@ def _render_consent_page(
            min-height: 100vh; margin: 0; padding: 1rem; }}
     .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 1.75rem;
              max-width: 520px; width: 100%; box-shadow: 0 12px 32px rgba(0,0,0,.4); }}
-    h1 {{ margin: 0 0 .5rem; font-size: 1.35rem; color: #f8fafc; }}
+    .brand {{ display: flex; align-items: center; gap: .75rem; margin-bottom: .75rem; }}
+    .brand img {{ width: 40px; height: 40px; border-radius: 10px; flex-shrink: 0; }}
+    h1 {{ margin: 0 0 .2rem; font-size: 1.35rem; color: #f8fafc; }}
     .sub {{ color: #94a3b8; font-size: .92rem; margin: 0 0 1.25rem; }}
     .meta {{ background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: .85rem 1rem;
              font-size: .88rem; margin-bottom: 1.25rem; word-break: break-all; }}
@@ -252,8 +257,13 @@ def _render_consent_page(
 </head>
 <body>
   <main class="card">
-    <h1>Authorize {safe_client}</h1>
-    <p class="sub">Signed in as <strong>{safe_email}</strong></p>
+    <div class="brand">
+      <img src="/icons/icon-192.png" alt="{safe_app}" width="40" height="40">
+      <div>
+        <h1>Authorize {safe_client}</h1>
+      </div>
+    </div>
+    <p class="sub">Connect to <strong>{safe_app}</strong> as <strong>{safe_email}</strong></p>
     {banner_html}
     {pending_html}
     <section class="meta">
@@ -304,18 +314,22 @@ def _extract_basic_credentials(request: Request) -> tuple[str | None, str | None
 # ---------------------------------------------------------------------------
 
 
+@router.get("/.well-known/oauth-protected-resource")
 @router.get("/.well-known/oauth-protected-resource/mcp")
 async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
     """RFC 9728 Protected Resource Metadata for /mcp."""
     settings = get_settings(request)
     origin = settings.app_public_origin
+    iss = cfg.issuer(origin)
     return JSONResponse(
         {
             "resource": cfg.resource_url(origin),
-            "authorization_servers": [cfg.issuer(origin)],
+            "authorization_servers": [iss],
             "bearer_methods_supported": ["header"],
             "scopes_supported": list(cfg.ALL_SCOPES),
             "resource_name": settings.app_name,
+            "resource_documentation": f"{iss}/",
+            "logo_uri": f"{iss}/icons/icon-512.png",
         },
         headers=_NO_STORE_HEADERS,
     )

@@ -378,6 +378,10 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
                 },
             )
             assert init_r.status_code == 200
+            server_info = init_r.json()["result"]["serverInfo"]
+            assert server_info["name"] == "Budget E2E"
+            assert server_info["title"] == "Budget E2E"
+            assert any(i["src"].endswith("/icons/icon-512.png") for i in server_info.get("icons", []))
 
             list_r = await client.post("/mcp", headers=mcp_hdrs, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             assert list_r.status_code == 200

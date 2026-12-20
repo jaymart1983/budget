@@ -312,6 +312,11 @@ async def test_mcp_server_exposes_guide_write_tools_and_ui_apps() -> None:
     )
 
     server = build_server("https://budget.example.com")
+    assert server.name == "Budget"
+    assert server.title == "Budget"
+    icon_srcs = [icon.src for icon in (server.icons or [])]
+    assert "https://budget.example.com/icons/icon-512.png" in icon_srcs
+    assert "https://budget.example.com/icons/icon.svg" in icon_srcs
     tools = await server.list_tools()
     tool_map = {t.name: t for t in tools}
 

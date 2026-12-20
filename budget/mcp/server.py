@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from mcp.server.mcpserver import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import Icon
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
@@ -131,13 +132,33 @@ def _register_resources_and_prompts(server: MCPServer) -> None:
         )
 
 
-def build_server(public_origin: str) -> MCPServer:
+def build_server(public_origin: str, app_name: str = "Budget") -> MCPServer:
+    origin = cfg.issuer(public_origin)
+    display_name = (app_name or "").strip() or "Budget"
     server = MCPServer(
-        name="budget",
-        title="Budget Management",
+        name=display_name,
+        title=display_name,
+        description="Household budget, monthly bills, cashflow, income, taxes, and net worth.",
         instructions=SERVER_INSTRUCTIONS,
         version=__version__,
-        website_url=cfg.issuer(public_origin),
+        website_url=origin,
+        icons=[
+            Icon(
+                src=f"{origin}/icons/icon-512.png",
+                mime_type="image/png",
+                sizes=["512x512"],
+            ),
+            Icon(
+                src=f"{origin}/icons/icon.svg",
+                mime_type="image/svg+xml",
+                sizes=["any"],
+            ),
+            Icon(
+                src=f"{origin}/icons/icon-192.png",
+                mime_type="image/png",
+                sizes=["192x192"],
+            ),
+        ],
     )
     register_tools(server)
     _register_resources_and_prompts(server)
@@ -176,8 +197,8 @@ class McpEndpoint:
         self.server: MCPServer | None = None
 
     @asynccontextmanager
-    async def running(self, public_origin: str) -> AsyncIterator[None]:
-        server = build_server(public_origin)
+    async def running(self, public_origin: str, app_name: str = "Budget") -> AsyncIterator[None]:
+        server = build_server(public_origin, app_name=app_name)
         server.streamable_http_app(
             streamable_http_path=cfg.MCP_PATH,
             json_response=True,

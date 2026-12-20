@@ -59,7 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.enable_worker_inline:
             worker_task = asyncio.create_task(worker_loop(cfg, stop_worker))
 
-        async with mcp_endpoint.running(cfg.app_public_origin):
+        async with mcp_endpoint.running(cfg.app_public_origin, app_name=cfg.app_name):
             log.info("Budget Management v%s started at %s", __version__, cfg.app_public_origin)
             try:
                 yield
@@ -143,7 +143,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if web_dir.is_dir():
             candidate = (web_dir / full_path).resolve()
             if full_path and candidate.is_file() and web_dir.resolve() in candidate.parents:
-                return FileResponse(candidate)
+                headers = None
+                if full_path.startswith("icons/") or full_path in ("favicon.ico", "apple-touch-icon.png"):
+                    headers = {"Cache-Control": "public, max-age=3600"}
+                return FileResponse(candidate, headers=headers)
             index_file = web_dir / "index.html"
             if index_file.is_file():
                 return FileResponse(index_file)

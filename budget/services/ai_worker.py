@@ -271,6 +271,7 @@ Follow the exact schema for "data" based on detected_type:
   "pretax_deductions": 0.00,
   "federal_tax_withheld": 0.00,
   "state_tax_withheld": 0.00,
+  "local_tax_withheld": 0.00,
   "state_code": "2-letter state code e.g. ID or UT",
   "social_security_tax": 0.00,
   "medicare_tax": 0.00,
@@ -291,6 +292,7 @@ Follow the exact schema for "data" based on detected_type:
     {"section": "earning|pretax|tax|posttax|employer", "label": "string", "current_amount": 0.00, "ytd_amount": null}
   ]
 }
+(For paystubs: ALWAYS extract local_tax_withheld if any city/county/local tax appears, and capture EVERY line item on the paystub in "lines" — including local taxes, dental, vision, ESPP, life/disability insurance, 529 payroll deductions, bonus pay, employer benefits, etc. — so they automatically populate Annual Distributions. If the stub is a bonus paycheck, populate "bonus_pay" with the bonus amount.)
 
 2. If detected_type == "tax_form":
 {
@@ -505,6 +507,29 @@ def _merge_extracted(base: dict[str, Any], overrides: dict[str, Any] | None) -> 
     return merged
 
 
+_GENERIC_CATEGORY_HINTS = frozenset(
+    {
+        "other",
+        "misc",
+        "miscellaneous",
+        "unknown",
+        "uncategorized",
+        "general",
+        "n/a",
+        "na",
+        "none",
+        "item",
+        "items",
+        "tax",
+        "fee",
+        "fees",
+        "discount",
+        "total",
+        "subtotal",
+    }
+)
+
+
 async def _apply_paystub(
     conn: Any,
     doc: dict[str, Any],
@@ -520,6 +545,7 @@ async def _apply_paystub(
     pretax_deductions = q2(to_decimal(data.get("pretax_deductions")))
     federal_tax_withheld = q2(to_decimal(data.get("federal_tax_withheld")))
     state_tax_withheld = q2(to_decimal(data.get("state_tax_withheld")))
+    local_tax_withheld = q2(to_decimal(data.get("local_tax_withheld")))
     state_code = (str(data.get("state_code") or "ID").strip().upper() or "ID")[:10]
     social_security_tax = q2(to_decimal(data.get("social_security_tax")))
     medicare_tax = q2(to_decimal(data.get("medicare_tax")))
@@ -537,42 +563,44 @@ async def _apply_paystub(
     ytd_federal_tax = _parse_optional_decimal(data.get("ytd_federal_tax"))
     ytd_state_tax = _parse_optional_decimal(data.get("ytd_state_tax"))
 
+    is_bonus = bonus_pay > Decimal("0") and bonus_pay >= (gross_pay * Decimal("0.5"))
     new_source_created = False
     async with conn.cursor() as cur:
-        # Match existing income_source by (earner_name, employer_name)
+        # Match existing active income_source by (earner_name, employer_name) case-insensitively
         income_source_id: int | None = None
         if data.get("income_source_id"):
             income_source_id = int(data["income_source_id"])
         else:
-            if employer_name:
-                await cur.execute(
-                    """
-                    SELECT id FROM fin.income_sources
-                    WHERE LOWER(TRIM(earner_name)) = LOWER(TRIM(%s))
-                      AND (
-                          LOWER(TRIM(employer_name)) = LOWER(TRIM(%s))
-                          OR LOWER(TRIM(source_name)) ILIKE %s
-                      )
-                    ORDER BY is_active DESC, id ASC
-                    LIMIT 1
-                    """,
-                    (earner_name, employer_name, f"%{employer_name}%"),
-                )
-            else:
-                await cur.execute(
-                    """
-                    SELECT id FROM fin.income_sources
-                    WHERE LOWER(TRIM(earner_name)) = LOWER(TRIM(%s))
-                    ORDER BY is_active DESC, id ASC
-                    LIMIT 1
-                    """,
-                    (earner_name,),
-                )
+            await cur.execute(
+                """
+                SELECT id, employer_name
+                FROM fin.income_sources
+                WHERE is_active = TRUE
+                  AND LOWER(TRIM(earner_name)) = LOWER(TRIM(%s))
+                  AND (
+                      LOWER(TRIM(employer_name)) = LOWER(TRIM(%s))
+                      OR TRIM(employer_name) = ''
+                  )
+                ORDER BY
+                    CASE WHEN LOWER(TRIM(employer_name)) = LOWER(TRIM(%s)) THEN 0 ELSE 1 END,
+                    id ASC
+                LIMIT 1
+                """,
+                (earner_name, employer_name, employer_name),
+            )
             existing_src = await cur.fetchone()
             if existing_src:
                 income_source_id = int(existing_src["id"])
+                if employer_name and not str(existing_src.get("employer_name") or "").strip():
+                    await cur.execute(
+                        "UPDATE fin.income_sources SET employer_name = %s, updated_at = NOW() WHERE id = %s",
+                        (employer_name, income_source_id),
+                    )
             else:
-                source_name = f"{employer_name} Paycheck".strip() if employer_name else f"{earner_name} Paycheck"
+                source_name = f"{earner_name} @ {employer_name}" if employer_name else earner_name
+                init_net = net_pay if not is_bonus else Decimal("0")
+                init_ret = q2(trad_401k + roth_401k) if not is_bonus else Decimal("0")
+                init_match = employer_401k_match if not is_bonus else Decimal("0")
                 await cur.execute(
                     """
                     INSERT INTO fin.income_sources (
@@ -587,9 +615,9 @@ async def _apply_paystub(
                         earner_name,
                         source_name,
                         employer_name,
-                        net_pay,
-                        q2(trad_401k + roth_401k),
-                        employer_401k_match,
+                        init_net,
+                        init_ret,
+                        init_match,
                     ),
                 )
                 created_src = await cur.fetchone()
@@ -643,7 +671,8 @@ async def _apply_paystub(
             """
             INSERT INTO fin.paystubs (
                 income_source_id, earner_name, employer_name, pay_date, period_start, period_end,
-                gross_pay, pretax_deductions, federal_tax_withheld, state_tax_withheld, state_code,
+                gross_pay, pretax_deductions, federal_tax_withheld, state_tax_withheld,
+                local_tax_withheld, state_code,
                 social_security_tax, medicare_tax, posttax_deductions, net_pay,
                 trad_401k, roth_401k, employer_401k_match, hsa_employee, hsa_employer,
                 fsa_dependent_care, health_insurance, bonus_pay,
@@ -652,7 +681,8 @@ async def _apply_paystub(
             )
             VALUES (
                 %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s,
                 %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
                 %s, %s, %s,
@@ -672,6 +702,7 @@ async def _apply_paystub(
                 pretax_deductions,
                 federal_tax_withheld,
                 state_tax_withheld,
+                local_tax_withheld,
                 state_code,
                 social_security_tax,
                 medicare_tax,
@@ -718,6 +749,51 @@ async def _apply_paystub(
                     label[:200],
                     q2(to_decimal(ln.get("current_amount"))),
                     _parse_optional_decimal(ln.get("ytd_amount")),
+                ),
+            )
+
+        # Keep regular paycheck template fresh on non-bonus paystubs without corrupting it with bonus stubs
+        if income_source_id is not None and not is_bonus:
+            breakdown_snapshot = {
+                "gross_pay": float(gross_pay),
+                "pretax_deductions": float(pretax_deductions),
+                "federal_tax_withheld": float(federal_tax_withheld),
+                "state_tax_withheld": float(state_tax_withheld),
+                "local_tax_withheld": float(local_tax_withheld),
+                "state_code": state_code,
+                "social_security_tax": float(social_security_tax),
+                "medicare_tax": float(medicare_tax),
+                "posttax_deductions": float(posttax_deductions),
+                "net_pay": float(net_pay),
+                "trad_401k": float(trad_401k),
+                "roth_401k": float(roth_401k),
+                "employer_401k_match": float(employer_401k_match),
+                "hsa_employee": float(hsa_employee),
+                "hsa_employer": float(hsa_employer),
+                "fsa_dependent_care": float(fsa_dependent_care),
+                "health_insurance": float(health_insurance),
+            }
+            ret_contrib = q2(trad_401k + roth_401k)
+            await cur.execute(
+                """
+                UPDATE fin.income_sources
+                SET
+                    net_per_paycheck = CASE WHEN %s > 0 THEN %s ELSE net_per_paycheck END,
+                    retirement_contrib_per_paycheck = CASE WHEN %s > 0 THEN %s ELSE retirement_contrib_per_paycheck END,
+                    employer_match_per_paycheck = CASE WHEN %s > 0 THEN %s ELSE employer_match_per_paycheck END,
+                    default_breakdown = %s::jsonb,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (
+                    net_pay,
+                    net_pay,
+                    ret_contrib,
+                    ret_contrib,
+                    employer_401k_match,
+                    employer_401k_match,
+                    json.dumps(breakdown_snapshot),
+                    income_source_id,
                 ),
             )
 
@@ -794,10 +870,58 @@ async def _apply_receipt(
     file_b64 = str(doc.get("file_bytes_b64") or "").strip()
     content_hash = hashlib.sha256(file_b64.encode("ascii")).hexdigest() if file_b64 else None
     source_photo_ref = f"intake:{doc['id']}"
+    created_categories: list[str] = []
 
     async with conn.cursor() as cur:
-        await cur.execute("SELECT id, LOWER(name) AS lname FROM fin.categories WHERE is_active = TRUE")
-        cat_map = {r["lname"]: int(r["id"]) for r in await cur.fetchall()}
+        await cur.execute("SELECT id, name, LOWER(name) AS lname, is_active FROM fin.categories")
+        cat_rows = await cur.fetchall()
+        cat_map: dict[str, int] = {r["lname"]: int(r["id"]) for r in cat_rows}
+        active_cat_map: dict[str, int] = {
+            r["lname"]: int(r["id"]) for r in cat_rows if bool(r.get("is_active", True))
+        }
+
+        async def _resolve_receipt_category(raw_cat_id: Any, hint_str: str) -> int | None:
+            if raw_cat_id:
+                return int(raw_cat_id)
+            clean_hint = " ".join(hint_str.split()).strip()[:60]
+            if not clean_hint:
+                return None
+            lower_hint = clean_hint.lower()
+
+            # 1. Exact case-insensitive match (reactivate if previously soft-deleted)
+            if lower_hint in cat_map:
+                cid = cat_map[lower_hint]
+                if lower_hint not in active_cat_map:
+                    await cur.execute("UPDATE fin.categories SET is_active = TRUE WHERE id = %s", (cid,))
+                    active_cat_map[lower_hint] = cid
+                return cid
+
+            # 2. Clean substring match against existing active categories (e.g. "Groceries" -> "Food & Groceries")
+            if len(lower_hint) >= 4:
+                for existing_lower, cid in active_cat_map.items():
+                    if lower_hint in existing_lower or (len(existing_lower) >= 4 and existing_lower in lower_hint):
+                        return cid
+
+            # 3. Auto-create AI-discovered spending category when hint is specific & meaningful
+            if len(clean_hint) >= 3 and lower_hint not in _GENERIC_CATEGORY_HINTS:
+                await cur.execute(
+                    """
+                    INSERT INTO fin.categories (name, group_name, kind, monthly_target, color, sort_order)
+                    VALUES (%s, 'AI Discovered', 'expense', 0, '#a855f7', 85)
+                    ON CONFLICT (name) DO UPDATE SET is_active = TRUE
+                    RETURNING id
+                    """,
+                    (clean_hint,),
+                )
+                created = await cur.fetchone()
+                if created:
+                    cid = int(created["id"])
+                    cat_map[lower_hint] = cid
+                    active_cat_map[lower_hint] = cid
+                    created_categories.append(clean_hint)
+                    return cid
+
+            return None
 
         existing = None
         if content_hash:
@@ -842,7 +966,7 @@ async def _apply_receipt(
                     continue
                 norm_name = str(it.get("normalized_name") or raw_name).strip()
                 hint = str(it.get("category_hint") or "").strip()
-                cat_id = it.get("category_id") or cat_map.get(hint.lower())
+                cat_id = await _resolve_receipt_category(it.get("category_id"), hint)
                 await cur.execute(
                     """
                     INSERT INTO fin.receipt_items (
@@ -875,7 +999,11 @@ async def _apply_receipt(
         "fin.receipts",
         receipt_id,
         rec_out,
-        {"matched_transaction_id": matched_tx_id, "match_confidence": match_conf},
+        {
+            "matched_transaction_id": matched_tx_id,
+            "match_confidence": match_conf,
+            "created_categories": created_categories,
+        },
     )
 
 

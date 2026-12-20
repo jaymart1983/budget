@@ -997,3 +997,141 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             gm_get = (await client.get("/api/settings/gmail")).json()
             assert "test-app-password-16ch" not in json.dumps(gm_get)
 
+            # --- V2 Refinements (Migration 0014) E2E ---
+            # A. Date & dollar range Ledger search + Non-cashflow mortgage transaction exclusion + Employer Reimbursement
+            mort_acct = await client.post(
+                "/api/accounts",
+                json={
+                    "code": "PMAC",
+                    "name": "PennyMac Mortgage",
+                    "account_type": "mortgage",
+                    "current_balance": 410000.0,
+                },
+                headers=origin_hdr,
+            )
+            assert mort_acct.status_code == 201
+            mort_id = mort_acct.json()["account"]["id"]
+
+            escrow_tx = await client.post(
+                "/api/transactions",
+                json={
+                    "account_id": mort_id,
+                    "posted_date": "2026-04-10",
+                    "amount": -350.00,
+                    "merchant_name": "ESCROW DISBURSEMENT",
+                    "description": "Escrow refund from mortgage account",
+                    "is_transfer": False,
+                },
+                headers=origin_hdr,
+            )
+            assert escrow_tx.status_code == 201
+
+            reimb_tx = await client.post(
+                "/api/transactions",
+                json={
+                    "account_id": wf_id,
+                    "posted_date": "2026-04-11",
+                    "amount": -125.00,
+                    "merchant_name": "WORK HOTEL",
+                    "description": "Conference lodging",
+                    "is_reimbursement": True,
+                },
+                headers=origin_hdr,
+            )
+            assert reimb_tx.status_code == 201
+
+            tx_filtered = (
+                await client.get(
+                    "/api/transactions",
+                    params={
+                        "date_from": "2026-04-10",
+                        "date_to": "2026-04-12",
+                        "min_amount": "100",
+                        "max_amount": "400",
+                    },
+                )
+            ).json()
+            by_merch = {t["merchant_name"]: t for t in tx_filtered["items"]}
+            assert by_merch["ESCROW DISBURSEMENT"]["is_cashflow_account"] is False
+            assert by_merch["WORK HOTEL"]["is_cashflow_account"] is True
+            assert by_merch["WORK HOTEL"]["is_reimbursement"] is True
+
+            # Dashboard spending for 2026-04 must still exclude mortgage escrow debit AND reimbursable expense
+            dash_apr = (await client.get("/api/dashboard/summary", params={"month": "2026-04"})).json()
+            assert dash_apr["cashflow"]["actual_spending"] == 127.75  # 85.50 Trader Joes + 42.25 Mystery Shop only!
+            assert dash_apr["reimbursement_summary"]["outflow"] == 125.0
+
+            # B. Multi-transaction linking to a single monthly budget line (weekly Venmo babysitter)
+            v1 = (
+                await client.post(
+                    "/api/transactions",
+                    json={
+                        "account_id": wf_id,
+                        "posted_date": "2026-04-03",
+                        "amount": -250.00,
+                        "merchant_name": "VENMO BABYSITTER",
+                        "description": "Week 1 sitter",
+                    },
+                    headers=origin_hdr,
+                )
+            ).json()["transaction"]["id"]
+            v2 = (
+                await client.post(
+                    "/api/transactions",
+                    json={
+                        "account_id": wf_id,
+                        "posted_date": "2026-04-10",
+                        "amount": -250.00,
+                        "merchant_name": "VENMO BABYSITTER",
+                        "description": "Week 2 sitter",
+                    },
+                    headers=origin_hdr,
+                )
+            ).json()["transaction"]["id"]
+
+            apr_sheet = (await client.get("/api/budget/month", params={"month": "2026-04"})).json()
+            first_bill_line = apr_sheet["recurring_bills"][0]["id"]
+            multi_link = await client.post(
+                f"/api/budget/month/lines/{first_bill_line}/transactions",
+                json={
+                    "transaction_ids": [v1, v2],
+                    "replace_existing": True,
+                    "update_bill_pattern": True,
+                    "match_pattern": "VENMO BABYSITTER",
+                    "group_all_matches": True,
+                },
+                headers=origin_hdr,
+            )
+            assert multi_link.status_code == 200
+            assert float(multi_link.json()["line"]["actual_amount"]) == 500.0
+            assert len(multi_link.json()["linked_transactions"]) == 2
+
+            # C. Person @ Company quarterly bonus + % performance bonus + dynamic Annual Distributions
+            q_src = await client.post(
+                "/api/income/sources",
+                json={
+                    "earner_name": "Alex",
+                    "employer_name": "TechCo",
+                    "source_name": "Alex @ TechCo",
+                    "pay_cadence": "semi_monthly",
+                    "net_per_paycheck": 4100.0,
+                    "gross_annual": 140000.0,
+                    "bonus_cadence": "quarterly",
+                    "bonus_mode": "fixed",
+                    "bonus_fixed_amount": 2500.0,
+                    "bonus_perf_multiplier": 1.0,
+                    "bonus_est_tax_rate": 0.30,
+                    "bonus_contrib_401k_pct": 6.0,
+                },
+                headers=origin_hdr,
+            )
+            assert q_src.status_code == 201
+            assert q_src.json()["income_source"]["bonus_estimate"]["annual_gross_est"] == 10000.0
+
+            inc_after = (await client.get("/api/income/summary", params={"year": 2026})).json()
+            dist_labels = [d["label"] for d in inc_after["annual_distributions"]]
+            assert any("Federal" in lbl for lbl in dist_labels)
+            # Dependent Care FSA was $0 so it must be omitted from Annual Distributions!
+            assert not any("Dependent Care FSA" in lbl for lbl in dist_labels)
+
+

@@ -30,16 +30,48 @@ from budget.services.tax_engine import (
 
 router = APIRouter(tags=["income_taxes"])
 
-_PAY_CADENCES = frozenset({"weekly", "biweekly", "semi_monthly", "monthly", "annual_bonus"})
+_PAY_CADENCES = frozenset(
+    {"weekly", "biweekly", "semi_monthly", "monthly", "quarterly", "annual", "annual_bonus"}
+)
 _CADENCE_PERIODS: dict[str, int] = {
     "weekly": 52,
     "biweekly": 26,
     "semi_monthly": 24,
     "monthly": 12,
+    "quarterly": 4,
+    "annual": 1,
     "annual_bonus": 1,
 }
+_BONUS_CADENCES = frozenset({"none", "quarterly", "semi_annual", "annual"})
+_BONUS_CADENCE_PAYOUTS: dict[str, int] = {
+    "none": 0,
+    "quarterly": 4,
+    "semi_annual": 2,
+    "annual": 1,
+}
+_BONUS_MODES = frozenset({"fixed", "percent_of_salary"})
 _PAYSTUB_SOURCES = frozenset({"manual", "camera_upload", "pdf_upload", "gmail", "projected"})
 _PAYSTUB_LINE_SECTIONS = frozenset({"earning", "pretax", "tax", "posttax", "employer"})
+
+_STANDARD_PAYSTUB_LINE_RE = re.compile(
+    r"("
+    r"401\s*\(?k\)?|roth\s*401|trad(?:itional)?\s*401|employer\s*match"
+    r"|fed(?:eral)?\s*(?:income\s*)?(?:tax|withhold|w/?h)|\bfit\b"
+    r"|state\s*(?:income\s*)?(?:tax|withhold|w/?h)|\bsit\b|\b(?:id|ut|idaho|utah)\s*(?:state\s*)?(?:income\s*)?tax\b"
+    r"|social\s*sec(?:urity)?|\boasdi\b|\bfica\b|medicare|\bss\s*tax\b"
+    r"|\bhsa\b|health\s*savings"
+    r"|dep(?:endent)?\s*care|\bdcfsa\b|\bfsa\b"
+    r"|health\s*(?:ins|plan|prem|care)|medical\s*(?:ins|plan|prem)"
+    r"|\b529\b"
+    r"|\bregular\b|\bsalary\b|\bbase\s*pay\b|\bhourly\b|\bgross\b|\bbonus\b|\bnet\s*pay\b"
+    r")",
+    re.IGNORECASE,
+)
+_LOCAL_TAX_LINE_RE = re.compile(
+    r"\b(local\s*(?:income\s*)?(?:tax|withhold|w/?h)|city\s*tax|county\s*tax|municipal\s*tax)\b",
+    re.IGNORECASE,
+)
+_LINE_529_RE = re.compile(r"\b529\b|college\s*savings", re.IGNORECASE)
 _TAX_FORM_TYPES = frozenset(
     {
         "W-2",
@@ -80,6 +112,13 @@ _SOURCE_UPDATE_COLS = frozenset(
         "net_per_paycheck",
         "gross_annual",
         "annual_bonus",
+        "bonus_cadence",
+        "bonus_mode",
+        "bonus_fixed_amount",
+        "bonus_target_pct",
+        "bonus_perf_multiplier",
+        "bonus_est_tax_rate",
+        "bonus_contrib_401k_pct",
         "retirement_contrib_per_paycheck",
         "employer_match_per_paycheck",
         "is_first_of_month",
@@ -101,6 +140,7 @@ _PAYSTUB_UPDATE_COLS = frozenset(
         "pretax_deductions",
         "federal_tax_withheld",
         "state_tax_withheld",
+        "local_tax_withheld",
         "state_code",
         "social_security_tax",
         "medicare_tax",
@@ -199,12 +239,19 @@ _LEDGER_DETECTION_PATTERNS: list[tuple[str, str, str, re.Pattern[str]]] = [
 
 class IncomeSourceCreate(BaseModel):
     earner_name: str = Field(min_length=1, max_length=120)
-    source_name: str = Field(min_length=1, max_length=140)
+    source_name: str = Field(default="", max_length=140)
     employer_name: str = Field(default="", max_length=140)
     pay_cadence: str = "semi_monthly"
     net_per_paycheck: Decimal = Decimal("0")
     gross_annual: Decimal | None = None
     annual_bonus: Decimal = Decimal("0")
+    bonus_cadence: str = "none"
+    bonus_mode: str = "fixed"
+    bonus_fixed_amount: Decimal = Decimal("0")
+    bonus_target_pct: Decimal = Decimal("0")
+    bonus_perf_multiplier: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0"), le=Decimal("2.0"))
+    bonus_est_tax_rate: Decimal = Decimal("0.30")
+    bonus_contrib_401k_pct: Decimal = Decimal("0")
     retirement_contrib_per_paycheck: Decimal = Decimal("0")
     employer_match_per_paycheck: Decimal = Decimal("0")
     is_first_of_month: bool = True
@@ -220,6 +267,13 @@ class IncomeSourceUpdate(BaseModel):
     net_per_paycheck: Decimal | None = None
     gross_annual: Decimal | None = None
     annual_bonus: Decimal | None = None
+    bonus_cadence: str | None = None
+    bonus_mode: str | None = None
+    bonus_fixed_amount: Decimal | None = None
+    bonus_target_pct: Decimal | None = None
+    bonus_perf_multiplier: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("2.0"))
+    bonus_est_tax_rate: Decimal | None = None
+    bonus_contrib_401k_pct: Decimal | None = None
     retirement_contrib_per_paycheck: Decimal | None = None
     employer_match_per_paycheck: Decimal | None = None
     is_first_of_month: bool | None = None
@@ -246,6 +300,7 @@ class PaystubCreate(BaseModel):
     pretax_deductions: Decimal = Decimal("0")
     federal_tax_withheld: Decimal = Decimal("0")
     state_tax_withheld: Decimal = Decimal("0")
+    local_tax_withheld: Decimal = Decimal("0")
     state_code: str = Field(default="ID", max_length=8)
     social_security_tax: Decimal = Decimal("0")
     medicare_tax: Decimal = Decimal("0")
@@ -281,6 +336,7 @@ class PaystubUpdate(BaseModel):
     pretax_deductions: Decimal | None = None
     federal_tax_withheld: Decimal | None = None
     state_tax_withheld: Decimal | None = None
+    local_tax_withheld: Decimal | None = None
     state_code: str | None = Field(default=None, max_length=8)
     social_security_tax: Decimal | None = None
     medicare_tax: Decimal | None = None
@@ -548,6 +604,103 @@ def _effective_pretax(stub: dict[str, Any]) -> Decimal:
     )
 
 
+def _source_display_label(earner_name: str | None, employer_name: str | None) -> str:
+    earner = str(earner_name or "").strip()
+    employer = str(employer_name or "").strip()
+    return f"{earner} @ {employer}" if employer else earner
+
+
+def _normalize_bonus_tax_rate(raw_rate: Any, default: Decimal = Decimal("0.30")) -> Decimal:
+    rate = max(ZERO, to_decimal(raw_rate, default))
+    if rate > Decimal("1"):
+        rate = rate / HUNDRED
+    return min(Decimal("1"), rate).quantize(Decimal("0.0001"))
+
+
+def _is_bonus_stub(stub: Any) -> bool:
+    if isinstance(stub, dict):
+        bonus_pay = to_decimal(stub.get("bonus_pay"))
+        gross_pay = to_decimal(stub.get("gross_pay"))
+    else:
+        bonus_pay = to_decimal(getattr(stub, "bonus_pay", ZERO))
+        gross_pay = to_decimal(getattr(stub, "gross_pay", ZERO))
+    return bonus_pay > ZERO and bonus_pay >= (gross_pay * Decimal("0.5"))
+
+
+def _compute_source_bonus_estimate(
+    src: dict[str, Any],
+    actual_bonus_ytd: Decimal = ZERO,
+) -> dict[str, Any]:
+    """Compute per-payout and annual estimated bonus gross, 401(k), taxes, and net."""
+    cadence = str(src.get("bonus_cadence") or "none").strip().lower()
+    if cadence not in _BONUS_CADENCES:
+        cadence = "none"
+    mode = str(src.get("bonus_mode") or "fixed").strip().lower()
+    if mode not in _BONUS_MODES:
+        mode = "fixed"
+
+    payouts_per_year = _BONUS_CADENCE_PAYOUTS.get(cadence, 0)
+    gross_annual = max(ZERO, to_decimal(src.get("gross_annual")))
+    fixed_amount = max(ZERO, to_decimal(src.get("bonus_fixed_amount")))
+    target_pct = max(ZERO, to_decimal(src.get("bonus_target_pct")))
+    perf_mult = max(ZERO, min(Decimal("2.0"), to_decimal(src.get("bonus_perf_multiplier"), Decimal("1.0"))))
+    tax_rate = _normalize_bonus_tax_rate(src.get("bonus_est_tax_rate"), Decimal("0.30"))
+    contrib_401k_pct = max(ZERO, min(HUNDRED, to_decimal(src.get("bonus_contrib_401k_pct"))))
+    fallback_annual_bonus = max(ZERO, to_decimal(src.get("annual_bonus")))
+    actual_ytd = q2(max(ZERO, to_decimal(actual_bonus_ytd)))
+
+    if cadence == "none":
+        annual_gross_est = q2(fallback_annual_bonus) if fallback_annual_bonus > ZERO else ZERO
+        gross_per_payout = ZERO
+        est_401k_per_payout = ZERO
+        est_taxes_per_payout = ZERO
+        net_per_payout = ZERO
+        est_401k_annual = q2(annual_gross_est * (contrib_401k_pct / HUNDRED))
+        est_taxes_annual = q2(max(ZERO, annual_gross_est - est_401k_annual) * tax_rate)
+        net_annual = q2(max(ZERO, annual_gross_est - est_401k_annual - est_taxes_annual))
+    else:
+        if mode == "percent_of_salary":
+            annual_gross_est = q2(gross_annual * (target_pct / HUNDRED) * perf_mult)
+        else:
+            annual_gross_est = q2(fixed_amount * Decimal(payouts_per_year) * perf_mult)
+
+        gross_per_payout = (
+            q2(annual_gross_est / Decimal(payouts_per_year)) if payouts_per_year > 0 else ZERO
+        )
+        est_401k_per_payout = q2(gross_per_payout * (contrib_401k_pct / HUNDRED))
+        est_taxes_per_payout = q2(max(ZERO, gross_per_payout - est_401k_per_payout) * tax_rate)
+        net_per_payout = q2(max(ZERO, gross_per_payout - est_401k_per_payout - est_taxes_per_payout))
+        est_401k_annual = q2(est_401k_per_payout * Decimal(payouts_per_year))
+        est_taxes_annual = q2(est_taxes_per_payout * Decimal(payouts_per_year))
+        net_annual = q2(net_per_payout * Decimal(payouts_per_year))
+
+    return {
+        "bonus_cadence": cadence,
+        "bonus_mode": mode,
+        "payouts_per_year": payouts_per_year,
+        "perf_multiplier": perf_mult,
+        "est_tax_rate": tax_rate,
+        "contrib_401k_pct": contrib_401k_pct,
+        "annual_gross_est": annual_gross_est,
+        "gross_per_payout": gross_per_payout,
+        "est_401k_per_payout": est_401k_per_payout,
+        "est_taxes_per_payout": est_taxes_per_payout,
+        "net_per_payout": net_per_payout,
+        "est_401k_annual": est_401k_annual,
+        "est_taxes_annual": est_taxes_annual,
+        "net_annual": net_annual,
+        "actual_bonus_ytd": actual_ytd,
+        "remaining_bonus_est": q2(max(ZERO, annual_gross_est - actual_ytd)),
+    }
+
+
+def _enrich_income_source(src: dict[str, Any], actual_bonus_ytd: Decimal = ZERO) -> dict[str, Any]:
+    out = serialize_row(src) or {}
+    out["display_label"] = _source_display_label(out.get("earner_name"), out.get("employer_name"))
+    out["bonus_estimate"] = serialize_value(_compute_source_bonus_estimate(src, actual_bonus_ytd))
+    return out
+
+
 def _compute_income_ytd_and_projection(
     year: int,
     sources: list[dict[str, Any]],
@@ -561,6 +714,7 @@ def _compute_income_ytd_and_projection(
         "pretax": ZERO,
         "federal_tax": ZERO,
         "state_tax": ZERO,
+        "local_tax": ZERO,
         "social_security": ZERO,
         "medicare": ZERO,
         "posttax": ZERO,
@@ -582,12 +736,14 @@ def _compute_income_ytd_and_projection(
         pretax = _effective_pretax(p)
         fed = to_decimal(p.get("federal_tax_withheld"))
         st_tax = to_decimal(p.get("state_tax_withheld"))
+        local_tax = to_decimal(p.get("local_tax_withheld"))
         st_code = str(p.get("state_code") or "ID").strip().upper() or "ID"
 
         ytd["gross"] += gross
         ytd["pretax"] += pretax
         ytd["federal_tax"] += fed
         ytd["state_tax"] += st_tax
+        ytd["local_tax"] += local_tax
         ytd["social_security"] += to_decimal(p.get("social_security_tax"))
         ytd["medicare"] += to_decimal(p.get("medicare_tax"))
         ytd["posttax"] += to_decimal(p.get("posttax_deductions"))
@@ -626,123 +782,137 @@ def _compute_income_ytd_and_projection(
             cadence = str(src.get("pay_cadence") or "semi_monthly")
             periods_per_year = _CADENCE_PERIODS.get(cadence, 24)
             src_stubs = stubs_by_source.get(src_id, [])
+            regular_stubs = [s for s in src_stubs if not _is_bonus_stub(s)]
+            recorded_bonus = sum((to_decimal(s.get("bonus_pay")) for s in src_stubs), ZERO)
+            bonus_est = _compute_source_bonus_estimate(src, recorded_bonus)
 
             if cadence == "annual_bonus":
                 if not src_stubs:
-                    bonus_amt = to_decimal(src.get("annual_bonus")) or to_decimal(src.get("gross_annual"))
+                    bonus_amt = bonus_est["annual_gross_est"] or to_decimal(src.get("gross_annual"))
                     if bonus_amt > ZERO:
                         proj["gross"] += bonus_amt
                         proj["bonus_pay"] += bonus_amt
-                        proj["net_pay"] += to_decimal(src.get("net_per_paycheck")) or q2(
-                            bonus_amt * Decimal("0.72")
+                        proj["net_pay"] += to_decimal(src.get("net_per_paycheck")) or (
+                            bonus_est["net_annual"]
+                            if bonus_est["net_annual"] > ZERO
+                            else q2(bonus_amt * Decimal("0.72"))
                         )
                 continue
 
             if year > today.year:
-                remaining = max(0, periods_per_year - len(src_stubs))
+                remaining = max(0, periods_per_year - len(regular_stubs))
             else:
                 ref_date = today
-                if src_stubs:
-                    latest_pay = src_stubs[0].get("pay_date")
+                if regular_stubs:
+                    latest_pay = regular_stubs[0].get("pay_date")
                     if isinstance(latest_pay, date) and latest_pay > ref_date:
                         ref_date = latest_pay
                 days_left = max(0, (year_end - ref_date).days)
                 frac_left = Decimal(days_left) / Decimal(total_days)
                 est_rem = int((frac_left * Decimal(periods_per_year)).to_integral_value())
-                remaining = max(0, min(est_rem, max(0, periods_per_year - len(src_stubs))))
+                remaining = max(0, min(est_rem, max(0, periods_per_year - len(regular_stubs))))
 
             if remaining > max_remaining_periods:
                 max_remaining_periods = remaining
-            if remaining <= 0:
-                continue
 
-            # Pick template: latest paystub this year -> latest stub any year -> source default_breakdown -> source fields
-            template = (
-                src_stubs[0]
-                if src_stubs
-                else (latest_stubs_by_source or {}).get(src_id)
-            )
-            breakdown = src.get("default_breakdown") if isinstance(src.get("default_breakdown"), dict) else {}
-
-            def _tpl(
-                stub_key: str,
-                bd_key: str | None = None,
-                fallback: Decimal = ZERO,
-                *,
-                _template: dict[str, Any] | None = template,
-                _breakdown: dict[str, Any] = breakdown,
-            ) -> Decimal:
-                if _template is not None and _template.get(stub_key) is not None:
-                    return to_decimal(_template.get(stub_key))
-                if bd_key and bd_key in _breakdown and _breakdown[bd_key] is not None:
-                    return to_decimal(_breakdown.get(bd_key))
-                if stub_key in _breakdown and _breakdown[stub_key] is not None:
-                    return to_decimal(_breakdown.get(stub_key))
-                return fallback
-
-            gross_fallback = (
-                q2(to_decimal(src.get("gross_annual")) / Decimal(periods_per_year))
-                if to_decimal(src.get("gross_annual")) > ZERO
-                else to_decimal(src.get("net_per_paycheck"))
-            )
-            net_fallback = to_decimal(src.get("net_per_paycheck"))
-            ret_fallback = to_decimal(src.get("retirement_contrib_per_paycheck"))
-            match_fallback = to_decimal(src.get("employer_match_per_paycheck"))
-
-            per_gross = _tpl("gross_pay", "gross", gross_fallback)
-            per_trad_401k = _tpl("trad_401k", "trad_401k", ret_fallback)
-            per_roth_401k = _tpl("roth_401k", "roth_401k", ZERO)
-            per_match = _tpl("employer_401k_match", "employer_401k_match", match_fallback)
-            per_hsa_emp = _tpl("hsa_employee", "hsa_employee", ZERO)
-            per_hsa_er = _tpl("hsa_employer", "hsa_employer", ZERO)
-            per_fsa = _tpl("fsa_dependent_care", "fsa_dependent_care", ZERO)
-            per_health = _tpl("health_insurance", "health_insurance", ZERO)
-            explicit_pretax = _tpl("pretax_deductions", "pretax", ZERO)
-            per_pretax = (
-                explicit_pretax
-                if explicit_pretax > ZERO
-                else (per_trad_401k + per_hsa_emp + per_fsa + per_health)
-            )
-            per_fed = _tpl("federal_tax_withheld", "federal_tax", ZERO)
-            per_st = _tpl("state_tax_withheld", "state_tax", ZERO)
-            per_ss = _tpl("social_security_tax", "social_security", ZERO)
-            per_med = _tpl("medicare_tax", "medicare", ZERO)
-            per_posttax = _tpl("posttax_deductions", "posttax", ZERO)
-            per_net = _tpl("net_pay", "net_pay", net_fallback)
-            st_code = str(
-                (template.get("state_code") if template else None)
-                or breakdown.get("state_code")
-                or "ID"
-            ).strip().upper() or "ID"
-
-            rem_dec = Decimal(remaining)
-            proj["gross"] += per_gross * rem_dec
-            proj["pretax"] += per_pretax * rem_dec
-            proj["federal_tax"] += per_fed * rem_dec
-            proj["state_tax"] += per_st * rem_dec
-            proj["social_security"] += per_ss * rem_dec
-            proj["medicare"] += per_med * rem_dec
-            proj["posttax"] += per_posttax * rem_dec
-            proj["net_pay"] += per_net * rem_dec
-            proj["trad_401k"] += per_trad_401k * rem_dec
-            proj["roth_401k"] += per_roth_401k * rem_dec
-            proj["employer_401k_match"] += per_match * rem_dec
-            proj["hsa_employee"] += per_hsa_emp * rem_dec
-            proj["hsa_employer"] += per_hsa_er * rem_dec
-            proj["fsa_dependent_care"] += per_fsa * rem_dec
-            proj["health_insurance"] += per_health * rem_dec
-
-            if per_st > ZERO:
-                proj_state_tax_by_state[st_code] = proj_state_tax_by_state.get(st_code, ZERO) + (
-                    per_st * rem_dec
+            if remaining > 0:
+                # Pick regular paycheck template: latest non-bonus stub this year -> latest stub any year -> default_breakdown
+                latest_any = (latest_stubs_by_source or {}).get(src_id)
+                if latest_any is not None and _is_bonus_stub(latest_any):
+                    latest_any = None
+                template = regular_stubs[0] if regular_stubs else latest_any
+                breakdown = (
+                    src.get("default_breakdown") if isinstance(src.get("default_breakdown"), dict) else {}
                 )
 
-            # Include annual bonus configured on the source if no bonus_pay recorded yet
-            src_bonus = to_decimal(src.get("annual_bonus"))
-            recorded_bonus = sum((to_decimal(s.get("bonus_pay")) for s in src_stubs), ZERO)
-            if src_bonus > ZERO and recorded_bonus <= ZERO:
-                proj["gross"] += src_bonus
-                proj["bonus_pay"] += src_bonus
+                def _tpl(
+                    stub_key: str,
+                    bd_key: str | None = None,
+                    fallback: Decimal = ZERO,
+                    *,
+                    _template: dict[str, Any] | None = template,
+                    _breakdown: dict[str, Any] = breakdown,
+                ) -> Decimal:
+                    if _template is not None and _template.get(stub_key) is not None:
+                        return to_decimal(_template.get(stub_key))
+                    if bd_key and bd_key in _breakdown and _breakdown[bd_key] is not None:
+                        return to_decimal(_breakdown.get(bd_key))
+                    if stub_key in _breakdown and _breakdown[stub_key] is not None:
+                        return to_decimal(_breakdown.get(stub_key))
+                    return fallback
+
+                gross_fallback = (
+                    q2(to_decimal(src.get("gross_annual")) / Decimal(periods_per_year))
+                    if to_decimal(src.get("gross_annual")) > ZERO
+                    else to_decimal(src.get("net_per_paycheck"))
+                )
+                net_fallback = to_decimal(src.get("net_per_paycheck"))
+                ret_fallback = to_decimal(src.get("retirement_contrib_per_paycheck"))
+                match_fallback = to_decimal(src.get("employer_match_per_paycheck"))
+
+                per_gross = _tpl("gross_pay", "gross", gross_fallback)
+                per_trad_401k = _tpl("trad_401k", "trad_401k", ret_fallback)
+                per_roth_401k = _tpl("roth_401k", "roth_401k", ZERO)
+                per_match = _tpl("employer_401k_match", "employer_401k_match", match_fallback)
+                per_hsa_emp = _tpl("hsa_employee", "hsa_employee", ZERO)
+                per_hsa_er = _tpl("hsa_employer", "hsa_employer", ZERO)
+                per_fsa = _tpl("fsa_dependent_care", "fsa_dependent_care", ZERO)
+                per_health = _tpl("health_insurance", "health_insurance", ZERO)
+                explicit_pretax = _tpl("pretax_deductions", "pretax", ZERO)
+                per_pretax = (
+                    explicit_pretax
+                    if explicit_pretax > ZERO
+                    else (per_trad_401k + per_hsa_emp + per_fsa + per_health)
+                )
+                per_fed = _tpl("federal_tax_withheld", "federal_tax", ZERO)
+                per_st = _tpl("state_tax_withheld", "state_tax", ZERO)
+                per_local = _tpl("local_tax_withheld", "local_tax", ZERO)
+                per_ss = _tpl("social_security_tax", "social_security", ZERO)
+                per_med = _tpl("medicare_tax", "medicare", ZERO)
+                per_posttax = _tpl("posttax_deductions", "posttax", ZERO)
+                per_net = _tpl("net_pay", "net_pay", net_fallback)
+                st_code = str(
+                    (template.get("state_code") if template else None)
+                    or breakdown.get("state_code")
+                    or "ID"
+                ).strip().upper() or "ID"
+
+                rem_dec = Decimal(remaining)
+                proj["gross"] += per_gross * rem_dec
+                proj["pretax"] += per_pretax * rem_dec
+                proj["federal_tax"] += per_fed * rem_dec
+                proj["state_tax"] += per_st * rem_dec
+                proj["local_tax"] += per_local * rem_dec
+                proj["social_security"] += per_ss * rem_dec
+                proj["medicare"] += per_med * rem_dec
+                proj["posttax"] += per_posttax * rem_dec
+                proj["net_pay"] += per_net * rem_dec
+                proj["trad_401k"] += per_trad_401k * rem_dec
+                proj["roth_401k"] += per_roth_401k * rem_dec
+                proj["employer_401k_match"] += per_match * rem_dec
+                proj["hsa_employee"] += per_hsa_emp * rem_dec
+                proj["hsa_employer"] += per_hsa_er * rem_dec
+                proj["fsa_dependent_care"] += per_fsa * rem_dec
+                proj["health_insurance"] += per_health * rem_dec
+
+                if per_st > ZERO:
+                    proj_state_tax_by_state[st_code] = proj_state_tax_by_state.get(st_code, ZERO) + (
+                        per_st * rem_dec
+                    )
+
+            # Include remaining estimated bonus configured on the source
+            rem_bonus = bonus_est["remaining_bonus_est"]
+            if rem_bonus > ZERO and bonus_est["annual_gross_est"] > ZERO:
+                ratio = rem_bonus / bonus_est["annual_gross_est"]
+                rem_bonus_401k = q2(bonus_est["est_401k_annual"] * ratio)
+                rem_bonus_net = q2(bonus_est["net_annual"] * ratio)
+                proj["gross"] += rem_bonus
+                proj["bonus_pay"] += rem_bonus
+                if rem_bonus_401k > ZERO:
+                    proj["trad_401k"] += rem_bonus_401k
+                    proj["pretax"] += rem_bonus_401k
+                if rem_bonus_net > ZERO:
+                    proj["net_pay"] += rem_bonus_net
 
     # IRS Annual Contribution Limit Trackers
     _, rules = get_tax_year_rules(year)
@@ -807,6 +977,314 @@ def _compute_income_ytd_and_projection(
     proj_out["state_tax_by_state"] = {k: q2(v) for k, v in proj_state_tax_by_state.items()}
 
     return ytd_out, proj_out, irs_limits
+
+
+async def _fetch_paystub_lines_summary_for_year(conn: Any, year: int) -> list[dict[str, Any]]:
+    """Aggregate ``fin.paystub_lines`` by ``(section, label)`` for ``year``."""
+    start = date(year, 1, 1)
+    end = date(year, 12, 31)
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT
+                l.section,
+                TRIM(l.label) AS label,
+                COALESCE(SUM(l.current_amount), 0) AS total_current,
+                MAX(l.ytd_amount) AS max_ytd,
+                COUNT(*) AS line_count
+            FROM fin.paystub_lines l
+            JOIN fin.paystubs p ON p.id = l.paystub_id
+            WHERE p.pay_date >= %s AND p.pay_date <= %s
+            GROUP BY l.section, TRIM(l.label)
+            HAVING COALESCE(SUM(l.current_amount), 0) > 0
+            ORDER BY COALESCE(SUM(l.current_amount), 0) DESC, TRIM(l.label) ASC
+            """,
+            (start, end),
+        )
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+def _build_annual_distributions(
+    year: int,
+    ytd_summary: dict[str, Any],
+    projected_annual: dict[str, Any],
+    tax_estimate: dict[str, Any],
+    detected_ledger_items: list[dict[str, Any]],
+    paystub_line_agg: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build dynamic Annual Distributions with live Tax Targets, active contributions, and AI custom items."""
+    _, rules = get_tax_year_rules(year)
+    limits_cfg = rules["irs_limits"]
+    distributions: list[dict[str, Any]] = []
+
+    def _entry(
+        *,
+        key: str,
+        label: str,
+        category: str,
+        ytd_amount: Decimal,
+        projected_amount: Decimal,
+        target_amount: Decimal | None = None,
+        target_label: str = "",
+        employer_amount: Decimal | None = None,
+        employer_projected_amount: Decimal | None = None,
+        section: str | None = None,
+        line_count: int | None = None,
+    ) -> dict[str, Any]:
+        ytd_q = q2(ytd_amount)
+        proj_q = q2(projected_amount)
+        tgt_q = q2(target_amount) if target_amount is not None else None
+        rem_q = q2(max(ZERO, tgt_q - ytd_q)) if tgt_q is not None else None
+        var_q = q2(proj_q - tgt_q) if tgt_q is not None else None
+        ytd_pct = q2((ytd_q / tgt_q) * HUNDRED) if (tgt_q is not None and tgt_q > ZERO) else None
+        proj_pct = q2((proj_q / tgt_q) * HUNDRED) if (tgt_q is not None and tgt_q > ZERO) else None
+        item: dict[str, Any] = {
+            "key": key,
+            "label": label,
+            "category": category,
+            "ytd_amount": ytd_q,
+            "projected_amount": proj_q,
+            "target_amount": tgt_q,
+            "remaining_amount": rem_q,
+            "projected_variance": var_q,
+            "target_label": target_label,
+            "ytd_pct": ytd_pct,
+            "projected_pct": proj_pct,
+        }
+        if employer_amount is not None:
+            item["employer_amount"] = q2(employer_amount)
+        if employer_projected_amount is not None:
+            item["employer_projected_amount"] = q2(employer_projected_amount)
+        if section is not None:
+            item["section"] = section
+        if line_count is not None:
+            item["line_count"] = line_count
+        return item
+
+    # 1. Tax Distributions (category = 'tax')
+    fed_ytd = to_decimal(ytd_summary.get("federal_tax"))
+    fed_proj = to_decimal(projected_annual.get("federal_tax"))
+    fed_est = tax_estimate.get("federal") if isinstance(tax_estimate.get("federal"), dict) else {}
+    fed_target = to_decimal(fed_est.get("line_24_total_tax"))
+    if fed_ytd > ZERO or fed_target > ZERO:
+        distributions.append(
+            _entry(
+                key="federal_income_tax",
+                label="Federal Income Tax",
+                category="tax",
+                ytd_amount=fed_ytd,
+                projected_amount=fed_proj,
+                target_amount=fed_target,
+                target_label="Est. 1040 Required",
+            )
+        )
+
+    ytd_state_map = {
+        str(k).upper(): to_decimal(v)
+        for k, v in (ytd_summary.get("state_tax_by_state") or {}).items()
+    }
+    proj_state_map = {
+        str(k).upper(): to_decimal(v)
+        for k, v in (projected_annual.get("state_tax_by_state") or {}).items()
+    }
+    state_ws_list = tax_estimate.get("states") if isinstance(tax_estimate.get("states"), list) else []
+    state_ws_map: dict[str, dict[str, Any]] = {}
+    ordered_states: list[str] = []
+    for ws in state_ws_list:
+        if not isinstance(ws, dict):
+            continue
+        st_code = str(ws.get("state") or "").strip().upper()
+        if st_code:
+            state_ws_map[st_code] = ws
+            if st_code not in ordered_states:
+                ordered_states.append(st_code)
+    for st_code in (*ytd_state_map.keys(), *proj_state_map.keys()):
+        if st_code and st_code not in ordered_states:
+            ordered_states.append(st_code)
+
+    for st_code in ordered_states:
+        ws = state_ws_map.get(st_code)
+        st_ytd = ytd_state_map.get(st_code, ZERO)
+        if st_code in proj_state_map:
+            st_proj = proj_state_map[st_code]
+        elif ws is not None:
+            st_proj = to_decimal(ws.get("state_withheld"))
+        else:
+            st_proj = st_ytd
+        st_target = to_decimal(ws.get("net_tax")) if ws is not None else ZERO
+        if st_ytd > ZERO or st_target > ZERO:
+            distributions.append(
+                _entry(
+                    key=f"state_tax_{st_code.lower()}",
+                    label=f"State Tax ({st_code})",
+                    category="tax",
+                    ytd_amount=st_ytd,
+                    projected_amount=st_proj,
+                    target_amount=st_target,
+                    target_label=f"Est. {st_code} Required",
+                )
+            )
+
+    local_ytd = to_decimal(ytd_summary.get("local_tax"))
+    local_proj = to_decimal(projected_annual.get("local_tax"))
+    if local_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="local_tax",
+                label="Local Tax",
+                category="tax",
+                ytd_amount=local_ytd,
+                projected_amount=local_proj,
+            )
+        )
+
+    fica_ytd = to_decimal(ytd_summary.get("social_security")) + to_decimal(ytd_summary.get("medicare"))
+    fica_proj = to_decimal(projected_annual.get("social_security")) + to_decimal(
+        projected_annual.get("medicare")
+    )
+    proj_gross = max(ZERO, to_decimal(projected_annual.get("gross")))
+    ss_wage_base = to_decimal(limits_cfg["ss_wage_base"])
+    fica_target = q2(
+        min(proj_gross, ss_wage_base) * Decimal("0.062")
+        + proj_gross * Decimal("0.0145")
+        + max(ZERO, proj_gross - Decimal("250000")) * Decimal("0.009")
+    )
+    if fica_ytd > ZERO or fica_target > ZERO:
+        distributions.append(
+            _entry(
+                key="fica_tax",
+                label="FICA (Social Security & Medicare)",
+                category="tax",
+                ytd_amount=fica_ytd,
+                projected_amount=fica_proj,
+                target_amount=fica_target,
+                target_label="Est. FICA Required",
+            )
+        )
+
+    # 2. Contribution & Benefit Distributions (category = 'contribution', ONLY when YTD > 0)
+    emp_401k_ytd = to_decimal(ytd_summary.get("trad_401k")) + to_decimal(ytd_summary.get("roth_401k"))
+    emp_401k_proj = to_decimal(projected_annual.get("trad_401k")) + to_decimal(
+        projected_annual.get("roth_401k")
+    )
+    er_401k_ytd = to_decimal(ytd_summary.get("employer_401k_match"))
+    er_401k_proj = to_decimal(projected_annual.get("employer_401k_match"))
+    if emp_401k_ytd > ZERO or er_401k_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="401k_contributions",
+                label="401(k) Contributions",
+                category="contribution",
+                ytd_amount=emp_401k_ytd,
+                projected_amount=emp_401k_proj,
+                target_amount=to_decimal(limits_cfg["401k_employee"]),
+                target_label=f"{year} IRS Employee Limit",
+                employer_amount=er_401k_ytd,
+                employer_projected_amount=er_401k_proj,
+            )
+        )
+
+    hsa_ytd = to_decimal(ytd_summary.get("hsa_employee")) + to_decimal(ytd_summary.get("hsa_employer"))
+    hsa_proj = to_decimal(projected_annual.get("hsa_employee")) + to_decimal(
+        projected_annual.get("hsa_employer")
+    )
+    if hsa_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="hsa",
+                label="Health Savings Account (HSA)",
+                category="contribution",
+                ytd_amount=hsa_ytd,
+                projected_amount=hsa_proj,
+                target_amount=to_decimal(limits_cfg["hsa_family"]),
+                target_label=f"{year} IRS Family HSA Limit",
+                employer_amount=to_decimal(ytd_summary.get("hsa_employer")),
+                employer_projected_amount=to_decimal(projected_annual.get("hsa_employer")),
+            )
+        )
+
+    fsa_ytd = to_decimal(ytd_summary.get("fsa_dependent_care"))
+    fsa_proj = to_decimal(projected_annual.get("fsa_dependent_care"))
+    if fsa_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="dependent_care_fsa",
+                label="Dependent Care FSA",
+                category="contribution",
+                ytd_amount=fsa_ytd,
+                projected_amount=fsa_proj,
+                target_amount=to_decimal(limits_cfg["dependent_care_fsa"]),
+                target_label=f"{year} IRS DCFSA Limit",
+            )
+        )
+
+    health_ytd = to_decimal(ytd_summary.get("health_insurance"))
+    health_proj = to_decimal(projected_annual.get("health_insurance"))
+    if health_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="health_insurance",
+                label="Health / Medical Insurance",
+                category="contribution",
+                ytd_amount=health_ytd,
+                projected_amount=health_proj,
+            )
+        )
+
+    ledger_529 = ZERO
+    for bucket in detected_ledger_items:
+        if isinstance(bucket, dict) and bucket.get("bucket") == "state_529":
+            ledger_529 += max(ZERO, to_decimal(bucket.get("total_amount")))
+
+    paystub_529 = ZERO
+    for ln in paystub_line_agg:
+        lbl = str(ln.get("label") or "").strip()
+        if lbl and _LINE_529_RE.search(lbl):
+            paystub_529 += max(ZERO, to_decimal(ln.get("total_current")))
+
+    total_529_ytd = q2(ledger_529 + paystub_529)
+    if total_529_ytd > ZERO:
+        distributions.append(
+            _entry(
+                key="college_529",
+                label="529 College Savings",
+                category="contribution",
+                ytd_amount=total_529_ytd,
+                projected_amount=total_529_ytd,
+            )
+        )
+
+    # 3. Dynamic AI / Custom Paystub Line Items (category = 'custom')
+    seen_custom_keys: set[str] = set()
+    for ln in paystub_line_agg:
+        section = str(ln.get("section") or "").strip().lower()
+        label = str(ln.get("label") or "").strip()
+        amt = q2(to_decimal(ln.get("total_current")))
+        if not label or amt <= ZERO:
+            continue
+        if _STANDARD_PAYSTUB_LINE_RE.search(label) or _LINE_529_RE.search(label):
+            continue
+        if local_ytd > ZERO and _LOCAL_TAX_LINE_RE.search(label):
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "_", f"{section}_{label}".lower()).strip("_") or "item"
+        key = f"custom_{slug}"
+        if key in seen_custom_keys:
+            continue
+        seen_custom_keys.add(key)
+        distributions.append(
+            _entry(
+                key=key,
+                label=label,
+                category="custom",
+                ytd_amount=amt,
+                projected_amount=amt,
+                section=section,
+                line_count=int(ln.get("line_count") or 1),
+            )
+        )
+
+    return distributions
 
 
 async def _detect_ledger_tax_items(conn: Any, year: int) -> list[dict[str, Any]]:
@@ -947,20 +1425,32 @@ async def _fetch_latest_stubs_by_source(conn: Any) -> dict[int, dict[str, Any]]:
             SELECT DISTINCT ON (income_source_id) *
             FROM fin.paystubs
             WHERE income_source_id IS NOT NULL
-            ORDER BY income_source_id, pay_date DESC, id DESC
+            ORDER BY
+                income_source_id,
+                (bonus_pay > 0 AND bonus_pay >= gross_pay * 0.5) ASC,
+                pay_date DESC,
+                id DESC
             """
         )
         rows = await cur.fetchall()
     return {int(r["income_source_id"]): dict(r) for r in rows if r.get("income_source_id") is not None}
 
 
-async def _build_tax_estimate_bundle(conn: Any, year: int) -> dict[str, Any]:
+async def _build_tax_estimate_bundle(
+    conn: Any,
+    year: int,
+    *,
+    sources: list[dict[str, Any]] | None = None,
+    paystubs: list[dict[str, Any]] | None = None,
+    projected_annual: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Load all tax inputs from PostgreSQL and compute the full Federal + Multi-State tax estimate."""
     profile = await _ensure_tax_profile(conn, year)
 
     async with conn.cursor() as cur:
-        await cur.execute("SELECT * FROM fin.income_sources WHERE is_active = TRUE ORDER BY earner_name, id")
-        sources = [dict(r) for r in await cur.fetchall()]
+        if sources is None:
+            await cur.execute("SELECT * FROM fin.income_sources WHERE is_active = TRUE ORDER BY earner_name, id")
+            sources = [dict(r) for r in await cur.fetchall()]
 
         await cur.execute(
             "SELECT * FROM fin.tax_documents WHERE tax_year = %s ORDER BY form_type, id DESC",
@@ -978,14 +1468,16 @@ async def _build_tax_estimate_bundle(conn: Any, year: int) -> dict[str, Any]:
         )
         adjustments = [dict(r) for r in await cur.fetchall()]
 
-    paystubs = await _fetch_paystubs_for_year(conn, year)
-    latest_by_source = await _fetch_latest_stubs_by_source(conn) if year > date.today().year else None
-    _, projected_annual, _ = _compute_income_ytd_and_projection(
-        year,
-        sources,
-        paystubs,
-        latest_stubs_by_source=latest_by_source,
-    )
+    if paystubs is None:
+        paystubs = await _fetch_paystubs_for_year(conn, year)
+    if projected_annual is None:
+        latest_by_source = await _fetch_latest_stubs_by_source(conn) if year > date.today().year else None
+        _, projected_annual, _ = _compute_income_ytd_and_projection(
+            year,
+            sources,
+            paystubs,
+            latest_stubs_by_source=latest_by_source,
+        )
 
     debt_mortgage_int, debt_student_loan_int = await _fetch_debt_interest_for_year(conn, year)
     detected_ledger_items = await _detect_ledger_tax_items(conn, year)
@@ -1073,19 +1565,51 @@ async def get_income_summary(
         paystubs_raw = await _fetch_paystubs_for_year(conn, target_year)
         latest_by_source = await _fetch_latest_stubs_by_source(conn) if target_year > date.today().year else None
 
-    ytd_summary, projected_annual, irs_limits = _compute_income_ytd_and_projection(
+        ytd_summary, projected_annual, irs_limits = _compute_income_ytd_and_projection(
+            target_year,
+            sources,
+            paystubs_raw,
+            latest_stubs_by_source=latest_by_source,
+        )
+
+        tax_bundle = await _build_tax_estimate_bundle(
+            conn,
+            target_year,
+            sources=sources,
+            paystubs=paystubs_raw,
+            projected_annual=projected_annual,
+        )
+        paystub_line_agg = await _fetch_paystub_lines_summary_for_year(conn, target_year)
+
+    actual_bonus_by_source: dict[int, Decimal] = {}
+    for p in paystubs_raw:
+        src_id = p.get("income_source_id")
+        if src_id is not None:
+            actual_bonus_by_source[int(src_id)] = actual_bonus_by_source.get(int(src_id), ZERO) + to_decimal(
+                p.get("bonus_pay")
+            )
+
+    enriched_sources = [
+        _enrich_income_source(src, actual_bonus_by_source.get(int(src["id"]), ZERO))
+        for src in sources
+    ]
+
+    annual_distributions = _build_annual_distributions(
         target_year,
-        sources,
-        paystubs_raw,
-        latest_stubs_by_source=latest_by_source,
+        ytd_summary,
+        projected_annual,
+        tax_bundle["estimate"],
+        tax_bundle["detected_ledger_items"],
+        paystub_line_agg,
     )
 
     return {
         "year": target_year,
-        "income_sources": serialize_rows(sources),
+        "income_sources": enriched_sources,
         "paystubs": [_format_paystub_row(p) for p in paystubs_raw],
         "ytd_summary": serialize_value(ytd_summary),
         "irs_limits": serialize_value(irs_limits),
+        "annual_distributions": serialize_value(annual_distributions),
         "projected_annual": serialize_value(projected_annual),
     }
 
@@ -1101,6 +1625,42 @@ async def create_income_source(
             status_code=400,
             detail=f"Invalid pay_cadence {body.pay_cadence!r}. Allowed: {sorted(_PAY_CADENCES)}",
         )
+    bonus_cadence = body.bonus_cadence.strip().lower()
+    if bonus_cadence not in _BONUS_CADENCES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid bonus_cadence {body.bonus_cadence!r}. Allowed: {sorted(_BONUS_CADENCES)}",
+        )
+    bonus_mode = body.bonus_mode.strip().lower()
+    if bonus_mode not in _BONUS_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid bonus_mode {body.bonus_mode!r}. Allowed: {sorted(_BONUS_MODES)}",
+        )
+
+    earner_clean = body.earner_name.strip()
+    employer_clean = body.employer_name.strip()
+    source_name = body.source_name.strip() or _source_display_label(earner_clean, employer_clean)
+    norm_tax_rate = _normalize_bonus_tax_rate(body.bonus_est_tax_rate, Decimal("0.30"))
+    norm_401k_pct = max(ZERO, min(Decimal("99.99"), to_decimal(body.bonus_contrib_401k_pct)))
+
+    effective_annual_bonus = body.annual_bonus
+    if bonus_cadence != "none":
+        est = _compute_source_bonus_estimate(
+            {
+                "gross_annual": body.gross_annual,
+                "annual_bonus": body.annual_bonus,
+                "bonus_cadence": bonus_cadence,
+                "bonus_mode": bonus_mode,
+                "bonus_fixed_amount": body.bonus_fixed_amount,
+                "bonus_target_pct": body.bonus_target_pct,
+                "bonus_perf_multiplier": body.bonus_perf_multiplier,
+                "bonus_est_tax_rate": norm_tax_rate,
+                "bonus_contrib_401k_pct": norm_401k_pct,
+            }
+        )
+        effective_annual_bonus = est["annual_gross_est"]
+
     async with db.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -1108,20 +1668,36 @@ async def create_income_source(
                 INSERT INTO fin.income_sources (
                     earner_name, source_name, employer_name, pay_cadence,
                     net_per_paycheck, gross_annual, annual_bonus,
+                    bonus_cadence, bonus_mode, bonus_fixed_amount, bonus_target_pct,
+                    bonus_perf_multiplier, bonus_est_tax_rate, bonus_contrib_401k_pct,
                     retirement_contrib_per_paycheck, employer_match_per_paycheck,
                     is_first_of_month, default_breakdown, notes
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (
+                    %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s,
+                    %s, %s, %s
+                )
                 RETURNING *
                 """,
                 (
-                    body.earner_name.strip(),
-                    body.source_name.strip(),
-                    body.employer_name.strip(),
+                    earner_clean,
+                    source_name,
+                    employer_clean,
                     body.pay_cadence,
                     body.net_per_paycheck,
                     body.gross_annual,
-                    body.annual_bonus,
+                    effective_annual_bonus,
+                    bonus_cadence,
+                    bonus_mode,
+                    body.bonus_fixed_amount,
+                    body.bonus_target_pct,
+                    body.bonus_perf_multiplier,
+                    norm_tax_rate,
+                    norm_401k_pct,
                     body.retirement_contrib_per_paycheck,
                     body.employer_match_per_paycheck,
                     body.is_first_of_month,
@@ -1131,7 +1707,7 @@ async def create_income_source(
             )
             row = await cur.fetchone()
         await conn.commit()
-    return {"income_source": serialize_row(row)}
+    return {"income_source": _enrich_income_source(dict(row))}
 
 
 @router.patch("/api/income/sources/{source_id}")
@@ -1146,36 +1722,63 @@ async def update_income_source(
         raise HTTPException(status_code=400, detail="No fields to update")
     if "pay_cadence" in updates and updates["pay_cadence"] not in _PAY_CADENCES:
         raise HTTPException(status_code=400, detail=f"Invalid pay_cadence {updates['pay_cadence']!r}")
-
-    clauses: list[str] = []
-    vals: list[Any] = []
-    for col, val in updates.items():
-        if col not in _SOURCE_UPDATE_COLS:
-            continue
-        if isinstance(val, str):
-            val = val.strip()
-        if col == "default_breakdown":
-            val = Jsonb(val or {})
-        clauses.append(f"{col} = %s")
-        vals.append(val)
-
-    if not clauses:
-        raise HTTPException(status_code=400, detail="No valid fields to update")
-
-    clauses.append("updated_at = NOW()")
-    vals.append(source_id)
+    if "bonus_cadence" in updates:
+        bc = str(updates["bonus_cadence"] or "").strip().lower()
+        if bc not in _BONUS_CADENCES:
+            raise HTTPException(status_code=400, detail=f"Invalid bonus_cadence {updates['bonus_cadence']!r}")
+        updates["bonus_cadence"] = bc
+    if "bonus_mode" in updates:
+        bm = str(updates["bonus_mode"] or "").strip().lower()
+        if bm not in _BONUS_MODES:
+            raise HTTPException(status_code=400, detail=f"Invalid bonus_mode {updates['bonus_mode']!r}")
+        updates["bonus_mode"] = bm
+    if "bonus_est_tax_rate" in updates and updates["bonus_est_tax_rate"] is not None:
+        updates["bonus_est_tax_rate"] = _normalize_bonus_tax_rate(updates["bonus_est_tax_rate"])
+    if "bonus_contrib_401k_pct" in updates and updates["bonus_contrib_401k_pct"] is not None:
+        updates["bonus_contrib_401k_pct"] = max(
+            ZERO, min(Decimal("99.99"), to_decimal(updates["bonus_contrib_401k_pct"]))
+        )
 
     async with db.connection() as conn:
         async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM fin.income_sources WHERE id = %s", (source_id,))
+            existing = await cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Income source not found")
+
+            merged = {**dict(existing), **updates}
+            eff_bonus_cadence = str(merged.get("bonus_cadence") or "none").strip().lower()
+            if eff_bonus_cadence != "none":
+                est = _compute_source_bonus_estimate(merged)
+                updates["annual_bonus"] = est["annual_gross_est"]
+            elif "bonus_cadence" in updates and "annual_bonus" not in updates:
+                updates["annual_bonus"] = ZERO
+
+            clauses: list[str] = []
+            vals: list[Any] = []
+            for col, val in updates.items():
+                if col not in _SOURCE_UPDATE_COLS:
+                    continue
+                if isinstance(val, str):
+                    val = val.strip()
+                if col == "default_breakdown":
+                    val = Jsonb(val or {})
+                clauses.append(f"{col} = %s")
+                vals.append(val)
+
+            if not clauses:
+                raise HTTPException(status_code=400, detail="No valid fields to update")
+
+            clauses.append("updated_at = NOW()")
+            vals.append(source_id)
+
             await cur.execute(
                 f"UPDATE fin.income_sources SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
                 vals,
             )
             row = await cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Income source not found")
         await conn.commit()
-    return {"income_source": serialize_row(row)}
+    return {"income_source": _enrich_income_source(dict(row))}
 
 
 @router.delete("/api/income/sources/{source_id}")
@@ -1209,7 +1812,12 @@ async def create_paystub(
         if line.section not in _PAYSTUB_LINE_SECTIONS:
             raise HTTPException(status_code=400, detail=f"Invalid paystub line section {line.section!r}")
 
+    earner_clean = body.earner_name.strip()
+    employer_clean = body.employer_name.strip()
     state_code = (body.state_code or "ID").strip().upper() or "ID"
+    is_bonus = _is_bonus_stub(body)
+    income_source_id = body.income_source_id
+    auto_created_source = False
 
     async with db.connection() as conn:
         matched_tx_id = body.matched_transaction_id
@@ -1217,11 +1825,70 @@ async def create_paystub(
             matched_tx_id = await _find_matching_checking_tx(conn, body.pay_date, body.net_pay)
 
         async with conn.cursor() as cur:
+            if income_source_id is None:
+                await cur.execute(
+                    """
+                    SELECT id, employer_name
+                    FROM fin.income_sources
+                    WHERE is_active = TRUE
+                      AND LOWER(TRIM(earner_name)) = LOWER(TRIM(%s))
+                      AND (
+                          LOWER(TRIM(employer_name)) = LOWER(TRIM(%s))
+                          OR TRIM(employer_name) = ''
+                      )
+                    ORDER BY
+                        CASE WHEN LOWER(TRIM(employer_name)) = LOWER(TRIM(%s)) THEN 0 ELSE 1 END,
+                        id ASC
+                    LIMIT 1
+                    """,
+                    (earner_clean, employer_clean, employer_clean),
+                )
+                matched_src = await cur.fetchone()
+                if matched_src:
+                    income_source_id = int(matched_src["id"])
+                    if employer_clean and not str(matched_src.get("employer_name") or "").strip():
+                        await cur.execute(
+                            """
+                            UPDATE fin.income_sources
+                            SET employer_name = %s, updated_at = NOW()
+                            WHERE id = %s
+                            """,
+                            (employer_clean, income_source_id),
+                        )
+                else:
+                    src_label = _source_display_label(earner_clean, employer_clean)
+                    init_net = body.net_pay if body.bonus_pay == ZERO else ZERO
+                    init_ret = q2(body.trad_401k + body.roth_401k) if not is_bonus else ZERO
+                    init_match = body.employer_401k_match if not is_bonus else ZERO
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.income_sources (
+                            earner_name, source_name, employer_name, pay_cadence,
+                            net_per_paycheck, retirement_contrib_per_paycheck,
+                            employer_match_per_paycheck, is_active, notes
+                        )
+                        VALUES (%s, %s, %s, 'semi_monthly', %s, %s, %s, TRUE, 'Auto-created from paystub')
+                        RETURNING id
+                        """,
+                        (
+                            earner_clean,
+                            src_label,
+                            employer_clean,
+                            init_net,
+                            init_ret,
+                            init_match,
+                        ),
+                    )
+                    created_src = await cur.fetchone()
+                    income_source_id = int(created_src["id"])
+                    auto_created_source = True
+
             await cur.execute(
                 """
                 INSERT INTO fin.paystubs (
                     income_source_id, earner_name, employer_name, pay_date, period_start, period_end,
-                    gross_pay, pretax_deductions, federal_tax_withheld, state_tax_withheld, state_code,
+                    gross_pay, pretax_deductions, federal_tax_withheld, state_tax_withheld,
+                    local_tax_withheld, state_code,
                     social_security_tax, medicare_tax, posttax_deductions, net_pay,
                     trad_401k, roth_401k, employer_401k_match, hsa_employee, hsa_employer,
                     fsa_dependent_care, health_insurance, bonus_pay,
@@ -1230,7 +1897,8 @@ async def create_paystub(
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s, %s, %s,
                     %s, %s, %s,
@@ -1240,9 +1908,9 @@ async def create_paystub(
                 RETURNING id
                 """,
                 (
-                    body.income_source_id,
-                    body.earner_name.strip(),
-                    body.employer_name.strip(),
+                    income_source_id,
+                    earner_clean,
+                    employer_clean,
                     body.pay_date,
                     body.period_start,
                     body.period_end,
@@ -1250,6 +1918,7 @@ async def create_paystub(
                     body.pretax_deductions,
                     body.federal_tax_withheld,
                     body.state_tax_withheld,
+                    body.local_tax_withheld,
                     state_code,
                     body.social_security_tax,
                     body.medicare_tax,
@@ -1284,12 +1953,13 @@ async def create_paystub(
                     (stub_id, line.section, line.label.strip(), line.current_amount, line.ytd_amount),
                 )
 
-            if body.income_source_id is not None:
+            if income_source_id is not None and not is_bonus:
                 breakdown_snapshot = {
                     "gross_pay": float(body.gross_pay),
                     "pretax_deductions": float(body.pretax_deductions),
                     "federal_tax_withheld": float(body.federal_tax_withheld),
                     "state_tax_withheld": float(body.state_tax_withheld),
+                    "local_tax_withheld": float(body.local_tax_withheld),
                     "state_code": state_code,
                     "social_security_tax": float(body.social_security_tax),
                     "medicare_tax": float(body.medicare_tax),
@@ -1323,14 +1993,17 @@ async def create_paystub(
                         body.employer_401k_match,
                         body.employer_401k_match,
                         Jsonb(breakdown_snapshot),
-                        body.income_source_id,
+                        income_source_id,
                     ),
                 )
 
         await conn.commit()
         full_stub = await _fetch_single_paystub(conn, stub_id)
 
-    return {"paystub": _format_paystub_row(full_stub or {})}
+    return {
+        "paystub": _format_paystub_row(full_stub or {}),
+        "auto_created_source": auto_created_source,
+    }
 
 
 @router.patch("/api/income/paystubs/{stub_id}")

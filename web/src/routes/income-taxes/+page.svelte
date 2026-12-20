@@ -16,15 +16,54 @@
 	// Types matching budget/api/income_taxes.py & budget/services/tax_engine.py
 	// -------------------------------------------------------------------------
 
+	type PayCadence =
+		| 'weekly'
+		| 'biweekly'
+		| 'semi_monthly'
+		| 'monthly'
+		| 'quarterly'
+		| 'annual'
+		| 'annual_bonus';
+	type BonusCadence = 'none' | 'quarterly' | 'semi_annual' | 'annual';
+	type BonusMode = 'fixed' | 'percent_of_salary';
+
+	interface BonusEstimate {
+		bonus_cadence: BonusCadence;
+		bonus_mode: BonusMode;
+		payouts_per_year: number;
+		perf_multiplier: number;
+		est_tax_rate: number;
+		contrib_401k_pct: number;
+		annual_gross_est: number;
+		gross_per_payout: number;
+		est_401k_per_payout: number;
+		est_taxes_per_payout: number;
+		net_per_payout: number;
+		est_401k_annual: number;
+		est_taxes_annual: number;
+		net_annual: number;
+		actual_bonus_ytd: number;
+		remaining_bonus_est: number;
+	}
+
 	interface IncomeSource {
 		id: number;
 		earner_name: string;
 		source_name: string;
 		employer_name: string;
-		pay_cadence: 'weekly' | 'biweekly' | 'semi_monthly' | 'monthly' | 'annual_bonus';
+		display_label?: string;
+		pay_cadence: PayCadence;
 		net_per_paycheck: number;
 		gross_annual?: number | null;
 		annual_bonus: number;
+		bonus_cadence?: BonusCadence;
+		bonus_mode?: BonusMode;
+		bonus_fixed_amount?: number;
+		bonus_target_pct?: number;
+		bonus_perf_multiplier?: number;
+		bonus_est_tax_rate?: number;
+		bonus_contrib_401k_pct?: number;
+		bonus_estimate?: BonusEstimate;
 		retirement_contrib_per_paycheck: number;
 		employer_match_per_paycheck: number;
 		is_first_of_month: boolean;
@@ -54,6 +93,7 @@
 		pretax_deductions: number;
 		federal_tax_withheld: number;
 		state_tax_withheld: number;
+		local_tax_withheld?: number;
 		state_code: string;
 		social_security_tax: number;
 		medicare_tax: number;
@@ -93,6 +133,24 @@
 		projected_pct: number;
 	}
 
+	interface AnnualDistribution {
+		key: string;
+		label: string;
+		category: 'tax' | 'contribution' | 'custom';
+		ytd_amount: number;
+		projected_amount: number;
+		target_amount: number | null;
+		remaining_amount: number | null;
+		projected_variance: number | null;
+		target_label: string;
+		ytd_pct: number | null;
+		projected_pct: number | null;
+		employer_amount?: number;
+		employer_projected_amount?: number;
+		section?: string;
+		line_count?: number;
+	}
+
 	interface IncomeSummaryResponse {
 		year: number;
 		income_sources: IncomeSource[];
@@ -102,6 +160,7 @@
 			pretax: number;
 			federal_tax: number;
 			state_tax: number;
+			local_tax?: number;
 			social_security: number;
 			medicare: number;
 			posttax: number;
@@ -118,11 +177,13 @@
 			state_tax_by_state: Record<string, number>;
 		};
 		irs_limits: IrsLimitTracker[];
+		annual_distributions: AnnualDistribution[];
 		projected_annual: {
 			gross: number;
 			pretax: number;
 			federal_tax: number;
 			state_tax: number;
+			local_tax?: number;
 			social_security: number;
 			medicare: number;
 			posttax: number;
@@ -381,6 +442,7 @@
 	let psHealthIns = $state(0);
 	let psFedTax = $state(0);
 	let psStateTax = $state(0);
+	let psLocalTax = $state(0);
 	let psSsTax = $state(0);
 	let psMedTax = $state(0);
 	let psNetPay = $state(0);
@@ -391,16 +453,25 @@
 	let editingSourceId = $state<number | null>(null);
 	let savingSource = $state(false);
 	let srcEarner = $state('');
-	let srcName = $state('');
 	let srcEmployer = $state('');
-	let srcCadence = $state<IncomeSource['pay_cadence']>('semi_monthly');
+	let srcCadence = $state<PayCadence>('semi_monthly');
 	let srcNetPerCheck = $state(0);
 	let srcGrossAnnual = $state(0);
-	let srcAnnualBonus = $state(0);
 	let srcRetPerCheck = $state(0);
 	let srcMatchPerCheck = $state(0);
 	let srcFirstOfMonth = $state(true);
+	let srcBonusCadence = $state<BonusCadence>('none');
+	let srcBonusMode = $state<BonusMode>('fixed');
+	let srcBonusFixedAmount = $state(0);
+	let srcBonusTargetPct = $state(10);
+	let srcBonusPerfPct = $state(100);
+	let srcBonusTaxRatePct = $state(30);
+	let srcBonus401kPct = $state(0);
 	let srcNotes = $state('');
+
+	// Live inline performance slider state per source card
+	let perfSliderDraft = $state<Record<number, number>>({});
+	let savingPerfSourceId = $state<number | null>(null);
 
 	// Tab 2: Tax Estimator state
 	let taxData = $state<TaxEstimateResponse | null>(null);
@@ -453,12 +524,35 @@
 	let adjDescription = $state('');
 	let adjApplyNow = $state(true);
 
-	const CADENCE_LABELS: Record<IncomeSource['pay_cadence'], string> = {
+	const CADENCE_LABELS: Record<PayCadence, string> = {
 		weekly: 'Weekly (52/yr)',
 		biweekly: 'Bi-Weekly (26/yr)',
 		semi_monthly: 'Semi-Monthly (24/yr)',
 		monthly: 'Monthly (12/yr)',
+		quarterly: 'Quarterly (4/yr)',
+		annual: 'Annual (1/yr)',
 		annual_bonus: 'Annual Bonus'
+	};
+
+	const BONUS_CADENCE_LABELS: Record<BonusCadence, string> = {
+		none: 'None',
+		quarterly: 'Quarterly',
+		semi_annual: 'Semi-Annual',
+		annual: 'Annual'
+	};
+
+	const BONUS_CADENCE_PAYOUTS: Record<BonusCadence, number> = {
+		none: 0,
+		quarterly: 4,
+		semi_annual: 2,
+		annual: 1
+	};
+
+	const BONUS_UNIT_SUFFIX: Record<BonusCadence, string> = {
+		none: '/yr',
+		quarterly: '/qtr',
+		semi_annual: '/semi-annual',
+		annual: '/yr'
 	};
 
 	const ADJUSTMENT_TYPES = [
@@ -562,21 +656,200 @@
 	});
 
 	// -------------------------------------------------------------------------
-	// Tab 1: Income Source & Paystub CRUD
+	// Tab 1: Income Source, Bonus Forecast & Paystub CRUD
 	// -------------------------------------------------------------------------
+
+	function sourceDisplayLabel(src: Pick<IncomeSource, 'earner_name' | 'employer_name' | 'display_label'>): string {
+		if (src.display_label && src.display_label.trim()) return src.display_label.trim();
+		const earner = (src.earner_name || '').trim();
+		const employer = (src.employer_name || '').trim();
+		return employer ? `${earner} @ ${employer}` : earner;
+	}
+
+	function formatPerfDelta(pct: number): string {
+		const rounded = Math.round(pct);
+		if (rounded === 100) return 'Target';
+		const diff = rounded - 100;
+		return diff > 0 ? `+${diff}%` : `${diff}%`;
+	}
+
+	function round2(n: number): number {
+		return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+	}
+
+	function computeBonusForecast(params: {
+		bonus_cadence: BonusCadence;
+		bonus_mode: BonusMode;
+		gross_annual: number;
+		bonus_fixed_amount: number;
+		bonus_target_pct: number;
+		perf_multiplier: number;
+		tax_rate_decimal: number;
+		contrib_401k_pct: number;
+		fallback_annual_bonus?: number;
+		actual_bonus_ytd?: number;
+	}): BonusEstimate {
+		const cadence = params.bonus_cadence;
+		const mode = params.bonus_mode;
+		const payouts = BONUS_CADENCE_PAYOUTS[cadence] ?? 0;
+		const grossAnnual = Math.max(0, Number(params.gross_annual || 0));
+		const fixedAmt = Math.max(0, Number(params.bonus_fixed_amount || 0));
+		const targetPct = Math.max(0, Number(params.bonus_target_pct || 0));
+		const perfMult = Math.max(0, Math.min(2, Number(params.perf_multiplier ?? 1)));
+		let taxRate = Math.max(0, Number(params.tax_rate_decimal ?? 0.3));
+		if (taxRate > 1) taxRate = taxRate / 100;
+		taxRate = Math.min(1, taxRate);
+		const contrib401kPct = Math.max(0, Math.min(100, Number(params.contrib_401k_pct || 0)));
+		const actualYtd = round2(Math.max(0, Number(params.actual_bonus_ytd || 0)));
+
+		if (cadence === 'none') {
+			const annualGross = round2(Math.max(0, Number(params.fallback_annual_bonus || 0)));
+			const est401kAnnual = round2(annualGross * (contrib401kPct / 100));
+			const estTaxesAnnual = round2(Math.max(0, annualGross - est401kAnnual) * taxRate);
+			const netAnnual = round2(Math.max(0, annualGross - est401kAnnual - estTaxesAnnual));
+			return {
+				bonus_cadence: cadence,
+				bonus_mode: mode,
+				payouts_per_year: 0,
+				perf_multiplier: perfMult,
+				est_tax_rate: taxRate,
+				contrib_401k_pct: contrib401kPct,
+				annual_gross_est: annualGross,
+				gross_per_payout: 0,
+				est_401k_per_payout: 0,
+				est_taxes_per_payout: 0,
+				net_per_payout: 0,
+				est_401k_annual: est401kAnnual,
+				est_taxes_annual: estTaxesAnnual,
+				net_annual: netAnnual,
+				actual_bonus_ytd: actualYtd,
+				remaining_bonus_est: round2(Math.max(0, annualGross - actualYtd))
+			};
+		}
+
+		const annualGross =
+			mode === 'percent_of_salary'
+				? round2(grossAnnual * (targetPct / 100) * perfMult)
+				: round2(fixedAmt * payouts * perfMult);
+		const grossPerPayout = payouts > 0 ? round2(annualGross / payouts) : 0;
+		const est401kPerPayout = round2(grossPerPayout * (contrib401kPct / 100));
+		const estTaxesPerPayout = round2(Math.max(0, grossPerPayout - est401kPerPayout) * taxRate);
+		const netPerPayout = round2(Math.max(0, grossPerPayout - est401kPerPayout - estTaxesPerPayout));
+		const est401kAnnual = round2(est401kPerPayout * payouts);
+		const estTaxesAnnual = round2(estTaxesPerPayout * payouts);
+		const netAnnual = round2(netPerPayout * payouts);
+
+		return {
+			bonus_cadence: cadence,
+			bonus_mode: mode,
+			payouts_per_year: payouts,
+			perf_multiplier: perfMult,
+			est_tax_rate: taxRate,
+			contrib_401k_pct: contrib401kPct,
+			annual_gross_est: annualGross,
+			gross_per_payout: grossPerPayout,
+			est_401k_per_payout: est401kPerPayout,
+			est_taxes_per_payout: estTaxesPerPayout,
+			net_per_payout: netPerPayout,
+			est_401k_annual: est401kAnnual,
+			est_taxes_annual: estTaxesAnnual,
+			net_annual: netAnnual,
+			actual_bonus_ytd: actualYtd,
+			remaining_bonus_est: round2(Math.max(0, annualGross - actualYtd))
+		};
+	}
+
+	function getSourcePerfPct(src: IncomeSource): number {
+		if (perfSliderDraft[src.id] !== undefined) return perfSliderDraft[src.id];
+		const raw = Number(src.bonus_perf_multiplier ?? src.bonus_estimate?.perf_multiplier ?? 1);
+		return Math.max(0, Math.min(200, Math.round(raw * 100)));
+	}
+
+	function getLiveSourceBonusEstimate(src: IncomeSource): BonusEstimate {
+		const draftPct = perfSliderDraft[src.id];
+		if (draftPct === undefined && src.bonus_estimate) {
+			return src.bonus_estimate;
+		}
+		const cadence = (src.bonus_cadence || src.bonus_estimate?.bonus_cadence || 'none') as BonusCadence;
+		const mode = (src.bonus_mode || src.bonus_estimate?.bonus_mode || 'fixed') as BonusMode;
+		return computeBonusForecast({
+			bonus_cadence: cadence,
+			bonus_mode: mode,
+			gross_annual: Number(src.gross_annual || 0),
+			bonus_fixed_amount: Number(src.bonus_fixed_amount || 0),
+			bonus_target_pct: Number(src.bonus_target_pct || 0),
+			perf_multiplier: (draftPct ?? Math.round(Number(src.bonus_perf_multiplier ?? 1) * 100)) / 100,
+			tax_rate_decimal: Number(src.bonus_est_tax_rate ?? src.bonus_estimate?.est_tax_rate ?? 0.3),
+			contrib_401k_pct: Number(src.bonus_contrib_401k_pct ?? src.bonus_estimate?.contrib_401k_pct ?? 0),
+			fallback_annual_bonus: Number(src.annual_bonus || 0),
+			actual_bonus_ytd: Number(src.bonus_estimate?.actual_bonus_ytd || 0)
+		});
+	}
+
+	function handlePerfSliderInput(srcId: number, pct: number) {
+		perfSliderDraft = { ...perfSliderDraft, [srcId]: pct };
+	}
+
+	async function commitSourcePerfMultiplier(src: IncomeSource, pct: number) {
+		const mult = round2(Math.max(0, Math.min(2, pct / 100)));
+		savingPerfSourceId = src.id;
+		try {
+			await apiFetch(`/api/income/sources/${src.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ bonus_perf_multiplier: mult })
+			});
+			const nextDraft = { ...perfSliderDraft };
+			delete nextDraft[src.id];
+			perfSliderDraft = nextDraft;
+			appState.notify(`${sourceDisplayLabel(src)} performance set to ${Math.round(pct)}%`);
+			appState.bumpDataVersion();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : 'Failed to update bonus performance multiplier',
+				'err'
+			);
+		} finally {
+			savingPerfSourceId = null;
+		}
+	}
+
+	let srcComputedLabel = $derived.by(() => {
+		const earner = srcEarner.trim();
+		const employer = srcEmployer.trim();
+		if (!earner && !employer) return '';
+		return employer ? `${earner} @ ${employer}` : earner;
+	});
+
+	let modalBonusPreview = $derived.by(() =>
+		computeBonusForecast({
+			bonus_cadence: srcBonusCadence,
+			bonus_mode: srcBonusMode,
+			gross_annual: srcGrossAnnual,
+			bonus_fixed_amount: srcBonusFixedAmount,
+			bonus_target_pct: srcBonusTargetPct,
+			perf_multiplier: srcBonusPerfPct / 100,
+			tax_rate_decimal: srcBonusTaxRatePct / 100,
+			contrib_401k_pct: srcBonus401kPct
+		})
+	);
 
 	function openCreateSourceModal() {
 		editingSourceId = null;
 		srcEarner = '';
-		srcName = '';
 		srcEmployer = '';
 		srcCadence = 'semi_monthly';
 		srcNetPerCheck = 0;
 		srcGrossAnnual = 0;
-		srcAnnualBonus = 0;
 		srcRetPerCheck = 0;
 		srcMatchPerCheck = 0;
 		srcFirstOfMonth = true;
+		srcBonusCadence = 'none';
+		srcBonusMode = 'fixed';
+		srcBonusFixedAmount = 0;
+		srcBonusTargetPct = 10;
+		srcBonusPerfPct = 100;
+		srcBonusTaxRatePct = 30;
+		srcBonus401kPct = 0;
 		srcNotes = '';
 		showSourceModal = true;
 	}
@@ -584,15 +857,33 @@
 	function openEditSourceModal(src: IncomeSource) {
 		editingSourceId = src.id;
 		srcEarner = src.earner_name;
-		srcName = src.source_name;
 		srcEmployer = src.employer_name || '';
 		srcCadence = src.pay_cadence;
 		srcNetPerCheck = Number(src.net_per_paycheck || 0);
 		srcGrossAnnual = Number(src.gross_annual || 0);
-		srcAnnualBonus = Number(src.annual_bonus || 0);
 		srcRetPerCheck = Number(src.retirement_contrib_per_paycheck || 0);
 		srcMatchPerCheck = Number(src.employer_match_per_paycheck || 0);
 		srcFirstOfMonth = Boolean(src.is_first_of_month);
+
+		const rawBonusCadence = (src.bonus_cadence || 'none') as BonusCadence;
+		if (rawBonusCadence === 'none' && Number(src.annual_bonus || 0) > 0) {
+			srcBonusCadence = 'annual';
+			srcBonusMode = 'fixed';
+			srcBonusFixedAmount = Number(src.annual_bonus || 0);
+			srcBonusTargetPct = 10;
+		} else {
+			srcBonusCadence = rawBonusCadence;
+			srcBonusMode = (src.bonus_mode || 'fixed') as BonusMode;
+			srcBonusFixedAmount = Number(src.bonus_fixed_amount || 0);
+			srcBonusTargetPct = Number(src.bonus_target_pct || 0);
+		}
+		srcBonusPerfPct = Math.max(
+			0,
+			Math.min(200, Math.round(Number(src.bonus_perf_multiplier ?? 1) * 100))
+		);
+		const rawTaxRate = Number(src.bonus_est_tax_rate ?? 0.3);
+		srcBonusTaxRatePct = round2(rawTaxRate <= 1 ? rawTaxRate * 100 : rawTaxRate);
+		srcBonus401kPct = round2(Number(src.bonus_contrib_401k_pct ?? 0));
 		srcNotes = src.notes || '';
 		showSourceModal = true;
 	}
@@ -601,14 +892,25 @@
 		e.preventDefault();
 		savingSource = true;
 		try {
+			const earnerClean = srcEarner.trim();
+			const employerClean = srcEmployer.trim();
+			const autoLabel = employerClean ? `${earnerClean} @ ${employerClean}` : earnerClean;
 			const payload = {
-				earner_name: srcEarner.trim(),
-				source_name: srcName.trim() || `${srcEarner.trim()} Paycheck`,
-				employer_name: srcEmployer.trim(),
+				earner_name: earnerClean,
+				source_name: autoLabel,
+				employer_name: employerClean,
 				pay_cadence: srcCadence,
 				net_per_paycheck: srcNetPerCheck,
 				gross_annual: srcGrossAnnual > 0 ? srcGrossAnnual : null,
-				annual_bonus: srcAnnualBonus,
+				annual_bonus: srcBonusCadence === 'none' ? 0 : modalBonusPreview.annual_gross_est,
+				bonus_cadence: srcBonusCadence,
+				bonus_mode: srcBonusMode,
+				bonus_fixed_amount: srcBonusCadence !== 'none' && srcBonusMode === 'fixed' ? srcBonusFixedAmount : 0,
+				bonus_target_pct:
+					srcBonusCadence !== 'none' && srcBonusMode === 'percent_of_salary' ? srcBonusTargetPct : 0,
+				bonus_perf_multiplier: round2(srcBonusPerfPct / 100),
+				bonus_est_tax_rate: Number((Math.min(100, Math.max(0, srcBonusTaxRatePct)) / 100).toFixed(4)),
+				bonus_contrib_401k_pct: round2(Math.min(99.99, Math.max(0, srcBonus401kPct))),
 				retirement_contrib_per_paycheck: srcRetPerCheck,
 				employer_match_per_paycheck: srcMatchPerCheck,
 				is_first_of_month: srcFirstOfMonth,
@@ -667,6 +969,7 @@
 		psHealthIns = 0;
 		psFedTax = 0;
 		psStateTax = 0;
+		psLocalTax = 0;
 		psSsTax = 0;
 		psMedTax = 0;
 		psNetPay = 0;
@@ -679,7 +982,7 @@
 		const src = incomeData?.income_sources.find((s) => String(s.id) === sourceIdStr);
 		if (!src) return;
 		psEarner = src.earner_name;
-		psEmployer = src.employer_name || src.source_name;
+		psEmployer = src.employer_name || '';
 		const bd = (src.default_breakdown ?? {}) as Record<string, unknown>;
 		if (bd.gross_pay != null) psGross = Number(bd.gross_pay) || 0;
 		if (bd.trad_401k != null) psTrad401k = Number(bd.trad_401k) || 0;
@@ -693,6 +996,7 @@
 		if (bd.health_insurance != null) psHealthIns = Number(bd.health_insurance) || 0;
 		if (bd.federal_tax_withheld != null) psFedTax = Number(bd.federal_tax_withheld) || 0;
 		if (bd.state_tax_withheld != null) psStateTax = Number(bd.state_tax_withheld) || 0;
+		if (bd.local_tax_withheld != null) psLocalTax = Number(bd.local_tax_withheld) || 0;
 		if (bd.state_code) psStateCode = String(bd.state_code);
 		if (bd.social_security_tax != null) psSsTax = Number(bd.social_security_tax) || 0;
 		if (bd.medicare_tax != null) psMedTax = Number(bd.medicare_tax) || 0;
@@ -702,7 +1006,7 @@
 
 	function autoCalcPaystubNet() {
 		const pretax = psTrad401k + psHsaEmployee + psFsaDepCare + psHealthIns;
-		const taxes = psFedTax + psStateTax + psSsTax + psMedTax;
+		const taxes = psFedTax + psStateTax + psLocalTax + psSsTax + psMedTax;
 		const posttax = psRoth401k;
 		psNetPay = Math.max(0, Number((psGross - pretax - taxes - posttax).toFixed(2)));
 	}
@@ -724,6 +1028,7 @@
 					pretax_deductions: pretax,
 					federal_tax_withheld: psFedTax,
 					state_tax_withheld: psStateTax,
+					local_tax_withheld: psLocalTax,
 					state_code: psStateCode.trim().toUpperCase() || 'ID',
 					social_security_tax: psSsTax,
 					medicare_tax: psMedTax,
@@ -1105,6 +1410,7 @@
 		incomeData
 			? Number(incomeData.ytd_summary.federal_tax || 0) +
 				Number(incomeData.ytd_summary.state_tax || 0) +
+				Number(incomeData.ytd_summary.local_tax || 0) +
 				Number(incomeData.ytd_summary.social_security || 0) +
 				Number(incomeData.ytd_summary.medicare || 0)
 			: 0
@@ -1115,6 +1421,14 @@
 			? Number(incomeData.ytd_summary.employer_401k_match || 0) +
 				Number(incomeData.ytd_summary.hsa_employer || 0)
 			: 0
+	);
+
+	let annualDistributions = $derived<AnnualDistribution[]>(
+		incomeData?.annual_distributions ?? []
+	);
+	let taxDistributions = $derived(annualDistributions.filter((d) => d.category === 'tax'));
+	let contribDistributions = $derived(
+		annualDistributions.filter((d) => d.category === 'contribution' || d.category === 'custom')
 	);
 
 	let deductionDelta = $derived.by(() => {
@@ -1130,7 +1444,7 @@
 		<h2 style="margin: 0; font-size: 20px;">Income &amp; Taxes</h2>
 		<p class="card-subtitle">
 			{#if activeTab === 'income'}
-				Paystub breakdowns, IRS annual cap meters, and household earner schedules for {selectedYear}
+				Paystub breakdowns, annual distributions, and household earner schedules for {selectedYear}
 			{:else}
 				Live Federal Form 1040 + Multi-State (ID &amp; UT) Tax Estimator &amp; W-4 Tuner for {selectedYear}
 			{/if}
@@ -1237,7 +1551,12 @@
 				<span class="kpi-label">Taxes Withheld</span>
 				<span class="kpi-value num neg">{fmtMoney(totalTaxesWithheldYtd)}</span>
 				<div class="kpi-meta num">
-					<span>Fed {fmtMoney(ytd.federal_tax, true)} · St {fmtMoney(ytd.state_tax, true)}</span>
+					<span>
+						Fed {fmtMoney(ytd.federal_tax, true)} · St {fmtMoney(ytd.state_tax, true)}
+						{#if Number(ytd.local_tax || 0) > 0}
+							· Loc {fmtMoney(ytd.local_tax, true)}
+						{/if}
+					</span>
 					<span>FICA {fmtMoney(ytd.social_security + ytd.medicare, true)}</span>
 				</div>
 			</div>
@@ -1252,65 +1571,227 @@
 			</div>
 		</section>
 
-		<!-- IRS Annual Contribution Cap Meters -->
+		<!-- Annual Distributions -->
 		<section class="card">
 			<div class="card-header">
 				<div>
-					<h3 class="card-title">{selectedYear} IRS Annual Contribution Cap Meters</h3>
+					<h3 class="card-title">{selectedYear} Annual Distributions</h3>
 					<p class="card-subtitle">
-						Tracks YTD paycheck contributions and projected full-year pace against statutory IRS limits
+						Live tax withholdings vs. estimated liability, active contributions, benefits, and AI-discovered paystub items
 					</p>
 				</div>
 			</div>
 
-			<div class="grid-2">
-				{#each incomeData.irs_limits as lim (lim.key)}
-					{@const clampedPct = Math.min(100, Math.max(0, Number(lim.pct || 0)))}
-					{@const clampedProjPct = Math.min(100, Math.max(0, Number(lim.projected_pct || 0)))}
-					<div class="cap-card">
-						<div class="row-between">
-							<strong style="font-size: 13.5px;">{lim.label}</strong>
-							<span
-								class="badge num"
-								class:badge-green={lim.pct >= 90 && lim.pct <= 100}
-								class:badge-amber={lim.projected_pct > 100}
-								class:badge-sky={lim.pct < 90 && lim.projected_pct <= 100}
-							>
-								{fmtPct(lim.pct)} of cap
-							</span>
-						</div>
-
-						<div class="cap-bar-track" aria-label="{lim.label} progress">
-							{#if clampedProjPct > clampedPct}
-								<div class="cap-bar-proj" style="width: {clampedProjPct}%;"></div>
-							{/if}
-							<div
-								class="cap-bar-ytd"
-								class:warn-fill={lim.projected_pct > 100}
-								style="width: {clampedPct}%;"
-							></div>
-						</div>
-
-						<div class="row-between num" style="font-size: 12px;">
-							<span class="muted">
-								YTD <strong style="color: var(--text);">{fmtMoney(lim.ytd)}</strong> / {fmtMoney(lim.cap, true)}
-							</span>
-							<span class="muted">
-								{#if lim.remaining > 0}
-									Room: <strong class="pos">{fmtMoney(lim.remaining)}</strong>
-								{:else}
-									<strong class="pos">Maxed!</strong>
-								{/if}
-							</span>
-						</div>
-						{#if lim.projected_annual > lim.ytd}
-							<div class="dim num" style="font-size: 11.5px;">
-								Projected full-year pace: {fmtMoney(lim.projected_annual, true)} ({fmtPct(lim.projected_pct, 0)})
+			{#if annualDistributions.length === 0}
+				<div class="empty-state dist-empty">
+					<p style="margin: 0;">
+						No {selectedYear} distributions recorded yet. Tap
+						<strong>+ Import Paystub (Camera / PDF)</strong> to scan your first paystub and track
+						withholdings, 401(k), benefits, and deductions automatically.
+					</p>
+					<button
+						type="button"
+						class="btn btn-primary btn-xs"
+						style="margin-top: 10px;"
+						onclick={() => appState.openIntake('paystub')}
+					>
+						+ Import Paystub (Camera / PDF)
+					</button>
+				</div>
+			{:else}
+				<div class="stack" style="gap: 16px;">
+					<!-- Sub-group 1: Tax Withholding vs. Estimated Required -->
+					{#if taxDistributions.length > 0}
+						<div class="dist-group">
+							<div class="dist-group-header">
+								<span class="dist-group-title">Tax Withholding vs. Estimated Required</span>
+								<span class="dim" style="font-size: 11.5px;">
+									Targets synced from {selectedYear} Tax Estimator
+								</span>
 							</div>
-						{/if}
-					</div>
-				{/each}
-			</div>
+
+							<div class="grid-2">
+								{#each taxDistributions as dist (dist.key)}
+									{#if dist.target_amount != null && dist.target_amount > 0}
+										{@const ytdPct = Math.min(100, Math.max(0, Number(dist.ytd_pct ?? 0)))}
+										{@const projPct = Math.min(100, Math.max(0, Number(dist.projected_pct ?? 0)))}
+										{@const variance = Number(dist.projected_variance ?? 0)}
+										{@const isSurplus = variance >= 0}
+										{@const isMildShortage = !isSurplus && Number(dist.projected_pct ?? 0) >= 85}
+										<div class="cap-card">
+											<div class="row-between" style="gap: 8px; align-items: baseline;">
+												<strong style="font-size: 13.5px;">{dist.label}</strong>
+												<span class="num muted" style="font-size: 12px; text-align: right;">
+													Paid <strong style="color: var(--text);">{fmtMoney(dist.ytd_amount)}</strong>
+													/ {fmtMoney(dist.target_amount)} Est. Required
+												</span>
+											</div>
+
+											<div
+												class="cap-bar-track tax-bar-track"
+												role="progressbar"
+												aria-label="{dist.label} paid vs estimated required"
+												aria-valuenow={Math.round(ytdPct)}
+												aria-valuemin={0}
+												aria-valuemax={100}
+											>
+												{#if projPct > ytdPct}
+													<div class="cap-bar-proj" style="width: {projPct}%;"></div>
+												{/if}
+												<div
+													class="cap-bar-ytd"
+													class:warn-fill={isMildShortage}
+													class:danger-fill={!isSurplus && !isMildShortage}
+													style="width: {ytdPct}%;"
+												></div>
+											</div>
+
+											<div class="row-between num" style="font-size: 12px; gap: 8px;">
+												<span class="muted">
+													Remaining:
+													<strong style="color: var(--text);">
+														{fmtMoney(dist.remaining_amount ?? 0)}
+													</strong>
+												</span>
+												{#if isSurplus}
+													<span class="badge badge-green num">
+														Projected Surplus +{fmtMoney(variance)}
+													</span>
+												{:else}
+													<span
+														class="badge num"
+														class:badge-amber={isMildShortage}
+														class:badge-red={!isMildShortage}
+													>
+														Projected Shortage -{fmtMoney(Math.abs(variance))}
+													</span>
+												{/if}
+											</div>
+										</div>
+									{:else}
+										<div class="cap-card compact-dist-card">
+											<div class="row-between" style="gap: 8px;">
+												<strong style="font-size: 13.5px;">{dist.label}</strong>
+												<span class="badge badge-sky">Withheld</span>
+											</div>
+											<div class="row-between num" style="font-size: 12.5px;">
+												<span class="muted">
+													YTD Paid <strong style="color: var(--text);">{fmtMoney(dist.ytd_amount)}</strong>
+												</span>
+												<span class="dim">
+													Proj {fmtMoney(dist.projected_amount, true)}/yr
+												</span>
+											</div>
+										</div>
+									{/if}
+								{/each}
+							</div>
+						</div>
+					{/if}
+
+					<!-- Sub-group 2: Contributions, Benefits & AI-Discovered Distributions -->
+					{#if contribDistributions.length > 0}
+						<div class="dist-group">
+							<div class="dist-group-header">
+								<span class="dist-group-title">
+									Contributions, Benefits &amp; AI-Discovered Distributions
+								</span>
+								<span class="dim" style="font-size: 11.5px;">
+									Showing active {selectedYear} items only
+								</span>
+							</div>
+
+							<div class="grid-2">
+								{#each contribDistributions as dist (dist.key)}
+									{#if dist.target_amount != null && dist.target_amount > 0}
+										{@const rawYtdPct = Number(dist.ytd_pct ?? 0)}
+										{@const rawProjPct = Number(dist.projected_pct ?? 0)}
+										{@const clampedPct = Math.min(100, Math.max(0, rawYtdPct))}
+										{@const clampedProjPct = Math.min(100, Math.max(0, rawProjPct))}
+										{@const remainingRoom = Number(dist.remaining_amount ?? 0)}
+										{@const empYtd = Number(dist.employer_amount ?? 0)}
+										{@const empProj = Number(dist.employer_projected_amount ?? 0)}
+										<div class="cap-card">
+											<div class="row-between" style="gap: 8px;">
+												<strong style="font-size: 13.5px;">{dist.label}</strong>
+												<span
+													class="badge num"
+													class:badge-green={rawYtdPct >= 90 && rawYtdPct <= 100}
+													class:badge-amber={rawProjPct > 100}
+													class:badge-sky={rawYtdPct < 90 && rawProjPct <= 100}
+												>
+													{fmtPct(rawYtdPct)} of cap
+												</span>
+											</div>
+
+											<div class="cap-bar-track" aria-label="{dist.label} progress">
+												{#if clampedProjPct > clampedPct}
+													<div class="cap-bar-proj" style="width: {clampedProjPct}%;"></div>
+												{/if}
+												<div
+													class="cap-bar-ytd"
+													class:warn-fill={rawProjPct > 100}
+													style="width: {clampedPct}%;"
+												></div>
+											</div>
+
+											<div class="row-between num" style="font-size: 12px;">
+												<span class="muted">
+													YTD <strong style="color: var(--text);">{fmtMoney(dist.ytd_amount)}</strong>
+													/ {fmtMoney(dist.target_amount, true)}
+												</span>
+												<span class="muted">
+													{#if remainingRoom > 0}
+														Room: <strong class="pos">{fmtMoney(remainingRoom)}</strong>
+													{:else}
+														<strong class="pos">Maxed!</strong>
+													{/if}
+												</span>
+											</div>
+
+											{#if dist.projected_amount > dist.ytd_amount}
+												<div class="dim num" style="font-size: 11.5px;">
+													Projected full-year pace: {fmtMoney(dist.projected_amount, true)}
+													({fmtPct(rawProjPct, 0)})
+												</div>
+											{/if}
+
+											{#if empYtd > 0 || empProj > 0}
+												<div class="employer-subtext num">
+													Employer match:
+													<strong class="pos">+{fmtMoney(empYtd)}</strong> YTD
+													{#if empProj > empYtd}
+														<span class="dim">· Proj +{fmtMoney(empProj, true)}/yr</span>
+													{/if}
+												</div>
+											{/if}
+										</div>
+									{:else}
+										<div class="cap-card compact-dist-card">
+											<div class="row-between" style="gap: 8px;">
+												<strong style="font-size: 13.5px;">{dist.label}</strong>
+												{#if dist.category === 'custom'}
+													<span class="badge badge-violet">AI / Paystub</span>
+												{:else}
+													<span class="badge">Active</span>
+												{/if}
+											</div>
+											<div class="row-between num" style="font-size: 12.5px;">
+												<span class="muted">
+													YTD <strong style="color: var(--text);">{fmtMoney(dist.ytd_amount)}</strong>
+												</span>
+												<span class="dim">
+													Proj {fmtMoney(dist.projected_amount, true)}/yr
+												</span>
+											</div>
+										</div>
+									{/if}
+								{/each}
+							</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</section>
 
 		<!-- Two-column section: Paystubs List + Income Sources Panel -->
@@ -1342,6 +1823,7 @@
 							{@const stubTaxes =
 								Number(stub.federal_tax_withheld || 0) +
 								Number(stub.state_tax_withheld || 0) +
+								Number(stub.local_tax_withheld || 0) +
 								Number(stub.social_security_tax || 0) +
 								Number(stub.medicare_tax || 0)}
 							{@const stubEmployer =
@@ -1457,6 +1939,12 @@
 													<span>State Tax ({stub.state_code || 'ID'})</span>
 													<span class="neg">{fmtMoney(stub.state_tax_withheld)}</span>
 												</div>
+												{#if Number(stub.local_tax_withheld || 0) > 0}
+													<div class="wf-row">
+														<span>Local Tax</span>
+														<span class="neg">{fmtMoney(stub.local_tax_withheld)}</span>
+													</div>
+												{/if}
 												<div class="wf-row">
 													<span>Social Security</span>
 													<span class="neg">{fmtMoney(stub.social_security_tax)}</span>
@@ -1536,48 +2024,57 @@
 							<span class="badge">{incomeData.income_sources.length}</span>
 						</h3>
 						<p class="card-subtitle">
-							Drives forward tax projections and monthly Budget EOM surplus
+							Income sources automatically match or create <code>Person @ Company</code> profiles when
+							you upload a paystub or bonus stub.
 						</p>
 					</div>
 				</div>
 
 				{#if incomeData.income_sources.length === 0}
 					<div class="empty-state">
-						No active income sources configured yet. Add each earner to project remaining paychecks
-						and Budget surplus.
+						No active income sources configured yet. Add an earner or upload a paystub to auto-create
+						a <strong>Person @ Company</strong> profile.
 					</div>
 				{:else}
 					<div class="stack" style="gap: 10px;">
 						{#each incomeData.income_sources as src (src.id)}
+							{@const bonusCadence = (src.bonus_cadence || src.bonus_estimate?.bonus_cadence || 'none') as BonusCadence}
+							{@const bonusMode = (src.bonus_mode || src.bonus_estimate?.bonus_mode || 'fixed') as BonusMode}
+							{@const liveBonus = getLiveSourceBonusEstimate(src)}
+							{@const hasBonus = bonusCadence !== 'none' || liveBonus.annual_gross_est > 0}
+							{@const perfPct = getSourcePerfPct(src)}
 							<div class="source-card">
-								<div class="row-between">
-									<div>
-										<strong>{src.earner_name}</strong>
-										<span class="muted"> — {src.source_name}</span>
+								<div class="row-between" style="align-items: flex-start; gap: 8px;">
+									<div style="min-width: 0;">
+										<strong style="font-size: 14px;">{sourceDisplayLabel(src)}</strong>
+										<div class="row" style="gap: 6px; margin-top: 5px;">
+											<span class="badge badge-sky">
+												{CADENCE_LABELS[src.pay_cadence] || src.pay_cadence}
+											</span>
+											{#if src.is_first_of_month}
+												<span
+													class="badge badge-green"
+													title="Counts toward Budget 1st-of-month EOM Surplus baseline"
+												>
+													1st-of-month
+												</span>
+											{/if}
+										</div>
 									</div>
-									<strong class="num pos">{fmtMoney(src.net_per_paycheck)}</strong>
+									<div style="text-align: right; flex-shrink: 0;">
+										<strong class="num pos" style="font-size: 15px;">
+											{fmtMoney(src.net_per_paycheck)}
+										</strong>
+										<div class="dim" style="font-size: 10.5px;">net / check</div>
+									</div>
 								</div>
-								{#if src.employer_name}
-									<div class="dim" style="font-size: 12px;">{src.employer_name}</div>
-								{/if}
-								<div class="row" style="gap: 6px; margin-top: 4px;">
-									<span class="badge badge-sky">
-										{CADENCE_LABELS[src.pay_cadence] || src.pay_cadence}
-									</span>
-									{#if src.is_first_of_month}
-										<span
-											class="badge badge-green"
-											title="Counts toward Budget 1st-of-month EOM Surplus baseline"
-										>
-											1st of month
-										</span>
-									{/if}
-								</div>
-								<div class="row-between num muted" style="font-size: 12px; margin-top: 4px;">
+
+								<div class="row-between num muted" style="font-size: 12px; margin-top: 8px;">
 									<span>
-										{#if src.gross_annual}Gross {fmtMoney(src.gross_annual, true)}/yr{/if}
-										{#if Number(src.annual_bonus) > 0}
-											· Bonus {fmtMoney(src.annual_bonus, true)}
+										{#if src.gross_annual}
+											Gross {fmtMoney(src.gross_annual, true)}/yr
+										{:else}
+											Regular paycheck schedule
 										{/if}
 									</span>
 									<div class="row" style="gap: 6px;">
@@ -1597,6 +2094,132 @@
 										</button>
 									</div>
 								</div>
+
+								{#if hasBonus}
+									<div class="bonus-panel">
+										<div class="row-between" style="gap: 6px;">
+											<div class="row" style="gap: 6px;">
+												<span class="bonus-title">Dynamic Bonus Forecast</span>
+												{#if bonusCadence !== 'none'}
+													<span class="badge badge-violet">
+														{BONUS_CADENCE_LABELS[bonusCadence]}
+													</span>
+												{/if}
+											</div>
+											<span class="badge badge-sky num">
+												{#if bonusCadence === 'none'}
+													Fixed {fmtMoney(liveBonus.annual_gross_est, true)}/yr
+												{:else if bonusMode === 'percent_of_salary'}
+													{Number(src.bonus_target_pct || 0)}% of Salary
+												{:else}
+													Fixed {fmtMoney(src.bonus_fixed_amount || 0, true)}{BONUS_UNIT_SUFFIX[bonusCadence]}
+												{/if}
+											</span>
+										</div>
+
+										{#if bonusCadence !== 'none'}
+											<div class="row-between" style="font-size: 11.5px;">
+												<span class="muted">Performance Multiplier</span>
+												<span class="num" style="font-weight: 700; color: var(--text);">
+													{perfPct}%
+													<span class="dim">({formatPerfDelta(perfPct)})</span>
+													{#if savingPerfSourceId === src.id}
+														<span class="dim">· Saving…</span>
+													{/if}
+												</span>
+											</div>
+
+											{#if bonusMode === 'percent_of_salary'}
+												<div class="perf-slider-wrap">
+													<input
+														type="range"
+														class="perf-slider"
+														min="0"
+														max="200"
+														step="1"
+														aria-label="{sourceDisplayLabel(src)} bonus performance multiplier"
+														disabled={savingPerfSourceId === src.id}
+														value={perfPct}
+														oninput={(e) =>
+															handlePerfSliderInput(
+																src.id,
+																Number((e.currentTarget as HTMLInputElement).value)
+															)}
+														onchange={(e) =>
+															commitSourcePerfMultiplier(
+																src,
+																Number((e.currentTarget as HTMLInputElement).value)
+															)}
+													/>
+													<div class="perf-slider-scale num dim">
+														<span>0% (-100%)</span>
+														<span>100% (Target)</span>
+														<span>200% (+100%)</span>
+													</div>
+												</div>
+											{/if}
+										{/if}
+
+										<div class="bonus-flow num">
+											<div class="bonus-step">
+												<span class="bonus-step-label">Est. Gross</span>
+												<strong>
+													{liveBonus.payouts_per_year > 0
+														? fmtMoney(liveBonus.gross_per_payout, true)
+														: fmtMoney(liveBonus.annual_gross_est, true)}
+												</strong>
+												{#if liveBonus.payouts_per_year > 0}
+													<span class="dim">{fmtMoney(liveBonus.annual_gross_est, true)}/yr</span>
+												{/if}
+											</div>
+											<div class="bonus-step">
+												<span class="bonus-step-label">Est. 401(k)</span>
+												<span>
+													-{liveBonus.payouts_per_year > 0
+														? fmtMoney(liveBonus.est_401k_per_payout, true)
+														: fmtMoney(liveBonus.est_401k_annual, true)}
+												</span>
+												{#if liveBonus.payouts_per_year > 0}
+													<span class="dim">-{fmtMoney(liveBonus.est_401k_annual, true)}/yr</span>
+												{/if}
+											</div>
+											<div class="bonus-step">
+												<span class="bonus-step-label">Est. Taxes</span>
+												<span class="neg">
+													-{liveBonus.payouts_per_year > 0
+														? fmtMoney(liveBonus.est_taxes_per_payout, true)
+														: fmtMoney(liveBonus.est_taxes_annual, true)}
+												</span>
+												{#if liveBonus.payouts_per_year > 0}
+													<span class="dim">-{fmtMoney(liveBonus.est_taxes_annual, true)}/yr</span>
+												{/if}
+											</div>
+											<div class="bonus-step net">
+												<span class="bonus-step-label">Est. Net</span>
+												<strong class="pos">
+													{liveBonus.payouts_per_year > 0
+														? fmtMoney(liveBonus.net_per_payout, true)
+														: fmtMoney(liveBonus.net_annual, true)}
+												</strong>
+												{#if liveBonus.payouts_per_year > 0}
+													<span class="pos">{fmtMoney(liveBonus.net_annual, true)}/yr</span>
+												{/if}
+											</div>
+										</div>
+
+										{#if liveBonus.actual_bonus_ytd > 0}
+											<div class="bonus-ytd-bar row-between num">
+												<span class="muted">
+													Actual Bonus YTD:
+													<strong class="pos">{fmtMoney(liveBonus.actual_bonus_ytd)}</strong>
+												</span>
+												<span class="dim">
+													Rem. Est: {fmtMoney(liveBonus.remaining_bonus_est, true)}
+												</span>
+											</div>
+										{/if}
+									</div>
+								{/if}
 							</div>
 						{/each}
 					</div>
@@ -2474,23 +3097,22 @@
 				</button>
 			</div>
 
-			{#if incomeData && incomeData.income_sources.length > 0}
-				<div class="field">
-					<label for="ps-src">Pre-fill from Income Source (Optional)</label>
-					<select
-						id="ps-src"
-						value={psSourceId}
-						onchange={(e) => applySourceDefaultsToPaystub((e.currentTarget as HTMLSelectElement).value)}
-					>
-						<option value="">— Select earner / source —</option>
-						{#each incomeData.income_sources as src (src.id)}
-							<option value={String(src.id)}>
-								{src.earner_name} — {src.source_name} ({fmtMoney(src.net_per_paycheck)})
-							</option>
-						{/each}
-					</select>
-				</div>
-			{/if}
+			<div class="field">
+				<label for="ps-src">Income Source (Optional)</label>
+				<select
+					id="ps-src"
+					value={psSourceId}
+					onchange={(e) => applySourceDefaultsToPaystub((e.currentTarget as HTMLSelectElement).value)}
+				>
+					<option value="">— Leave blank to auto-match / create —</option>
+					{#each incomeData?.income_sources ?? [] as src (src.id)}
+						<option value={String(src.id)}>
+							{sourceDisplayLabel(src)} ({fmtMoney(src.net_per_paycheck)}/check)
+						</option>
+					{/each}
+				</select>
+				<small class="field-hint">Auto-matches or creates Person @ Company if blank</small>
+			</div>
 
 			<div class="form-row-3">
 				<div class="field">
@@ -2499,7 +3121,7 @@
 				</div>
 				<div class="field">
 					<label for="ps-emp">Employer</label>
-					<input id="ps-emp" type="text" placeholder="Employer name" bind:value={psEmployer} />
+					<input id="ps-emp" type="text" placeholder="Company name" bind:value={psEmployer} />
 				</div>
 				<div class="field">
 					<label for="ps-date">Pay Date</label>
@@ -2565,12 +3187,16 @@
 					<MoneyInput id="ps-st" bind:value={psStateTax} />
 				</div>
 				<div class="field">
-					<label for="ps-ss">Social Security</label>
-					<MoneyInput id="ps-ss" bind:value={psSsTax} />
+					<label for="ps-local">Local Tax Withheld</label>
+					<MoneyInput id="ps-local" bind:value={psLocalTax} />
 				</div>
 			</div>
 
 			<div class="form-row-3">
+				<div class="field">
+					<label for="ps-ss">Social Security</label>
+					<MoneyInput id="ps-ss" bind:value={psSsTax} />
+				</div>
 				<div class="field">
 					<label for="ps-med">Medicare</label>
 					<MoneyInput id="ps-med" bind:value={psMedTax} />
@@ -2579,16 +3205,18 @@
 					<label for="ps-net">Net Pay</label>
 					<MoneyInput id="ps-net" bind:value={psNetPay} />
 				</div>
-				<div class="field" style="justify-content: flex-end;">
+			</div>
+
+			<div class="row-between" style="gap: 10px;">
+				<div class="field" style="flex: 1;">
+					<label for="ps-notes">Notes</label>
+					<input id="ps-notes" type="text" placeholder="Optional note" bind:value={psNotes} />
+				</div>
+				<div class="field" style="justify-content: flex-end; flex-shrink: 0;">
 					<button type="button" class="btn btn-sm" onclick={autoCalcPaystubNet}>
 						Auto-Calc Net
 					</button>
 				</div>
-			</div>
-
-			<div class="field">
-				<label for="ps-notes">Notes</label>
-				<input id="ps-notes" type="text" placeholder="Optional note" bind:value={psNotes} />
 			</div>
 
 			<div class="modal-footer">
@@ -2606,11 +3234,19 @@
 <!-- ======================================================================= -->
 {#if showSourceModal}
 	<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Income Source">
-		<form class="modal themed-form" onsubmit={saveIncomeSource}>
+		<form class="modal modal-lg themed-form" onsubmit={saveIncomeSource}>
 			<div class="modal-header">
-				<h3 class="modal-title">
-					{editingSourceId !== null ? 'Edit Income Source' : 'Add Income Source'}
-				</h3>
+				<div>
+					<h3 class="modal-title">
+						{editingSourceId !== null ? 'Edit Income Source' : 'Add Income Source'}
+					</h3>
+					<p class="dim" style="margin: 2px 0 0; font-size: 12px;">
+						Profile label:
+						<strong style="color: var(--text);">
+							{srcComputedLabel || 'Person @ Company'}
+						</strong>
+					</p>
+				</div>
 				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (showSourceModal = false)}>
 					✕
 				</button>
@@ -2622,68 +3258,190 @@
 					<input id="src-earner" type="text" required placeholder="e.g. Jason" bind:value={srcEarner} />
 				</div>
 				<div class="field">
-					<label for="src-name">Source Label</label>
+					<label for="src-emp">Company / Employer</label>
 					<input
-						id="src-name"
+						id="src-emp"
 						type="text"
-						required
-						placeholder="e.g. Primary Salary"
-						bind:value={srcName}
+						placeholder="e.g. Acme Corp"
+						bind:value={srcEmployer}
 					/>
-				</div>
-			</div>
-
-			<div class="form-row">
-				<div class="field">
-					<label for="src-emp">Employer</label>
-					<input id="src-emp" type="text" placeholder="Company name" bind:value={srcEmployer} />
-				</div>
-				<div class="field">
-					<label for="src-cad">Pay Cadence</label>
-					<select id="src-cad" bind:value={srcCadence}>
-						<option value="semi_monthly">Semi-Monthly (24/yr)</option>
-						<option value="biweekly">Bi-Weekly (26/yr)</option>
-						<option value="monthly">Monthly (12/yr)</option>
-						<option value="weekly">Weekly (52/yr)</option>
-						<option value="annual_bonus">Annual Bonus</option>
-					</select>
-				</div>
-			</div>
-
-			<div class="form-row">
-				<div class="field">
-					<label for="src-net">Net per Paycheck</label>
-					<MoneyInput id="src-net" bind:value={srcNetPerCheck} />
-				</div>
-				<div class="field">
-					<label for="src-gross">Gross Annual (Optional)</label>
-					<MoneyInput id="src-gross" bind:value={srcGrossAnnual} />
 				</div>
 			</div>
 
 			<div class="form-row-3">
 				<div class="field">
-					<label for="src-ret">401(k) / Check</label>
+					<label for="src-cad">Pay Cadence</label>
+					<select id="src-cad" bind:value={srcCadence}>
+						<option value="weekly">Weekly (52/yr)</option>
+						<option value="biweekly">Biweekly (26/yr)</option>
+						<option value="semi_monthly">Semi-Monthly (24/yr)</option>
+						<option value="monthly">Monthly (12/yr)</option>
+						<option value="quarterly">Quarterly (4/yr)</option>
+						<option value="annual">Annual (1/yr)</option>
+						{#if srcCadence === 'annual_bonus'}
+							<option value="annual_bonus">Annual Bonus (Legacy)</option>
+						{/if}
+					</select>
+				</div>
+				<div class="field">
+					<label for="src-net">Net per Paycheck</label>
+					<MoneyInput id="src-net" bind:value={srcNetPerCheck} />
+				</div>
+				<div class="field">
+					<label for="src-gross">Gross Annual Salary</label>
+					<MoneyInput id="src-gross" bind:value={srcGrossAnnual} />
+				</div>
+			</div>
+
+			<div class="form-row">
+				<div class="field">
+					<label for="src-ret">401(k) / Check (Optional)</label>
 					<MoneyInput id="src-ret" bind:value={srcRetPerCheck} />
 				</div>
 				<div class="field">
-					<label for="src-match">Employer Match / Check</label>
+					<label for="src-match">Employer Match / Check (Optional)</label>
 					<MoneyInput id="src-match" bind:value={srcMatchPerCheck} />
-				</div>
-				<div class="field">
-					<label for="src-bonus">Annual Bonus</label>
-					<MoneyInput id="src-bonus" bind:value={srcAnnualBonus} />
 				</div>
 			</div>
 
 			<label class="checkbox-row">
 				<input type="checkbox" bind:checked={srcFirstOfMonth} />
-				<span>1st of month / Core household income (feeds Budget EOM Surplus)</span>
+				<span>1st of Month Paycheck (feeds Budget 1st-of-month EOM Surplus baseline)</span>
 			</label>
+
+			<!-- Integrated Bonus Plan (Optional) -->
+			<div class="modal-section stack" style="gap: 10px;">
+				<div class="row-between">
+					<div>
+						<strong style="font-size: 13.5px;">Bonus Plan (Optional)</strong>
+						<div class="dim" style="font-size: 11.5px;">
+							Models quarterly, semi-annual, or annual bonuses under this Person @ Company profile
+						</div>
+					</div>
+					{#if srcBonusCadence !== 'none'}
+						<span class="badge badge-violet">{BONUS_CADENCE_LABELS[srcBonusCadence]}</span>
+					{/if}
+				</div>
+
+				<div class="form-row">
+					<div class="field">
+						<label for="src-b-cad">Bonus Cadence</label>
+						<select id="src-b-cad" bind:value={srcBonusCadence}>
+							<option value="none">None</option>
+							<option value="quarterly">Quarterly (4/yr)</option>
+							<option value="semi_annual">Semi-Annual (2/yr)</option>
+							<option value="annual">Annual (1/yr)</option>
+						</select>
+					</div>
+
+					{#if srcBonusCadence !== 'none'}
+						<div class="field">
+							<label for="src-b-mode">Bonus Structure</label>
+							<select id="src-b-mode" bind:value={srcBonusMode}>
+								<option value="fixed">Fixed Dollar per Payout</option>
+								<option value="percent_of_salary">Percentage of Annual Salary</option>
+							</select>
+						</div>
+					{/if}
+				</div>
+
+				{#if srcBonusCadence !== 'none'}
+					<div class="form-row-3">
+						{#if srcBonusMode === 'fixed'}
+							<div class="field">
+								<label for="src-b-fixed">Fixed Gross per Payout</label>
+								<MoneyInput id="src-b-fixed" placeholder="2500.00" bind:value={srcBonusFixedAmount} />
+							</div>
+						{:else}
+							<div class="field">
+								<label for="src-b-pct">Target Bonus % of Salary</label>
+								<MoneyInput
+									id="src-b-pct"
+									mode="percent"
+									placeholder="10"
+									decimals={2}
+									bind:value={srcBonusTargetPct}
+								/>
+							</div>
+						{/if}
+
+						<div class="field">
+							<label for="src-b-tax">Est. Bonus Tax Rate (%)</label>
+							<MoneyInput
+								id="src-b-tax"
+								mode="percent"
+								placeholder="30"
+								decimals={2}
+								bind:value={srcBonusTaxRatePct}
+							/>
+						</div>
+
+						<div class="field">
+							<label for="src-b-401k">Bonus 401(k) Contribution (%)</label>
+							<MoneyInput
+								id="src-b-401k"
+								mode="percent"
+								placeholder="0"
+								decimals={2}
+								bind:value={srcBonus401kPct}
+							/>
+						</div>
+					</div>
+
+					<div class="field">
+						<div class="row-between">
+							<label for="src-b-perf" style="margin: 0;">Performance Factor</label>
+							<span class="num" style="font-size: 12.5px; font-weight: 700; color: var(--text);">
+								{srcBonusPerfPct}%
+								<span class="dim">({formatPerfDelta(srcBonusPerfPct)})</span>
+							</span>
+						</div>
+						<input
+							id="src-b-perf"
+							type="range"
+							class="perf-slider"
+							min="0"
+							max="200"
+							step="1"
+							bind:value={srcBonusPerfPct}
+						/>
+						<div class="perf-slider-scale num dim">
+							<span>0% (-100%)</span>
+							<span>100% (Target)</span>
+							<span>200% (+100%)</span>
+						</div>
+					</div>
+
+					{#if srcBonusMode === 'percent_of_salary' && srcGrossAnnual <= 0}
+						<div class="banner banner-amber" style="padding: 8px 11px; font-size: 12px;">
+							Enter a <strong>Gross Annual Salary</strong> above to calculate your percentage-based bonus preview.
+						</div>
+					{/if}
+
+					<div class="bonus-preview-banner num">
+						<span>
+							Est. Gross <strong>{fmtMoney(modalBonusPreview.gross_per_payout)}</strong>/payout
+						</span>
+						<span class="dim">→</span>
+						<span>
+							401(k) <strong>-{fmtMoney(modalBonusPreview.est_401k_per_payout)}</strong>
+						</span>
+						<span class="dim">→</span>
+						<span>
+							Taxes <strong class="neg">-{fmtMoney(modalBonusPreview.est_taxes_per_payout)}</strong>
+						</span>
+						<span class="dim">→</span>
+						<span>
+							Est. Net <strong class="pos">{fmtMoney(modalBonusPreview.net_per_payout)}</strong>/payout
+							<span class="pos">({fmtMoney(modalBonusPreview.net_annual)}/yr)</span>
+						</span>
+					</div>
+				{/if}
+			</div>
 
 			<div class="field">
 				<label for="src-notes">Notes</label>
-				<input id="src-notes" type="text" bind:value={srcNotes} />
+				<input id="src-notes" type="text" placeholder="Optional note" bind:value={srcNotes} />
 			</div>
 
 			<div class="modal-footer">
@@ -3149,10 +3907,17 @@
 	.themed-form :global(input[type='search']),
 	.themed-form :global(select),
 	.themed-form :global(textarea) {
-		background: var(--surface-2);
+		background: var(--input-bg);
 		color: var(--text);
 		border-color: var(--border-strong);
 		color-scheme: inherit;
+	}
+
+	.field-hint {
+		display: block;
+		margin-top: 2px;
+		font-size: 11.5px;
+		color: var(--text-dim);
 	}
 
 	.v2-kpi {
@@ -3171,7 +3936,39 @@
 		background: linear-gradient(180deg, var(--emerald-bg), var(--surface));
 	}
 
-	/* IRS Cap Meters */
+	/* Annual Distributions */
+	.dist-empty {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
+		padding: 18px 16px;
+	}
+
+	.dist-group {
+		display: flex;
+		flex-direction: column;
+		gap: 9px;
+	}
+
+	.dist-group-header {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+		padding-bottom: 4px;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.dist-group-title {
+		font-size: 12px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.05em;
+		color: var(--text-muted);
+	}
+
 	.cap-card {
 		background: var(--surface-2);
 		border: 1px solid var(--border);
@@ -3182,6 +3979,18 @@
 		gap: 7px;
 	}
 
+	.compact-dist-card {
+		padding: 11px 13px;
+		gap: 6px;
+	}
+
+	.employer-subtext {
+		font-size: 11.5px;
+		color: var(--text-muted);
+		padding-top: 4px;
+		border-top: 1px dashed var(--border);
+	}
+
 	.cap-bar-track {
 		position: relative;
 		width: 100%;
@@ -3190,6 +3999,12 @@
 		background: var(--surface-solid);
 		border: 1px solid var(--border);
 		overflow: hidden;
+	}
+
+	.tax-bar-track {
+		height: 10px;
+		background: var(--surface);
+		border-color: var(--border-strong);
 	}
 
 	.cap-bar-proj {
@@ -3209,6 +4024,104 @@
 
 	.cap-bar-ytd.warn-fill {
 		background: var(--amber);
+	}
+
+	.cap-bar-ytd.danger-fill {
+		background: var(--red);
+	}
+
+	/* Dynamic Bonus Forecast Sub-Panel & Modal Preview */
+	.bonus-panel {
+		margin-top: 10px;
+		padding: 10px 11px;
+		background: var(--surface);
+		border: 1px solid var(--border-strong);
+		border-radius: 10px;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.bonus-title {
+		font-size: 11.5px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--text-muted);
+	}
+
+	.perf-slider-wrap {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+	}
+
+	.perf-slider {
+		width: 100%;
+		margin: 2px 0;
+		accent-color: var(--emerald);
+		cursor: pointer;
+	}
+
+	.perf-slider-scale {
+		display: flex;
+		justify-content: space-between;
+		font-size: 10.5px;
+	}
+
+	.bonus-flow {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 6px;
+	}
+
+	@media (max-width: 560px) {
+		.bonus-flow {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+
+	.bonus-step {
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 6px 8px;
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		font-size: 12px;
+	}
+
+	.bonus-step.net {
+		border-color: var(--emerald-border);
+		background: var(--emerald-bg);
+	}
+
+	.bonus-step-label {
+		font-size: 10px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--text-muted);
+	}
+
+	.bonus-ytd-bar {
+		padding-top: 6px;
+		border-top: 1px dashed var(--border);
+		font-size: 11.5px;
+	}
+
+	.bonus-preview-banner {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px 8px;
+		padding: 9px 12px;
+		border-radius: 9px;
+		background: var(--surface);
+		border: 1px solid var(--emerald-border);
+		color: var(--text);
+		font-size: 12.5px;
 	}
 
 	/* Income Split Layout */

@@ -713,6 +713,31 @@
 		editApr = rawApr > 0 && rawApr <= 1 ? Math.round(rawApr * 10000) / 100 : rawApr;
 		editIncludeNw = acc.include_in_net_worth;
 		editNotes = acc.notes ?? '';
+
+		// Also populate physical asset specs so everything edits in ONE unified modal
+		const fullAsset = assets.find((a) => a.id === acc.id);
+		const p = fullAsset?.asset_profile;
+		specClass =
+			p?.asset_class ??
+			(acc.account_type === 'real_estate'
+				? 'real_estate'
+				: acc.account_type === 'vehicle'
+					? 'vehicle'
+					: 'other');
+		specAddress = p?.address ?? '';
+		specZip = p?.zip_code ?? '';
+		specBeds = p?.bedrooms != null ? String(p.bedrooms) : '';
+		specBaths = p?.bathrooms != null ? String(p.bathrooms) : '';
+		specSqft = p?.sqft != null ? String(p.sqft) : '';
+		specVin = p?.vin ?? '';
+		specYear = p?.year != null ? String(p.year) : '';
+		specMake = p?.make ?? '';
+		specModel = p?.model ?? '';
+		specTrim = p?.trim ?? '';
+		specMileage = p?.mileage != null ? String(p.mileage) : '';
+		specCondition = p?.condition || 'good';
+		specAutoValuate = p?.auto_valuate ?? true;
+		specNotes = p?.notes ?? acc.notes ?? '';
 	}
 
 	async function saveEditAccount(e: SubmitEvent) {
@@ -736,6 +761,34 @@
 				method: 'PATCH',
 				body: JSON.stringify(payload)
 			});
+
+			if (isEditPhysical) {
+				const profilePayload: Record<string, unknown> = {
+					asset_class: specClass,
+					condition: specCondition,
+					auto_valuate: specAutoValuate,
+					notes: (specNotes || editNotes).trim()
+				};
+				if (specClass === 'real_estate') {
+					profilePayload.address = specAddress.trim();
+					profilePayload.zip_code = specZip.trim();
+					profilePayload.bedrooms = specBeds ? Number(specBeds) : null;
+					profilePayload.bathrooms = specBaths ? Number(specBaths) : null;
+					profilePayload.sqft = specSqft ? Number(specSqft) : null;
+				} else {
+					profilePayload.vin = specVin.trim().toUpperCase();
+					profilePayload.year = specYear ? Number(specYear) : null;
+					profilePayload.make = specMake.trim();
+					profilePayload.model = specModel.trim();
+					profilePayload.trim = specTrim.trim();
+					profilePayload.mileage = specMileage ? Number(specMileage) : null;
+				}
+				await apiFetch(`/api/wealth/assets/${editModalAcc.id}/profile`, {
+					method: 'PUT',
+					body: JSON.stringify(profilePayload)
+				});
+			}
+
 			appState.notify(`Saved "${editName.trim()}"`);
 			editModalAcc = null;
 			await loadAllWealth(true);
@@ -1508,7 +1561,7 @@
 									{#if prof?.address}
 										<span>{prof.address}{prof.zip_code ? `, ${prof.zip_code}` : ''}</span>
 									{:else}
-										<span class="dim">No address configured yet — click Edit Specs &amp; VIN</span>
+										<span class="dim">No address configured yet — click Edit Asset</span>
 									{/if}
 									{#if prof?.bedrooms || prof?.bathrooms || prof?.sqft}
 										<span class="muted num">
@@ -1539,7 +1592,7 @@
 											{/if}
 										</div>
 									{:else}
-										<span class="dim">No vehicle specs yet — click Edit Specs &amp; VIN to decode VIN</span>
+										<span class="dim">No vehicle specs yet — click Edit Asset to add or decode VIN</span>
 									{/if}
 									{#if prof?.vin}
 										<div class="dim mono" style="font-size: 11.5px;">VIN: {prof.vin}</div>
@@ -1605,8 +1658,8 @@
 
 						<!-- Card Actions -->
 						<div class="row" style="gap: 6px; margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border);">
-							<button type="button" class="btn btn-xs" onclick={() => openSpecsModal(acc)}>
-								Edit Specs &amp; VIN
+							<button type="button" class="btn btn-xs" onclick={() => openEditAccount(acc)}>
+								Edit Asset
 							</button>
 							<button
 								type="button"
@@ -1615,12 +1668,6 @@
 								onclick={() => valuateAsset(acc)}
 							>
 								{valuatingId === acc.id ? 'Estimating…' : 'Estimate Value (AI)'}
-							</button>
-							<button type="button" class="btn btn-ghost btn-xs" onclick={() => startEditBalance(acc)}>
-								Balance
-							</button>
-							<button type="button" class="btn btn-ghost btn-xs" onclick={() => openEditAccount(acc)}>
-								Rename
 							</button>
 							<button
 								type="button"
@@ -2723,12 +2770,12 @@
 	</div>
 {/if}
 
-<!-- Rename / Edit Account Modal -->
+<!-- Unified Edit Asset / Account Modal -->
 {#if editModalAcc}
-	<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit Account">
-		<form class="modal" onsubmit={saveEditAccount}>
+	<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit Asset or Account">
+		<form class="modal modal-lg" onsubmit={saveEditAccount}>
 			<div class="modal-header">
-				<h3 class="modal-title">Rename &amp; Edit Account</h3>
+				<h3 class="modal-title">{isEditPhysical ? 'Edit Asset' : 'Rename & Edit Account'}</h3>
 				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (editModalAcc = null)}>✕</button>
 			</div>
 
@@ -2739,7 +2786,14 @@
 				</div>
 				<div class="field">
 					<label for="e-type">Account / Asset Type</label>
-					<select id="e-type" bind:value={editType}>
+					<select
+						id="e-type"
+						bind:value={editType}
+						onchange={() => {
+							if (editType === 'real_estate') specClass = 'real_estate';
+							else if (editType === 'vehicle' && specClass === 'real_estate') specClass = 'vehicle';
+						}}
+					>
 						<option value="checking">Checking</option>
 						<option value="savings">Savings</option>
 						<option value="credit_card">Credit Card</option>
@@ -2761,10 +2815,107 @@
 			</div>
 
 			{#if isEditPhysical}
-				<div class="field">
-					<label for="e-bal">Estimated Market Value</label>
-					<MoneyInput id="e-bal" mode="currency" decimals={0} bind:value={editBal} />
+				<div class="form-row-3">
+					<div class="field">
+						<label for="e-bal">Estimated Market Value</label>
+						<MoneyInput id="e-bal" mode="currency" decimals={0} bind:value={editBal} />
+					</div>
+					<div class="field">
+						<label for="sp-cls">Asset Class</label>
+						<select id="sp-cls" bind:value={specClass}>
+							<option value="real_estate">Real Estate / Home</option>
+							<option value="vehicle">Vehicle (Car / Truck / SUV)</option>
+							<option value="rv_trailer">RV / Travel Trailer</option>
+							<option value="other">Other Physical Asset</option>
+						</select>
+					</div>
+					<div class="field">
+						<label for="sp-cond">Condition</label>
+						<select id="sp-cond" bind:value={specCondition}>
+							<option value="excellent">Excellent</option>
+							<option value="good">Good</option>
+							<option value="fair">Fair</option>
+							<option value="rough">Needs Work</option>
+						</select>
+					</div>
 				</div>
+
+				{#if specClass === 'real_estate'}
+					<div class="form-row">
+						<div class="field">
+							<label for="sp-addr">Property Address</label>
+							<input id="sp-addr" type="text" placeholder="123 Main St, Boise, ID" bind:value={specAddress} />
+						</div>
+						<div class="field">
+							<label for="sp-zip">ZIP Code</label>
+							<input id="sp-zip" type="text" placeholder="83702" bind:value={specZip} />
+						</div>
+					</div>
+					<div class="form-row-3">
+						<div class="field">
+							<label for="sp-bed">Bedrooms</label>
+							<input id="sp-bed" type="number" min="0" bind:value={specBeds} />
+						</div>
+						<div class="field">
+							<label for="sp-bath">Bathrooms</label>
+							<input id="sp-bath" type="number" step="0.5" min="0" bind:value={specBaths} />
+						</div>
+						<div class="field">
+							<label for="sp-sqft">Square Feet</label>
+							<input id="sp-sqft" type="number" min="0" bind:value={specSqft} />
+						</div>
+					</div>
+				{:else}
+					<div class="field">
+						<label for="sp-vin">VIN (11–17 chars)</label>
+						<div class="row" style="flex-wrap: nowrap;">
+							<input
+								id="sp-vin"
+								type="text"
+								class="mono"
+								placeholder="e.g. 1FTFW1E84NFA00001"
+								bind:value={specVin}
+							/>
+							<button
+								type="button"
+								class="btn btn-primary btn-sm"
+								disabled={decodingVin || specVin.trim().length < 11}
+								onclick={decodeSpecsVin}
+							>
+								{decodingVin ? 'Decoding…' : 'Decode VIN (Free NHTSA)'}
+							</button>
+						</div>
+					</div>
+					<div class="form-row-3">
+						<div class="field">
+							<label for="sp-yr">Year</label>
+							<input id="sp-yr" type="number" min="1950" max="2035" bind:value={specYear} />
+						</div>
+						<div class="field">
+							<label for="sp-mk">Make</label>
+							<input id="sp-mk" type="text" bind:value={specMake} />
+						</div>
+						<div class="field">
+							<label for="sp-md">Model</label>
+							<input id="sp-md" type="text" bind:value={specModel} />
+						</div>
+					</div>
+					<div class="form-row">
+						<div class="field">
+							<label for="sp-tr">Trim / Package</label>
+							<input id="sp-tr" type="text" bind:value={specTrim} />
+						</div>
+						<div class="field">
+							<label for="sp-mi">Odometer / Mileage</label>
+							<input id="sp-mi" type="number" min="0" bind:value={specMileage} />
+						</div>
+					</div>
+				{/if}
+
+				<label class="checkbox-row">
+					<input type="checkbox" bind:checked={specAutoValuate} />
+					<span>Include in monthly automatic AI market valuations</span>
+				</label>
 			{:else}
 				<div class="form-row-3">
 					<div class="field">
@@ -2783,7 +2934,7 @@
 			{/if}
 
 			<div class="field">
-				<label for="e-notes">Notes</label>
+				<label for="e-notes">Notes (Upgrades, Solar, Roof, Hitch, etc.)</label>
 				<input id="e-notes" type="text" bind:value={editNotes} />
 			</div>
 
@@ -2807,128 +2958,6 @@
 						{savingEdit ? 'Saving…' : 'Save Changes'}
 					</button>
 				</div>
-			</div>
-		</form>
-	</div>
-{/if}
-
-<!-- Edit Physical Asset Specs & VIN Modal -->
-{#if specsModalAcc}
-	<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit Asset Specs and VIN">
-		<form class="modal" onsubmit={saveAssetSpecs}>
-			<div class="modal-header">
-				<h3 class="modal-title">Edit Specs &amp; VIN — {specsModalAcc.name}</h3>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (specsModalAcc = null)}>✕</button>
-			</div>
-
-			<div class="form-row">
-				<div class="field">
-					<label for="sp-cls">Asset Class</label>
-					<select id="sp-cls" bind:value={specClass}>
-						<option value="real_estate">Real Estate / Home</option>
-						<option value="vehicle">Vehicle (Car / Truck / SUV)</option>
-						<option value="rv_trailer">RV / Travel Trailer</option>
-						<option value="other">Other Physical Asset</option>
-					</select>
-				</div>
-				<div class="field">
-					<label for="sp-cond">Condition</label>
-					<select id="sp-cond" bind:value={specCondition}>
-						<option value="excellent">Excellent</option>
-						<option value="good">Good</option>
-						<option value="fair">Fair</option>
-						<option value="rough">Needs Work</option>
-					</select>
-				</div>
-			</div>
-
-			{#if specClass === 'real_estate'}
-				<div class="form-row">
-					<div class="field">
-						<label for="sp-addr">Property Address</label>
-						<input id="sp-addr" type="text" placeholder="123 Main St, Boise, ID" bind:value={specAddress} />
-					</div>
-					<div class="field">
-						<label for="sp-zip">ZIP Code</label>
-						<input id="sp-zip" type="text" placeholder="83702" bind:value={specZip} />
-					</div>
-				</div>
-				<div class="form-row-3">
-					<div class="field">
-						<label for="sp-bed">Bedrooms</label>
-						<input id="sp-bed" type="number" min="0" bind:value={specBeds} />
-					</div>
-					<div class="field">
-						<label for="sp-bath">Bathrooms</label>
-						<input id="sp-bath" type="number" step="0.5" min="0" bind:value={specBaths} />
-					</div>
-					<div class="field">
-						<label for="sp-sqft">Square Feet</label>
-						<input id="sp-sqft" type="number" min="0" bind:value={specSqft} />
-					</div>
-				</div>
-			{:else}
-				<div class="field">
-					<label for="sp-vin">VIN (11–17 chars)</label>
-					<div class="row" style="flex-wrap: nowrap;">
-						<input
-							id="sp-vin"
-							type="text"
-							class="mono"
-							placeholder="e.g. 1FTFW1E84NFA00001"
-							bind:value={specVin}
-						/>
-						<button
-							type="button"
-							class="btn btn-primary btn-sm"
-							disabled={decodingVin || specVin.trim().length < 11}
-							onclick={decodeSpecsVin}
-						>
-							{decodingVin ? 'Decoding…' : 'Decode VIN (Free NHTSA)'}
-						</button>
-					</div>
-				</div>
-				<div class="form-row-3">
-					<div class="field">
-						<label for="sp-yr">Year</label>
-						<input id="sp-yr" type="number" min="1950" max="2035" bind:value={specYear} />
-					</div>
-					<div class="field">
-						<label for="sp-mk">Make</label>
-						<input id="sp-mk" type="text" bind:value={specMake} />
-					</div>
-					<div class="field">
-						<label for="sp-md">Model</label>
-						<input id="sp-md" type="text" bind:value={specModel} />
-					</div>
-				</div>
-				<div class="form-row">
-					<div class="field">
-						<label for="sp-tr">Trim / Package</label>
-						<input id="sp-tr" type="text" bind:value={specTrim} />
-					</div>
-					<div class="field">
-						<label for="sp-mi">Odometer / Mileage</label>
-						<input id="sp-mi" type="number" min="0" bind:value={specMileage} />
-					</div>
-				</div>
-			{/if}
-
-			<div class="field">
-				<label for="sp-notes">Valuation Notes (Upgrades, Solar, Roof, Hitch, etc.)</label>
-				<input id="sp-notes" type="text" bind:value={specNotes} />
-			</div>
-
-			<label class="checkbox-row">
-				<input type="checkbox" bind:checked={specAutoValuate} />
-				<span>Include in monthly automatic AI market valuations</span>
-			</label>
-
-			<div class="modal-footer">
-				<button type="button" class="btn" onclick={() => (specsModalAcc = null)}>Cancel</button>
-				<button type="submit" class="btn btn-primary" disabled={savingSpecs}>
-					{savingSpecs ? 'Saving…' : 'Save Specs'}
-				</button>
 			</div>
 		</form>
 	</div>

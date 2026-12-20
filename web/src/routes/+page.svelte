@@ -15,6 +15,23 @@
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
 
+	type DashboardTransaction = Transaction & {
+		account_type?: string;
+		is_cashflow_account?: boolean;
+		is_reimbursement?: boolean;
+	};
+
+	interface ReimbursementSummary {
+		outflow: number;
+		inflow: number;
+		net_pending: number;
+	}
+
+	type DashboardSummaryExt = Omit<DashboardSummary, 'recent_transactions'> & {
+		reimbursement_summary?: ReimbursementSummary;
+		recent_transactions: DashboardTransaction[];
+	};
+
 	interface MonthBudgetSnapshot {
 		exists: boolean;
 		month: string;
@@ -37,14 +54,14 @@
 	}
 
 	let activeTab = $state<'overview' | 'analytics'>('overview');
-	let summary = $state<DashboardSummary | null>(null);
+	let summary = $state<DashboardSummaryExt | null>(null);
 	let monthBudget = $state<MonthBudgetSnapshot | null>(null);
 	let loading = $state(true);
 	let errorMsg = $state('');
 
 	// Category drill-down state (Overview tab)
 	let expandedCategoryId = $state<number | null>(null);
-	let drillTransactions = $state<Transaction[]>([]);
+	let drillTransactions = $state<DashboardTransaction[]>([]);
 	let drillCategories = $state<Category[]>([]);
 	let drillLoading = $state(false);
 	let drillError = $state('');
@@ -55,7 +72,7 @@
 		errorMsg = '';
 		try {
 			const [dashRes, budgetRes] = await Promise.all([
-				apiFetch<DashboardSummary>(`/api/dashboard/summary?month=${encodeURIComponent(month)}`),
+				apiFetch<DashboardSummaryExt>(`/api/dashboard/summary?month=${encodeURIComponent(month)}`),
 				apiFetch<MonthBudgetSnapshot>(`/api/budget/month?month=${encodeURIComponent(month)}`).catch(
 					() => null
 				)
@@ -435,6 +452,19 @@
 				<span>Spent MTD {fmtMoney(summary.cashflow.actual_spending)}</span>
 				<span>Inflow {fmtMoney(summary.cashflow.actual_inflow)}</span>
 			</div>
+			{#if (summary.reimbursement_summary?.net_pending ?? 0) > 0}
+				<div class="kpi-meta num" style="margin-top: 2px;">
+					<span style="color: var(--sky); font-weight: 600;">
+						Pending Employer Reimb: {fmtMoney(summary.reimbursement_summary?.net_pending ?? 0)}
+					</span>
+					<a
+						href="/ledger?month={encodeURIComponent(appState.month)}"
+						style="color: var(--sky); font-weight: 600;"
+					>
+						Ledger →
+					</a>
+				</div>
+			{/if}
 		</div>
 	</section>
 
@@ -676,6 +706,7 @@
 						</thead>
 						<tbody>
 							{#each summary.recent_transactions as tx (tx.id)}
+								{@const isNonCashflow = tx.is_cashflow_account === false}
 								<tr>
 									<td class="muted num" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 									<td>
@@ -685,6 +716,12 @@
 												<span class="dim" style="font-size: 11.5px;">
 													{tx.account_name || tx.account_code}
 												</span>
+											{/if}
+											{#if isNonCashflow}
+												<span class="badge">Non-Cashflow</span>
+											{/if}
+											{#if tx.is_reimbursement}
+												<span class="badge badge-sky">Reimbursable</span>
 											{/if}
 											{#if tx.is_transfer}
 												<span class="badge">Transfer</span>
@@ -713,8 +750,9 @@
 									</td>
 									<td
 										class="right num"
-										class:pos={tx.amount > 0}
-										class:neg={tx.amount < 0}
+										class:dim={isNonCashflow}
+										class:pos={!isNonCashflow && tx.amount > 0}
+										class:neg={!isNonCashflow && tx.amount < 0}
 										style="font-weight: 600; white-space: nowrap;"
 									>
 										{fmtSignedMoney(tx.amount)}

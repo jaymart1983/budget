@@ -13,6 +13,7 @@ from budget.api import next_month_start, parse_month, serialize_row, serialize_r
 from budget.auth.deps import get_db, require_user
 from budget.auth.sessions import UserContext
 from budget.db import DatabasePools
+from budget.services.calculators import q2, to_decimal
 from budget.services.importers import (
     import_family_budget_xlsx_to_db,
     import_transactions_to_db,
@@ -32,6 +33,7 @@ class TransactionCreate(BaseModel):
     description: str = ""
     category_id: int | None = None
     is_transfer: bool = False
+    is_reimbursement: bool | None = None
     notes: str = ""
     tags: list[str] = Field(default_factory=list)
 
@@ -41,6 +43,7 @@ class TransactionUpdate(BaseModel):
     description: str | None = None
     category_id: int | None = None
     is_transfer: bool | None = None
+    is_reimbursement: bool | None = None
     notes: str | None = None
     tags: list[str] | None = None
 
@@ -87,8 +90,13 @@ async def list_transactions(
     uncategorized: bool = Query(default=False),
     exclude_transfers: bool = Query(default=False),
     month: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    min_amount: Decimal | None = Query(default=None),
+    max_amount: Decimal | None = Query(default=None),
+    cashflow_only: bool = Query(default=False),
     include_hidden: bool = Query(default=False),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     _user: UserContext = Depends(require_user),
     db: DatabasePools = Depends(get_db),
@@ -116,6 +124,20 @@ async def list_transactions(
         me = next_month_start(ms)
         where.append("t.posted_date >= %s AND t.posted_date < %s")
         params.extend([ms, me])
+    if date_from is not None:
+        where.append("t.posted_date >= %s")
+        params.append(date_from)
+    if date_to is not None:
+        where.append("t.posted_date <= %s")
+        params.append(date_to)
+    if min_amount is not None:
+        where.append("ABS(t.amount) >= %s")
+        params.append(abs(min_amount))
+    if max_amount is not None:
+        where.append("ABS(t.amount) <= %s")
+        params.append(abs(max_amount))
+    if cashflow_only:
+        where.append("a.account_type IN ('checking', 'savings', 'cash', 'credit_card')")
 
     where_sql = " AND ".join(where)
 
@@ -132,6 +154,9 @@ async def list_transactions(
                 SELECT
                     t.*,
                     a.code AS account_code, a.name AS account_name, a.account_type,
+                    (a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
+                    (t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement_effective,
+                    COALESCE(c.kind, 'expense') AS category_kind,
                     COALESCE(c.name, 'Uncategorized') AS category_name,
                     COALESCE(c.color, '#94a3b8') AS category_color,
                     (SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id
@@ -145,6 +170,31 @@ async def list_transactions(
                 [*params, limit, offset],
             )
             txs = serialize_rows(await cur.fetchall())
+            for tx in txs:
+                tx["is_reimbursement"] = bool(tx.get("is_reimbursement_effective"))
+                tx["is_cashflow_account"] = bool(tx.get("is_cashflow_account"))
+
+            await cur.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS outflow,
+                    COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflow
+                FROM fin.transactions t
+                JOIN fin.accounts a ON a.id = t.account_id
+                LEFT JOIN fin.categories c ON c.id = t.category_id
+                WHERE {where_sql}
+                  AND (t.is_reimbursement = TRUE OR COALESCE(c.kind, '') = 'reimbursement')
+                """,  # noqa: S608
+                params,
+            )
+            reimb_row = await cur.fetchone() or {"outflow": 0, "inflow": 0}
+            reimb_outflow = q2(to_decimal(reimb_row["outflow"]))
+            reimb_inflow = q2(to_decimal(reimb_row["inflow"]))
+            reimbursement_summary = {
+                "outflow": float(reimb_outflow),
+                "inflow": float(reimb_inflow),
+                "net_pending": float(q2(reimb_outflow - reimb_inflow)),
+            }
 
             await cur.execute("SELECT * FROM fin.categories WHERE is_active = TRUE ORDER BY sort_order, name")
             categories = serialize_rows(await cur.fetchall())
@@ -164,6 +214,7 @@ async def list_transactions(
         "items": txs,
         "transactions": txs,
         "total": total,
+        "reimbursement_summary": reimbursement_summary,
         "categories": categories,
         "rules": rules,
     }
@@ -209,13 +260,37 @@ async def create_transaction(
 ) -> dict[str, Any]:
     async with db.connection() as conn:
         async with conn.cursor() as cur:
+            cat_id = body.category_id
+            is_reimb = body.is_reimbursement
+
+            if cat_id is not None:
+                await cur.execute("SELECT kind FROM fin.categories WHERE id = %s", (cat_id,))
+                cat_row = await cur.fetchone()
+                if cat_row and cat_row["kind"] == "reimbursement" and is_reimb is None:
+                    is_reimb = True
+
+            if is_reimb is True and cat_id is None:
+                await cur.execute(
+                    """
+                    SELECT id FROM fin.categories
+                    WHERE name = 'Employer Reimbursement' AND is_active = TRUE
+                    LIMIT 1
+                    """
+                )
+                reimb_cat = await cur.fetchone()
+                if reimb_cat:
+                    cat_id = int(reimb_cat["id"])
+
+            effective_reimb = bool(is_reimb) if is_reimb is not None else False
+
             await cur.execute(
                 """
                 INSERT INTO fin.transactions (
                     account_id, posted_date, transacted_date, amount,
-                    merchant_name, description, category_id, is_transfer, notes, tags, source
+                    merchant_name, description, category_id, is_transfer, is_reimbursement,
+                    notes, tags, source
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'manual')
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'manual')
                 RETURNING *
                 """,
                 (
@@ -225,14 +300,15 @@ async def create_transaction(
                     body.amount,
                     body.merchant_name.strip(),
                     body.description.strip(),
-                    body.category_id,
+                    cat_id,
                     body.is_transfer,
+                    effective_reimb,
                     body.notes.strip(),
                     body.tags,
                 ),
             )
             tx = await cur.fetchone()
-            if body.category_id is None:
+            if cat_id is None:
                 await apply_categorization_rules(conn, [int(tx["id"])])
         await conn.commit()
     return {"transaction": serialize_row(tx)}
@@ -246,20 +322,70 @@ async def update_transaction(
     db: DatabasePools = Depends(get_db),
 ) -> dict[str, Any]:
     updates = body.model_dump(exclude_none=True)
+    if "category_id" in body.model_fields_set and body.category_id is None:
+        updates["category_id"] = None
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
-    clauses = [f"{col} = %s" for col in updates]
-    clauses.append("updated_at = NOW()")
-    vals = list(updates.values()) + [tx_id]
+
     async with db.connection() as conn:
         async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT t.id, t.category_id, t.is_reimbursement,
+                       c.name AS category_name, c.kind AS category_kind
+                FROM fin.transactions t
+                LEFT JOIN fin.categories c ON c.id = t.category_id
+                WHERE t.id = %s
+                """,
+                (tx_id,),
+            )
+            existing = await cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Transaction not found")
+
+            cat_explicitly_set = "category_id" in updates
+            reimb_explicitly_set = "is_reimbursement" in updates
+
+            if cat_explicitly_set and updates["category_id"] is not None:
+                await cur.execute(
+                    "SELECT kind FROM fin.categories WHERE id = %s",
+                    (updates["category_id"],),
+                )
+                new_cat = await cur.fetchone()
+                if new_cat and new_cat["kind"] == "reimbursement":
+                    if not reimb_explicitly_set:
+                        updates["is_reimbursement"] = True
+                elif existing["category_kind"] == "reimbursement" and not reimb_explicitly_set:
+                    updates["is_reimbursement"] = False
+
+            if reimb_explicitly_set:
+                if updates["is_reimbursement"] is True and not cat_explicitly_set:
+                    if existing["category_id"] is None:
+                        await cur.execute(
+                            """
+                            SELECT id FROM fin.categories
+                            WHERE name = 'Employer Reimbursement' AND is_active = TRUE
+                            LIMIT 1
+                            """
+                        )
+                        reimb_cat = await cur.fetchone()
+                        if reimb_cat:
+                            updates["category_id"] = int(reimb_cat["id"])
+                elif updates["is_reimbursement"] is False and not cat_explicitly_set:
+                    if (
+                        existing["category_name"] == "Employer Reimbursement"
+                        or existing["category_kind"] == "reimbursement"
+                    ):
+                        updates["category_id"] = None
+
+            clauses = [f"{col} = %s" for col in updates]
+            clauses.append("updated_at = NOW()")
+            vals = list(updates.values()) + [tx_id]
             await cur.execute(
                 f"UPDATE fin.transactions SET {', '.join(clauses)} WHERE id = %s RETURNING *",  # noqa: S608
                 vals,
             )
             tx = await cur.fetchone()
-            if not tx:
-                raise HTTPException(status_code=404, detail="Transaction not found")
         await conn.commit()
     return {"transaction": serialize_row(tx)}
 

@@ -103,8 +103,8 @@
 		display: flex;
 		align-items: center;
 		width: 100%;
-		background: var(--surface-2);
-		border: 1px solid var(--border);
+		background: var(--input-bg);
+		border: 1px solid var(--border-strong);
 		border-radius: 9px;
 		overflow: hidden;
 		transition: border-color 0.14s ease, box-shadow 0.14s ease;

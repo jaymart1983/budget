@@ -83,8 +83,21 @@ class MonthlyBudgetLinePatch(BaseModel):
 
 
 class LinkTransactionRequest(BaseModel):
-    transaction_id: int
+    transaction_id: int | None = None
+    transaction_ids: list[int] = Field(default_factory=list)
     update_match_pattern: bool = True
+    match_pattern: str | None = None
+    group_all_matches: bool | None = None
+    month: str | None = None
+    replace_existing: bool = False
+
+
+class LineLinkTransactionsRequest(BaseModel):
+    transaction_ids: list[int] = Field(default_factory=list)
+    replace_existing: bool = False
+    update_bill_pattern: bool = False
+    match_pattern: str | None = None
+    group_all_matches: bool | None = None
 
 
 class AlternateBudgetCreate(BaseModel):
@@ -396,6 +409,7 @@ async def _clone_main_budget_to_month(cur: Any, month_start: date) -> tuple[dict
                 price_changed, previous_amount, sort_order, notes
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (
                 mb_id,
@@ -418,9 +432,98 @@ async def _clone_main_budget_to_month(cur: Any, month_start: date) -> tuple[dict
                 notes,
             ),
         )
+        line_row = await cur.fetchone()
+        if line_row and matched_tx_id is not None:
+            await cur.execute(
+                """
+                INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                VALUES (%s, %s)
+                ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                """,
+                (int(line_row["id"]), int(matched_tx_id)),
+            )
         inserted += 1
 
     return mb, True, inserted
+
+
+async def _fetch_line_linked_transactions(cur: Any, line_id: int) -> list[dict[str, Any]]:
+    await cur.execute(
+        """
+        SELECT
+            t.id, t.posted_date, t.merchant_name, t.description, t.amount,
+            a.code AS account_code, a.name AS account_name
+        FROM fin.monthly_line_transactions mlt
+        JOIN fin.transactions t ON t.id = mlt.transaction_id
+        JOIN fin.accounts a ON a.id = t.account_id
+        WHERE mlt.monthly_budget_line_id = %s
+        ORDER BY t.posted_date DESC, t.id DESC
+        """,
+        (line_id,),
+    )
+    return await cur.fetchall()
+
+
+async def _recalculate_line_from_links(
+    cur: Any,
+    line_id: int,
+    budget_month: date,
+) -> tuple[dict[str, Any], list[dict[str, Any]], Decimal | None, date | None, int | None, bool]:
+    linked_txs = await _fetch_line_linked_transactions(cur, line_id)
+    if linked_txs:
+        actual: Decimal | None = q2(sum((abs(to_decimal(t["amount"])) for t in linked_txs), ZERO))
+        paid_date: date | None = max(t["posted_date"] for t in linked_txs)
+        latest_tx_id: int | None = int(linked_txs[0]["id"])
+        is_paid = True
+    else:
+        actual = None
+        paid_date = None
+        latest_tx_id = None
+        is_paid = False
+
+    await cur.execute(
+        """
+        UPDATE fin.monthly_budget_lines
+        SET is_paid = %s,
+            actual_amount = %s,
+            paid_date = %s,
+            matched_transaction_id = %s,
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING *
+        """,
+        (is_paid, actual, paid_date, latest_tx_id, line_id),
+    )
+    updated_line = await cur.fetchone()
+
+    if updated_line and updated_line["recurring_bill_id"] is not None:
+        await cur.execute(
+            """
+            INSERT INTO fin.recurring_bill_occurrences (
+                recurring_bill_id, budget_month, expected_amount,
+                actual_amount, is_paid, paid_date, matched_transaction_id, notes
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (recurring_bill_id, budget_month) DO UPDATE SET
+                actual_amount = EXCLUDED.actual_amount,
+                is_paid = EXCLUDED.is_paid,
+                paid_date = EXCLUDED.paid_date,
+                matched_transaction_id = EXCLUDED.matched_transaction_id,
+                updated_at = NOW()
+            """,
+            (
+                int(updated_line["recurring_bill_id"]),
+                budget_month,
+                updated_line["expected_amount"],
+                actual,
+                is_paid,
+                paid_date,
+                latest_tx_id,
+                str(updated_line["notes"] or ""),
+            ),
+        )
+
+    return updated_line, linked_txs, actual, paid_date, latest_tx_id, is_paid
 
 
 async def _fetch_available_months(cur: Any) -> list[str]:
@@ -648,7 +751,8 @@ async def get_budget_month(
                     c.color AS category_color,
                     rb.is_autopay,
                     rb.is_variable,
-                    rb.match_pattern
+                    rb.match_pattern,
+                    COALESCE(rb.group_all_matches, FALSE) AS group_all_matches
                 FROM fin.monthly_budget_lines l
                 LEFT JOIN fin.accounts a ON a.id = l.account_id
                 LEFT JOIN fin.categories c ON c.id = l.category_id
@@ -664,28 +768,105 @@ async def get_budget_month(
             await cur.execute("SELECT id, name FROM fin.categories WHERE is_active = TRUE")
             cat_by_lower_name = {str(r["name"]).lower(): int(r["id"]) for r in await cur.fetchall()}
 
-            # Load all non-transfer outgoing transactions for this month
+            # Load all non-transfer, non-reimbursement cashflow outgoing transactions for this month
             await cur.execute(
                 """
                 SELECT
                     t.id, t.account_id, t.posted_date, t.amount, t.merchant_name,
                     t.description, t.category_id, t.is_pending, t.notes,
-                    a.name AS account_name, a.code AS account_code,
+                    a.name AS account_name, a.code AS account_code, a.account_type,
                     COALESCE(c.name, 'Uncategorized') AS category_name,
                     COALESCE(c.color, '#94a3b8') AS category_color
                 FROM fin.transactions t
                 JOIN fin.accounts a ON a.id = t.account_id
                 LEFT JOIN fin.categories c ON c.id = t.category_id
                 WHERE a.is_active = TRUE
+                  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
                   AND t.posted_date >= %s
                   AND t.posted_date < %s
                   AND t.amount < 0
                   AND t.is_transfer = FALSE
+                  AND t.is_reimbursement = FALSE
+                  AND COALESCE(c.kind, '') <> 'reimbursement'
                 ORDER BY t.posted_date DESC, t.id DESC
                 """,
                 (month_start, month_end),
             )
             month_expenses = await cur.fetchall()
+
+            # Load multi-transaction links for this month's lines
+            await cur.execute(
+                """
+                SELECT
+                    mlt.monthly_budget_line_id,
+                    t.id, t.posted_date, t.merchant_name, t.description, t.amount,
+                    a.code AS account_code, a.name AS account_name
+                FROM fin.monthly_line_transactions mlt
+                JOIN fin.monthly_budget_lines l ON l.id = mlt.monthly_budget_line_id
+                JOIN fin.transactions t ON t.id = mlt.transaction_id
+                JOIN fin.accounts a ON a.id = t.account_id
+                WHERE l.monthly_budget_id = %s
+                ORDER BY t.posted_date DESC, t.id DESC
+                """,
+                (mb_id,),
+            )
+            mlt_rows = await cur.fetchall()
+
+            linked_by_line: dict[int, list[dict[str, Any]]] = {}
+            linked_tx_ids_by_line: dict[int, set[int]] = {}
+            matched_tx_ids: set[int] = set()
+            for r in mlt_rows:
+                lid = int(r["monthly_budget_line_id"])
+                tid = int(r["id"])
+                tx_obj = serialize_row(
+                    {
+                        "id": tid,
+                        "posted_date": r["posted_date"],
+                        "merchant_name": r["merchant_name"],
+                        "description": r["description"],
+                        "amount": r["amount"],
+                        "account_code": r["account_code"],
+                        "account_name": r["account_name"],
+                    }
+                )
+                if tx_obj is not None:
+                    linked_by_line.setdefault(lid, []).append(tx_obj)
+                    linked_tx_ids_by_line.setdefault(lid, set()).add(tid)
+                    matched_tx_ids.add(tid)
+
+            # Fallback for legacy single matched_transaction_id not yet in fin.monthly_line_transactions
+            fallback_pairs: list[tuple[int, int]] = []
+            for line in lines:
+                lid = int(line["id"])
+                mtx = line["matched_transaction_id"]
+                if mtx is not None:
+                    mtx_int = int(mtx)
+                    matched_tx_ids.add(mtx_int)
+                    if mtx_int not in linked_tx_ids_by_line.get(lid, set()):
+                        fallback_pairs.append((lid, mtx_int))
+
+            if fallback_pairs:
+                fallback_ids = sorted({tid for _, tid in fallback_pairs})
+                await cur.execute(
+                    """
+                    SELECT
+                        t.id, t.posted_date, t.merchant_name, t.description, t.amount,
+                        a.code AS account_code, a.name AS account_name
+                    FROM fin.transactions t
+                    JOIN fin.accounts a ON a.id = t.account_id
+                    WHERE t.id = ANY(%s)
+                    """,
+                    (fallback_ids,),
+                )
+                fb_by_id: dict[int, dict[str, Any]] = {}
+                for r in await cur.fetchall():
+                    serialized = serialize_row(r)
+                    if serialized is not None:
+                        fb_by_id[int(r["id"])] = serialized
+                for lid, tid in fallback_pairs:
+                    if tid in fb_by_id:
+                        linked_by_line.setdefault(lid, []).append(fb_by_id[tid])
+                        linked_tx_ids_by_line.setdefault(lid, set()).add(tid)
 
             # Also collect occurrence-matched transaction IDs for discretionary exclusion
             await cur.execute(
@@ -696,10 +877,8 @@ async def get_budget_month(
                 """,
                 (month_start,),
             )
-            matched_tx_ids: set[int] = {int(r["matched_transaction_id"]) for r in await cur.fetchall()}
-            for line in lines:
-                if line["matched_transaction_id"] is not None:
-                    matched_tx_ids.add(int(line["matched_transaction_id"]))
+            for r in await cur.fetchall():
+                matched_tx_ids.add(int(r["matched_transaction_id"]))
 
             # Partition lines
             recurring_bills: list[dict[str, Any]] = []
@@ -718,6 +897,11 @@ async def get_budget_month(
 
             for line in lines:
                 item = serialize_row(line) or {}
+                lid = int(line["id"])
+                line_links = linked_by_line.get(lid, [])
+                item["linked_transactions"] = line_links
+                item["linked_count"] = len(line_links)
+                item["group_all_matches"] = bool(line.get("group_all_matches"))
                 kind = str(line["item_kind"])
                 expected = q2(to_decimal(line["expected_amount"]))
 
@@ -1089,6 +1273,194 @@ async def delete_monthly_budget_line(
     return {"ok": True}
 
 
+@router.post("/month/lines/{line_id}/transactions")
+async def link_monthly_line_transactions(
+    line_id: int,
+    body: LineLinkTransactionsRequest,
+    _user: UserContext = Depends(require_user),
+    db: DatabasePools = Depends(get_db),
+) -> dict[str, Any]:
+    selected_ids: list[int] = []
+    seen: set[int] = set()
+    for tid in body.transaction_ids:
+        itid = int(tid)
+        if itid not in seen:
+            selected_ids.append(itid)
+            seen.add(itid)
+
+    if not selected_ids and not body.replace_existing:
+        raise HTTPException(status_code=400, detail="At least one transaction_id is required")
+
+    async with db.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT l.*, mb.budget_month
+                FROM fin.monthly_budget_lines l
+                JOIN fin.monthly_budgets mb ON mb.id = l.monthly_budget_id
+                WHERE l.id = %s
+                """,
+                (line_id,),
+            )
+            existing = await cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Monthly budget line not found")
+
+            tx_by_id: dict[int, dict[str, Any]] = {}
+            if selected_ids:
+                await cur.execute(
+                    """
+                    SELECT id, account_id, posted_date, amount, merchant_name, description
+                    FROM fin.transactions
+                    WHERE id = ANY(%s)
+                    """,
+                    (selected_ids,),
+                )
+                for tx_row in await cur.fetchall():
+                    tx_by_id[int(tx_row["id"])] = tx_row
+                if len(tx_by_id) != len(selected_ids):
+                    raise HTTPException(status_code=404, detail="One or more transactions not found")
+
+            if not body.replace_existing and existing["matched_transaction_id"] is not None:
+                await cur.execute(
+                    """
+                    INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                    """,
+                    (line_id, int(existing["matched_transaction_id"])),
+                )
+
+            if body.replace_existing:
+                await cur.execute(
+                    "DELETE FROM fin.monthly_line_transactions WHERE monthly_budget_line_id = %s",
+                    (line_id,),
+                )
+
+            for tid in selected_ids:
+                await cur.execute(
+                    """
+                    INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                    """,
+                    (line_id, tid),
+                )
+
+            updated_line, linked_txs, actual, _, latest_tx_id, is_paid = await _recalculate_line_from_links(
+                cur, line_id, existing["budget_month"]
+            )
+
+            updated_bill = None
+            if existing["recurring_bill_id"] is not None and linked_txs:
+                bill_id = int(existing["recurring_bill_id"])
+                await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (bill_id,))
+                bill = await cur.fetchone()
+                if bill:
+                    new_pattern = str(bill["match_pattern"] or "")
+                    new_group_all = bool(bill.get("group_all_matches"))
+                    first_tx = tx_by_id[selected_ids[0]] if selected_ids else linked_txs[0]
+
+                    if body.match_pattern is not None and body.match_pattern.strip():
+                        new_pattern = body.match_pattern.strip()[:120]
+                    elif body.update_bill_pattern:
+                        cand = str(first_tx["merchant_name"] or first_tx["description"] or "").strip()[:80]
+                        if cand:
+                            new_pattern = cand
+
+                    if body.group_all_matches is not None:
+                        new_group_all = bool(body.group_all_matches)
+                    elif body.update_bill_pattern and len(linked_txs) > 1:
+                        new_group_all = True
+
+                    await cur.execute(
+                        """
+                        UPDATE fin.recurring_bills
+                        SET last_seen_tx_id = %s,
+                            last_seen_at = NOW(),
+                            match_pattern = %s,
+                            group_all_matches = %s,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING *
+                        """,
+                        (latest_tx_id, new_pattern, new_group_all, bill_id),
+                    )
+                    updated_bill = await cur.fetchone()
+        await conn.commit()
+
+    serialized_links = serialize_rows(linked_txs)
+    line_out = serialize_row(updated_line) or {}
+    line_out["linked_transactions"] = serialized_links
+    line_out["linked_count"] = len(serialized_links)
+    return {
+        "ok": True,
+        "line": line_out,
+        "bill": serialize_row(updated_bill),
+        "linked_transactions": serialized_links,
+        "linked_count": len(serialized_links),
+        "actual_amount": float(actual) if actual is not None else None,
+        "is_paid": is_paid,
+    }
+
+
+@router.delete("/month/lines/{line_id}/transactions/{tx_id}")
+async def unlink_monthly_line_transaction(
+    line_id: int,
+    tx_id: int,
+    _user: UserContext = Depends(require_user),
+    db: DatabasePools = Depends(get_db),
+) -> dict[str, Any]:
+    async with db.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT l.*, mb.budget_month
+                FROM fin.monthly_budget_lines l
+                JOIN fin.monthly_budgets mb ON mb.id = l.monthly_budget_id
+                WHERE l.id = %s
+                """,
+                (line_id,),
+            )
+            existing = await cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Monthly budget line not found")
+
+            await cur.execute(
+                """
+                DELETE FROM fin.monthly_line_transactions
+                WHERE monthly_budget_line_id = %s AND transaction_id = %s
+                RETURNING id
+                """,
+                (line_id, tx_id),
+            )
+            deleted = await cur.fetchone()
+            legacy_match = (
+                existing["matched_transaction_id"] is not None
+                and int(existing["matched_transaction_id"]) == tx_id
+            )
+            if not deleted and not legacy_match:
+                raise HTTPException(status_code=404, detail="Linked transaction not found on this line")
+
+            updated_line, linked_txs, actual, _, _, is_paid = await _recalculate_line_from_links(
+                cur, line_id, existing["budget_month"]
+            )
+        await conn.commit()
+
+    serialized_links = serialize_rows(linked_txs)
+    line_out = serialize_row(updated_line) or {}
+    line_out["linked_transactions"] = serialized_links
+    line_out["linked_count"] = len(serialized_links)
+    return {
+        "ok": True,
+        "line": line_out,
+        "linked_transactions": serialized_links,
+        "linked_count": len(serialized_links),
+        "actual_amount": float(actual) if actual is not None else None,
+        "is_paid": is_paid,
+    }
+
+
 @router.patch("/month/{month}")
 async def update_budget_month(
     month: str,
@@ -1195,6 +1567,7 @@ async def get_main_budget(
 
     for rb in rows:
         item = serialize_row(rb) or {}
+        item["group_all_matches"] = bool(rb.get("group_all_matches"))
         cadence = str(rb["cadence"])
         kind = str(rb.get("item_kind") or "bill")
         flex = str(rb.get("cut_flexibility") or "essential")
@@ -1365,6 +1738,21 @@ async def link_bill_transaction(
     _user: UserContext = Depends(require_user),
     db: DatabasePools = Depends(get_db),
 ) -> dict[str, Any]:
+    selected_ids: list[int] = []
+    seen: set[int] = set()
+    if body.transaction_id is not None:
+        itid = int(body.transaction_id)
+        selected_ids.append(itid)
+        seen.add(itid)
+    for tid in body.transaction_ids:
+        itid = int(tid)
+        if itid not in seen:
+            selected_ids.append(itid)
+            seen.add(itid)
+
+    if not selected_ids:
+        raise HTTPException(status_code=400, detail="At least one transaction_id is required")
+
     async with db.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute("SELECT * FROM fin.recurring_bills WHERE id = %s", (bill_id,))
@@ -1376,19 +1764,114 @@ async def link_bill_transaction(
                 """
                 SELECT id, account_id, posted_date, amount, merchant_name, description
                 FROM fin.transactions
-                WHERE id = %s
+                WHERE id = ANY(%s)
                 """,
-                (body.transaction_id,),
+                (selected_ids,),
             )
-            tx = await cur.fetchone()
-            if not tx:
+            tx_by_id = {int(r["id"]): r for r in await cur.fetchall()}
+            if len(tx_by_id) != len(selected_ids):
                 raise HTTPException(status_code=404, detail="Transaction not found")
 
+            first_tx = tx_by_id[selected_ids[0]]
+            target_month = (
+                parse_month(body.month) if body.month else first_tx["posted_date"].replace(day=1)
+            )
+
+            # Ensure monthly budget & monthly budget line exist for the target month
+            mb, _, _ = await _clone_main_budget_to_month(cur, target_month)
+            mb_id = int(mb["id"])
+
+            await cur.execute(
+                """
+                SELECT * FROM fin.monthly_budget_lines
+                WHERE monthly_budget_id = %s AND recurring_bill_id = %s
+                LIMIT 1
+                """,
+                (mb_id, bill_id),
+            )
+            line = await cur.fetchone()
+            if not line:
+                cadence = str(bill["cadence"])
+                raw_kind = str(bill.get("item_kind") or "bill")
+                if cadence == "monthly":
+                    line_kind = raw_kind if raw_kind in VALID_ITEM_KINDS else "bill"
+                    line_expected = q2(to_decimal(bill["expected_amount"]))
+                else:
+                    line_kind = "sinking_fund"
+                    line_expected = _prorated_monthly_amount(bill["expected_amount"], cadence)
+
+                await cur.execute(
+                    """
+                    INSERT INTO fin.monthly_budget_lines (
+                        monthly_budget_id, recurring_bill_id, name, item_kind, cut_flexibility,
+                        expected_amount, due_day, account_id, account_label, category_id,
+                        sort_order, notes
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        mb_id,
+                        bill_id,
+                        str(bill["name"]),
+                        line_kind,
+                        str(bill.get("cut_flexibility") or "essential"),
+                        line_expected,
+                        bill["due_day"],
+                        bill["account_id"],
+                        str(bill["account_label"] or ""),
+                        bill["category_id"],
+                        int(bill["sort_order"] or 100),
+                        str(bill["notes"] or ""),
+                    ),
+                )
+                line = await cur.fetchone()
+
+            line_id = int(line["id"])
+            if not body.replace_existing and line["matched_transaction_id"] is not None:
+                await cur.execute(
+                    """
+                    INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                    """,
+                    (line_id, int(line["matched_transaction_id"])),
+                )
+
+            if body.replace_existing:
+                await cur.execute(
+                    "DELETE FROM fin.monthly_line_transactions WHERE monthly_budget_line_id = %s",
+                    (line_id,),
+                )
+
+            for tid in selected_ids:
+                await cur.execute(
+                    """
+                    INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                    """,
+                    (line_id, tid),
+                )
+
+            updated_line, linked_txs, actual, _, latest_tx_id, _ = await _recalculate_line_from_links(
+                cur, line_id, target_month
+            )
+
             new_pattern = str(bill["match_pattern"] or "")
-            if body.update_match_pattern:
-                candidate_pat = str(tx["merchant_name"] or tx["description"] or "").strip()[:80]
+            if body.match_pattern is not None and body.match_pattern.strip():
+                new_pattern = body.match_pattern.strip()[:120]
+            elif body.update_match_pattern:
+                candidate_pat = str(first_tx["merchant_name"] or first_tx["description"] or "").strip()[:80]
                 if candidate_pat:
                     new_pattern = candidate_pat
+
+            if body.group_all_matches is not None:
+                new_group_all = bool(body.group_all_matches)
+            elif len(linked_txs) > 1:
+                new_group_all = True
+            else:
+                new_group_all = bool(bill.get("group_all_matches"))
 
             await cur.execute(
                 """
@@ -1396,68 +1879,30 @@ async def link_bill_transaction(
                 SET last_seen_tx_id = %s,
                     last_seen_at = NOW(),
                     match_pattern = %s,
+                    group_all_matches = %s,
                     updated_at = NOW()
                 WHERE id = %s
                 RETURNING *
                 """,
-                (int(tx["id"]), new_pattern, bill_id),
+                (latest_tx_id, new_pattern, new_group_all, bill_id),
             )
             updated_bill = await cur.fetchone()
-
-            tx_month = tx["posted_date"].replace(day=1)
-            actual = abs(q2(to_decimal(tx["amount"])))
-
-            await cur.execute(
-                """
-                INSERT INTO fin.recurring_bill_occurrences (
-                    recurring_bill_id, budget_month, expected_amount,
-                    actual_amount, is_paid, paid_date, matched_transaction_id
-                )
-                VALUES (%s, %s, %s, %s, TRUE, %s, %s)
-                ON CONFLICT (recurring_bill_id, budget_month) DO UPDATE SET
-                    actual_amount = EXCLUDED.actual_amount,
-                    is_paid = TRUE,
-                    paid_date = EXCLUDED.paid_date,
-                    matched_transaction_id = EXCLUDED.matched_transaction_id,
-                    updated_at = NOW()
-                """,
-                (
-                    bill_id,
-                    tx_month,
-                    to_decimal(bill["expected_amount"]),
-                    actual,
-                    tx["posted_date"],
-                    int(tx["id"]),
-                ),
-            )
-
-            await cur.execute(
-                "SELECT id FROM fin.monthly_budgets WHERE budget_month = %s LIMIT 1",
-                (tx_month,),
-            )
-            mb = await cur.fetchone()
-            if mb:
-                await cur.execute(
-                    """
-                    UPDATE fin.monthly_budget_lines
-                    SET is_paid = TRUE,
-                        actual_amount = %s,
-                        paid_date = %s,
-                        matched_transaction_id = %s,
-                        updated_at = NOW()
-                    WHERE monthly_budget_id = %s
-                      AND recurring_bill_id = %s
-                    """,
-                    (actual, tx["posted_date"], int(tx["id"]), int(mb["id"]), bill_id),
-                )
         await conn.commit()
 
+    serialized_links = serialize_rows(linked_txs)
+    line_out = serialize_row(updated_line) or {}
+    line_out["linked_transactions"] = serialized_links
+    line_out["linked_count"] = len(serialized_links)
     return {
         "ok": True,
         "bill": serialize_row(updated_bill),
-        "transaction_id": int(tx["id"]),
-        "month": tx_month.strftime("%Y-%m"),
-        "actual_amount": float(actual),
+        "line": line_out,
+        "transaction_id": latest_tx_id,
+        "transaction_ids": [int(t["id"]) for t in linked_txs],
+        "linked_transactions": serialized_links,
+        "linked_count": len(serialized_links),
+        "month": target_month.strftime("%Y-%m"),
+        "actual_amount": float(actual) if actual is not None else 0.0,
     }
 
 

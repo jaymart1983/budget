@@ -44,6 +44,22 @@
 		notes: string;
 	}
 
+	interface LinkedTxBrief {
+		id: number;
+		posted_date: string;
+		merchant_name: string;
+		description: string;
+		amount: number;
+		account_code?: string;
+		account_name?: string;
+		is_cashflow_account?: boolean;
+	}
+
+	type LinkSearchTransaction = Transaction & {
+		is_cashflow_account?: boolean;
+		is_reimbursement?: boolean;
+	};
+
 	interface MonthLine {
 		id: number;
 		monthly_budget_id: number;
@@ -70,6 +86,10 @@
 		notes: string;
 		is_autopay?: boolean;
 		is_variable?: boolean;
+		match_pattern?: string | null;
+		group_all_matches?: boolean;
+		linked_transactions?: LinkedTxBrief[];
+		linked_count?: number;
 	}
 
 	interface VariableBucketLine extends MonthLine {
@@ -182,6 +202,7 @@
 		category_name: string | null;
 		category_color: string | null;
 		match_pattern: string;
+		group_all_matches?: boolean;
 		is_variable: boolean;
 		is_autopay: boolean;
 		notes: string;
@@ -194,6 +215,10 @@
 		last_seen_tx_merchant: string | null;
 		link_health: 'price_changed' | 'linked_seen' | 'unlinked';
 	}
+
+	type LinkModalTarget =
+		| { kind: 'line'; line: MonthLine }
+		| { kind: 'main'; bill: MainBudgetItem };
 
 	interface MainIncomeSource {
 		id: number;
@@ -371,18 +396,32 @@
 	let billAccountId = $state('');
 	let billCategoryId = $state('');
 	let billMatchPattern = $state('');
+	let billGroupAllMatches = $state(false);
 	let billIsAutopay = $state(true);
 	let billIsVariable = $state(false);
 	let billNotes = $state('');
 	let savingBill = $state(false);
 
-	// Link to Ledger Modal
-	let linkModalBill = $state<MainBudgetItem | null>(null);
+	// Multi-Transaction Link to Ledger Modal (shared by This Month & Main Budget)
+	let unlinkingKey = $state<string | null>(null);
+	let linkModalTarget = $state<LinkModalTarget | null>(null);
 	let linkSearch = $state('');
-	let linkTxs = $state<Transaction[]>([]);
+	let linkDateFrom = $state('');
+	let linkDateTo = $state('');
+	let linkMinAmount = $state('');
+	let linkMaxAmount = $state('');
+	let linkAccountId = $state('');
+	let linkCashflowOnly = $state(true);
+	let linkTxs = $state<LinkSearchTransaction[]>([]);
 	let linkLoading = $state(false);
+	let linkSelectedIds = $state<number[]>([]);
+	let linkSelectedMap = $state<Record<number, LinkedTxBrief>>({});
+	let linkPattern = $state('');
+	let linkPatternDirty = $state(false);
 	let linkUpdatePattern = $state(true);
-	let linkingTxId = $state<number | null>(null);
+	let linkGroupAll = $state(false);
+	let linkGroupAllDirty = $state(false);
+	let savingLink = $state(false);
 
 	// Tab 3+: Alternates
 	let alternates = $state<AlternateSummary[]>([]);
@@ -453,6 +492,25 @@
 	);
 
 	let nextMonthIso = $derived(shiftMonth(appState.month, 1));
+
+	let linkSelectedCount = $derived(linkSelectedIds.length);
+
+	let linkSelectedTotal = $derived(
+		linkSelectedIds.reduce((sum, id) => {
+			const tx = linkSelectedMap[id];
+			return sum + (tx ? Math.abs(Number(tx.amount)) : 0);
+		}, 0)
+	);
+
+	let linkTargetName = $derived.by(() => {
+		if (!linkModalTarget) return '';
+		return linkModalTarget.kind === 'line' ? linkModalTarget.line.name : linkModalTarget.bill.name;
+	});
+
+	let linkTargetHasRecurringBill = $derived.by(() => {
+		if (!linkModalTarget) return false;
+		return linkModalTarget.kind === 'main' || linkModalTarget.line.recurring_bill_id != null;
+	});
 
 	// ---------------------------------------------------------------------------
 	// Data Loaders
@@ -855,23 +913,128 @@
 		}
 	}
 
-	async function openLinkModal(bill: MainBudgetItem) {
-		linkModalBill = bill;
-		linkSearch = bill.match_pattern || bill.name.split(' ')[0] || '';
-		linkUpdatePattern = true;
-		await searchLinkTransactions(linkSearch);
+	async function unlinkLineTransaction(line: MonthLine, tx: LinkedTxBrief) {
+		const key = `${line.id}:${tx.id}`;
+		unlinkingKey = key;
+		try {
+			await apiFetch(`/api/budget/month/lines/${line.id}/transactions/${tx.id}`, {
+				method: 'DELETE'
+			});
+			appState.notify(`Unlinked "${tx.merchant_name || tx.description}" from ${line.name}`);
+			await Promise.all([
+				loadMonthBudget(appState.month, true),
+				mainData ? loadMainBudget(true) : Promise.resolve()
+			]);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to unlink transaction', 'err');
+		} finally {
+			if (unlinkingKey === key) unlinkingKey = null;
+		}
 	}
 
-	async function searchLinkTransactions(query: string) {
+	async function openLineLinkModal(line: MonthLine) {
+		const existing = line.linked_transactions ?? [];
+		const ids: number[] = [];
+		const map: Record<number, LinkedTxBrief> = {};
+		for (const tx of existing) {
+			ids.push(tx.id);
+			map[tx.id] = tx;
+		}
+		const existingPattern = (line.match_pattern ?? '').trim();
+		const firstSelectedMerchant = existing[0]
+			? (existing[0].merchant_name || existing[0].description || '').trim()
+			: '';
+
+		linkModalTarget = { kind: 'line', line };
+		linkSelectedIds = ids;
+		linkSelectedMap = map;
+		linkSearch = existingPattern;
+		linkDateFrom = '';
+		linkDateTo = '';
+		linkMinAmount = '';
+		linkMaxAmount = '';
+		linkAccountId = '';
+		linkCashflowOnly = true;
+		linkPattern = existingPattern || firstSelectedMerchant;
+		linkPatternDirty = Boolean(existingPattern);
+		linkUpdatePattern = line.recurring_bill_id != null;
+		linkGroupAll = Boolean(line.group_all_matches || existing.length > 1);
+		linkGroupAllDirty = false;
+		await searchLinkTransactions();
+	}
+
+	async function openMainLinkModal(bill: MainBudgetItem) {
+		const matchingMonthLine = (monthData?.recurring_bills ?? []).find(
+			(l) => l.recurring_bill_id === bill.id
+		);
+		const existing = matchingMonthLine?.linked_transactions ?? [];
+		const ids: number[] = [];
+		const map: Record<number, LinkedTxBrief> = {};
+		for (const tx of existing) {
+			ids.push(tx.id);
+			map[tx.id] = tx;
+		}
+		const existingPattern = (bill.match_pattern ?? '').trim();
+		const firstSelectedMerchant = existing[0]
+			? (existing[0].merchant_name || existing[0].description || '').trim()
+			: '';
+
+		linkModalTarget = { kind: 'main', bill };
+		linkSelectedIds = ids;
+		linkSelectedMap = map;
+		linkSearch = existingPattern;
+		linkDateFrom = '';
+		linkDateTo = '';
+		linkMinAmount = '';
+		linkMaxAmount = '';
+		linkAccountId = '';
+		linkCashflowOnly = true;
+		linkPattern = existingPattern || firstSelectedMerchant;
+		linkPatternDirty = Boolean(existingPattern);
+		linkUpdatePattern = true;
+		linkGroupAll = Boolean(bill.group_all_matches || existing.length > 1);
+		linkGroupAllDirty = false;
+		await searchLinkTransactions();
+	}
+
+	async function searchLinkTransactions() {
 		linkLoading = true;
 		try {
-			const params = new URLSearchParams({
-				exclude_transfers: 'true',
-				limit: '60'
-			});
-			if (query.trim()) params.set('q', query.trim());
-			const res = await apiFetch<{ items?: Transaction[] }>(`/api/transactions?${params.toString()}`);
-			linkTxs = (res.items ?? []).filter((t) => t.amount < 0);
+			const params = new URLSearchParams({ limit: '500' });
+			if (linkSearch.trim()) params.set('q', linkSearch.trim());
+			if (linkDateFrom) params.set('date_from', linkDateFrom);
+			if (linkDateTo) params.set('date_to', linkDateTo);
+			if (linkMinAmount.trim() !== '') params.set('min_amount', linkMinAmount.trim());
+			if (linkMaxAmount.trim() !== '') params.set('max_amount', linkMaxAmount.trim());
+			if (linkAccountId) params.set('account_id', linkAccountId);
+			if (linkCashflowOnly) params.set('cashflow_only', 'true');
+			const res = await apiFetch<{ items?: LinkSearchTransaction[] }>(
+				`/api/transactions?${params.toString()}`
+			);
+			const items = res.items ?? [];
+			linkTxs = items;
+			// Refresh cached details for any selected tx appearing in results
+			if (linkSelectedIds.length > 0) {
+				const selectedSet = new Set(linkSelectedIds);
+				let changed = false;
+				const nextMap = { ...linkSelectedMap };
+				for (const tx of items) {
+					if (selectedSet.has(tx.id)) {
+						nextMap[tx.id] = {
+							id: tx.id,
+							posted_date: tx.posted_date,
+							merchant_name: tx.merchant_name,
+							description: tx.description,
+							amount: tx.amount,
+							account_code: tx.account_code,
+							account_name: tx.account_name,
+							is_cashflow_account: tx.is_cashflow_account
+						};
+						changed = true;
+					}
+				}
+				if (changed) linkSelectedMap = nextMap;
+			}
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to load transactions', 'err');
 		} finally {
@@ -879,24 +1042,102 @@
 		}
 	}
 
-	async function confirmLinkTransaction(tx: Transaction) {
-		if (!linkModalBill) return;
-		linkingTxId = tx.id;
+	function toggleLinkTxSelection(tx: LinkSearchTransaction) {
+		const exists = linkSelectedIds.includes(tx.id);
+		if (exists) {
+			linkSelectedIds = linkSelectedIds.filter((id) => id !== tx.id);
+			const nextMap = { ...linkSelectedMap };
+			delete nextMap[tx.id];
+			linkSelectedMap = nextMap;
+		} else {
+			const nextIds = [...linkSelectedIds, tx.id];
+			linkSelectedIds = nextIds;
+			linkSelectedMap = {
+				...linkSelectedMap,
+				[tx.id]: {
+					id: tx.id,
+					posted_date: tx.posted_date,
+					merchant_name: tx.merchant_name,
+					description: tx.description,
+					amount: tx.amount,
+					account_code: tx.account_code,
+					account_name: tx.account_name,
+					is_cashflow_account: tx.is_cashflow_account
+				}
+			};
+			if (!linkPatternDirty && !linkPattern.trim()) {
+				const cand = (tx.merchant_name || tx.description || '').trim();
+				if (cand) linkPattern = cand;
+			}
+			if (!linkGroupAllDirty && nextIds.length > 1) {
+				linkGroupAll = true;
+			}
+		}
+	}
+
+	function clearLinkFilters() {
+		linkSearch = '';
+		linkDateFrom = '';
+		linkDateTo = '';
+		linkMinAmount = '';
+		linkMaxAmount = '';
+		linkAccountId = '';
+		linkCashflowOnly = true;
+		void searchLinkTransactions();
+	}
+
+	async function submitLinkTransactions() {
+		if (!linkModalTarget) return;
+		if (linkModalTarget.kind === 'main' && linkSelectedIds.length === 0) {
+			appState.notify('Select at least one transaction to link', 'err');
+			return;
+		}
+		savingLink = true;
 		try {
-			await apiFetch(`/api/budget/main/${linkModalBill.id}/link-transaction`, {
-				method: 'POST',
-				body: JSON.stringify({
-					transaction_id: tx.id,
-					update_match_pattern: linkUpdatePattern
-				})
-			});
-			appState.notify(`Linked "${linkModalBill.name}" to ${tx.merchant_name || tx.description}`);
-			linkModalBill = null;
-			await Promise.all([loadMainBudget(true), loadMonthBudget(appState.month, true)]);
+			const target = linkModalTarget;
+			if (target.kind === 'line') {
+				const hasBill = target.line.recurring_bill_id != null;
+				await apiFetch(`/api/budget/month/lines/${target.line.id}/transactions`, {
+					method: 'POST',
+					body: JSON.stringify({
+						transaction_ids: linkSelectedIds,
+						replace_existing: true,
+						update_bill_pattern: hasBill ? linkUpdatePattern : false,
+						match_pattern:
+							hasBill && linkUpdatePattern && linkPattern.trim() ? linkPattern.trim() : null,
+						group_all_matches: hasBill ? linkGroupAll : null
+					})
+				});
+				appState.notify(
+					linkSelectedIds.length > 0
+						? `Linked ${linkSelectedIds.length} ${linkSelectedIds.length === 1 ? 'transaction' : 'transactions'} to "${target.line.name}"`
+						: `Cleared linked transactions on "${target.line.name}"`
+				);
+			} else {
+				await apiFetch(`/api/budget/main/${target.bill.id}/link-transaction`, {
+					method: 'POST',
+					body: JSON.stringify({
+						transaction_ids: linkSelectedIds,
+						month: appState.month,
+						update_match_pattern: linkUpdatePattern,
+						match_pattern: linkUpdatePattern && linkPattern.trim() ? linkPattern.trim() : null,
+						group_all_matches: linkGroupAll,
+						replace_existing: true
+					})
+				});
+				appState.notify(
+					`Linked ${linkSelectedIds.length} ${linkSelectedIds.length === 1 ? 'transaction' : 'transactions'} to "${target.bill.name}"`
+				);
+			}
+			linkModalTarget = null;
+			await Promise.all([
+				loadMonthBudget(appState.month, true),
+				mainData || activeTab === 'main' ? loadMainBudget(true) : Promise.resolve()
+			]);
 		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to link transaction', 'err');
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to link transactions', 'err');
 		} finally {
-			linkingTxId = null;
+			savingLink = false;
 		}
 	}
 
@@ -911,6 +1152,7 @@
 		billAccountId = '';
 		billCategoryId = '';
 		billMatchPattern = '';
+		billGroupAllMatches = false;
 		billIsAutopay = defaultKind === 'bill';
 		billIsVariable = defaultKind === 'variable_bucket';
 		billNotes = '';
@@ -928,6 +1170,7 @@
 		billAccountId = item.account_id != null ? String(item.account_id) : '';
 		billCategoryId = item.category_id != null ? String(item.category_id) : '';
 		billMatchPattern = item.match_pattern ?? '';
+		billGroupAllMatches = Boolean(item.group_all_matches);
 		billIsAutopay = Boolean(item.is_autopay);
 		billIsVariable = Boolean(item.is_variable);
 		billNotes = item.notes ?? '';
@@ -951,6 +1194,7 @@
 				account_label: selectedAcct ? selectedAcct.name : '',
 				category_id: billCategoryId ? Number(billCategoryId) : null,
 				match_pattern: billMatchPattern.trim(),
+				group_all_matches: billGroupAllMatches,
 				is_autopay: billIsAutopay,
 				is_variable: billIsVariable || billKind === 'variable_bucket',
 				notes: billNotes.trim()
@@ -1791,6 +2035,8 @@
 							bill.price_changed &&
 							bill.previous_amount != null &&
 							bill.expected_amount > bill.previous_amount}
+						{@const linkedList = bill.linked_transactions ?? []}
+						{@const linkedCount = bill.linked_count ?? linkedList.length}
 						<div class="bill-row" class:paid={bill.is_paid} class:price-warn={bill.price_changed}>
 							<label class="bill-check-wrap" aria-label="Mark {bill.name} paid">
 								<input
@@ -1805,6 +2051,9 @@
 									<span class="bill-name" class:strike={bill.is_paid}>{bill.name}</span>
 									{#if bill.recurring_bill_id == null}
 										<span class="badge badge-sky">One-Off</span>
+									{/if}
+									{#if bill.group_all_matches}
+										<span class="badge badge-sky">Grouped</span>
 									{/if}
 									{#if bill.price_changed && bill.previous_amount != null}
 										<span class="badge badge-amber num">
@@ -1829,6 +2078,32 @@
 										<span class="dim">· {bill.notes}</span>
 									{/if}
 								</div>
+
+								{#if linkedList.length > 0}
+									<div class="linked-tx-list">
+										{#each linkedList as ltx (ltx.id)}
+											{@const unlinkId = `${bill.id}:${ltx.id}`}
+											<div class="linked-tx-chip">
+												<span class="linked-tx-date num">{fmtDate(ltx.posted_date)}</span>
+												<span class="linked-tx-merch">{ltx.merchant_name || ltx.description}</span>
+												{#if ltx.account_code || ltx.account_name}
+													<span class="badge linked-tx-acct">{ltx.account_code || ltx.account_name}</span>
+												{/if}
+												<strong class="num linked-tx-amt">{fmtMoney(Math.abs(ltx.amount))}</strong>
+												<button
+													type="button"
+													class="linked-tx-unlink"
+													title="Unlink transaction"
+													aria-label="Unlink {ltx.merchant_name || ltx.description}"
+													disabled={unlinkingKey === unlinkId}
+													onclick={() => unlinkLineTransaction(bill, ltx)}
+												>
+													×
+												</button>
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 
 							<div class="bill-right">
@@ -1841,6 +2116,15 @@
 									{/if}
 								</div>
 								<div class="bill-row-actions">
+									<button
+										type="button"
+										class="btn btn-xs"
+										class:link-cta={linkedCount > 0}
+										title="Link ledger transactions to this bill"
+										onclick={() => openLineLinkModal(bill)}
+									>
+										{linkedCount > 0 ? `${linkedCount} linked` : 'Link Txns'}
+									</button>
 									<button
 										type="button"
 										class="btn btn-ghost btn-xs"
@@ -2133,7 +2417,12 @@
 							{#each mainData.bills as item (item.id)}
 								<tr class:row-amber={item.link_health === 'price_changed'}>
 									<td>
-										<div style="font-weight: 600;">{item.name}</div>
+										<div class="row" style="gap: 6px;">
+											<span style="font-weight: 600;">{item.name}</span>
+											{#if item.group_all_matches}
+												<span class="badge badge-sky">Grouped</span>
+											{/if}
+										</div>
 										<div class="row" style="gap: 6px; margin-top: 2px;">
 											<span class="badge">{kindLabel(item.item_kind)}</span>
 											{#if item.due_day != null}
@@ -2193,13 +2482,23 @@
 											<button
 												type="button"
 												class="btn btn-xs link-cta"
-												onclick={() => openLinkModal(item)}
+												onclick={() => openMainLinkModal(item)}
 											>
 												Link to Ledger
 											</button>
 										{/if}
 									</td>
 									<td class="right" style="white-space: nowrap;">
+										{#if item.link_health !== 'unlinked'}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs"
+												title="Link ledger transactions"
+												onclick={() => openMainLinkModal(item)}
+											>
+												Link
+											</button>
+										{/if}
 										<button
 											type="button"
 											class="btn btn-ghost btn-xs"
@@ -2259,7 +2558,12 @@
 							{#each mainData.variable_buckets as item (item.id)}
 								<tr>
 									<td>
-										<div style="font-weight: 600;">{item.name}</div>
+										<div class="row" style="gap: 6px;">
+											<span style="font-weight: 600;">{item.name}</span>
+											{#if item.group_all_matches}
+												<span class="badge badge-sky">Grouped</span>
+											{/if}
+										</div>
 										<span class="badge badge-sky">Variable Bucket</span>
 									</td>
 									<td>
@@ -2299,7 +2603,7 @@
 											<button
 												type="button"
 												class="btn btn-xs link-cta"
-												onclick={() => openLinkModal(item)}
+												onclick={() => openMainLinkModal(item)}
 											>
 												Link to Ledger
 											</button>
@@ -2366,7 +2670,12 @@
 							{#each mainData.sinking_funds as item (item.id)}
 								<tr class:row-amber={item.link_health === 'price_changed'}>
 									<td>
-										<div style="font-weight: 600;">{item.name}</div>
+										<div class="row" style="gap: 6px;">
+											<span style="font-weight: 600;">{item.name}</span>
+											{#if item.group_all_matches}
+												<span class="badge badge-sky">Grouped</span>
+											{/if}
+										</div>
 										<div class="row" style="gap: 6px; margin-top: 2px;">
 											<span class="badge">Sinking Fund</span>
 											<span class="dim" style="font-size: 11.5px;">{cadenceLabel(item.cadence)}</span>
@@ -2422,13 +2731,23 @@
 											<button
 												type="button"
 												class="btn btn-xs link-cta"
-												onclick={() => openLinkModal(item)}
+												onclick={() => openMainLinkModal(item)}
 											>
 												Link to Ledger
 											</button>
 										{/if}
 									</td>
 									<td class="right" style="white-space: nowrap;">
+										{#if item.link_health !== 'unlinked'}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs"
+												title="Link ledger transactions"
+												onclick={() => openMainLinkModal(item)}
+											>
+												Link
+											</button>
+										{/if}
 										<button
 											type="button"
 											class="btn btn-ghost btn-xs"
@@ -2994,6 +3313,10 @@
 					<input type="checkbox" bind:checked={billIsVariable} />
 					<span>Variable amount</span>
 				</label>
+				<label class="checkbox-row">
+					<input type="checkbox" bind:checked={billGroupAllMatches} />
+					<span>Group all matching transactions each month</span>
+				</label>
 			</div>
 
 			<div class="field">
@@ -3011,96 +3334,262 @@
 	</div>
 {/if}
 
-<!-- Modal 3: Link Bill to Ledger Transaction -->
-{#if linkModalBill}
+<!-- Modal 3: Multi-Transaction Link to Ledger (This Month & Main Budget) -->
+{#if linkModalTarget}
 	<div
 		class="modal-backdrop"
 		role="dialog"
 		aria-modal="true"
+		aria-label="Link transactions to {linkTargetName}"
 		tabindex="-1"
 		onclick={(e) => {
-			if (e.target === e.currentTarget) linkModalBill = null;
+			if (e.target === e.currentTarget) linkModalTarget = null;
 		}}
 		onkeydown={(e) => {
-			if (e.key === 'Escape') linkModalBill = null;
+			if (e.key === 'Escape') linkModalTarget = null;
 		}}
 	>
 		<div class="modal modal-lg">
 			<div class="modal-header">
 				<div>
-					<h3 class="modal-title">Link &ldquo;{linkModalBill.name}&rdquo; to Ledger</h3>
+					<h3 class="modal-title">Link Transactions · &ldquo;{linkTargetName}&rdquo;</h3>
 					<p class="card-subtitle">
-						Select a matching outgoing transaction to mark seen and enable future auto-matching
+						Select one or more transactions for {monthLabel(appState.month)} — combined total updates
+						actual amount automatically
 					</p>
 				</div>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => (linkModalBill = null)}>
+				<button
+					type="button"
+					class="btn btn-ghost btn-xs"
+					onclick={() => (linkModalTarget = null)}
+				>
 					×
 				</button>
 			</div>
 
+			<!-- Search & Range Filters -->
 			<form
-				class="row"
+				class="link-filter-box"
 				onsubmit={(e) => {
 					e.preventDefault();
-					void searchLinkTransactions(linkSearch);
+					void searchLinkTransactions();
 				}}
 			>
-				<input
-					type="search"
-					style="flex: 1;"
-					placeholder="Search merchant or description…"
-					bind:value={linkSearch}
-				/>
-				<button type="submit" class="btn btn-sm" disabled={linkLoading}>
-					{linkLoading ? 'Searching…' : 'Search'}
-				</button>
+				<div class="row" style="gap: 8px;">
+					<input
+						type="search"
+						style="flex: 1; min-width: 180px;"
+						placeholder="Search merchant, description, or notes…"
+						bind:value={linkSearch}
+					/>
+					<select
+						aria-label="Filter by account"
+						style="width: auto; min-width: 170px; max-width: 240px;"
+						bind:value={linkAccountId}
+						onchange={() => void searchLinkTransactions()}
+					>
+						<option value="">All Accounts</option>
+						{#each accounts as a (a.id)}
+							<option value={String(a.id)}>{a.code} — {a.name}</option>
+						{/each}
+					</select>
+					<button type="submit" class="btn btn-primary btn-sm" disabled={linkLoading}>
+						{linkLoading ? 'Searching…' : 'Search'}
+					</button>
+					{#if linkSearch || linkDateFrom || linkDateTo || linkMinAmount || linkMaxAmount || linkAccountId || !linkCashflowOnly}
+						<button type="button" class="btn btn-ghost btn-sm" onclick={clearLinkFilters}>
+							Reset
+						</button>
+					{/if}
+				</div>
+
+				<div class="link-range-grid">
+					<div class="field">
+						<label for="link-date-from">Date From</label>
+						<input
+							id="link-date-from"
+							type="date"
+							bind:value={linkDateFrom}
+							onchange={() => void searchLinkTransactions()}
+						/>
+					</div>
+					<div class="field">
+						<label for="link-date-to">Date To</label>
+						<input
+							id="link-date-to"
+							type="date"
+							bind:value={linkDateTo}
+							onchange={() => void searchLinkTransactions()}
+						/>
+					</div>
+					<div class="field">
+						<label for="link-min-amt">Min $</label>
+						<input
+							id="link-min-amt"
+							type="number"
+							step="0.01"
+							min="0"
+							placeholder="0.00"
+							bind:value={linkMinAmount}
+						/>
+					</div>
+					<div class="field">
+						<label for="link-max-amt">Max $</label>
+						<input
+							id="link-max-amt"
+							type="number"
+							step="0.01"
+							min="0"
+							placeholder="Any"
+							bind:value={linkMaxAmount}
+						/>
+					</div>
+				</div>
+
+				<div class="row-between" style="gap: 8px; margin-top: 2px;">
+					<label class="checkbox-row" style="font-size: 12.5px;">
+						<input
+							type="checkbox"
+							bind:checked={linkCashflowOnly}
+							onchange={() => void searchLinkTransactions()}
+						/>
+						<span>Cashflow accounts only</span>
+					</label>
+					<span class="dim num" style="font-size: 11.5px;">
+						{linkTxs.length} {linkTxs.length === 1 ? 'result' : 'results'}
+					</span>
+				</div>
 			</form>
 
-			<label class="checkbox-row">
-				<input type="checkbox" bind:checked={linkUpdatePattern} />
-				<span>Save merchant name as Ledger auto-match pattern</span>
-			</label>
+			<!-- Live Selection Summary Bar -->
+			<div class="link-summary-bar">
+				<span class="num">
+					Selected: <strong>{linkSelectedCount}</strong>
+					{linkSelectedCount === 1 ? 'transaction' : 'transactions'} · Combined Total:
+					<strong class="pos">{fmtMoney(linkSelectedTotal)}</strong>
+				</span>
+				{#if linkSelectedCount > 0}
+					<button
+						type="button"
+						class="btn btn-ghost btn-xs"
+						onclick={() => {
+							linkSelectedIds = [];
+							linkSelectedMap = {};
+						}}
+					>
+						Clear selection
+					</button>
+				{/if}
+			</div>
 
+			<!-- Multi-Select Transaction Results -->
 			<div class="link-tx-list">
 				{#if linkLoading}
-					<p class="muted" style="margin: 8px 0;">Loading transactions…</p>
+					<p class="muted" style="margin: 10px 0;">Loading transactions…</p>
 				{:else if linkTxs.length === 0}
 					<div class="empty-state" style="padding: 18px;">
-						No matching outgoing transactions found. Try a shorter search term.
+						No matching transactions found. Try broadening the date or dollar range, or uncheck
+						<strong>Cashflow accounts only</strong>.
 					</div>
 				{:else}
 					{#each linkTxs as tx (tx.id)}
-						<div class="link-tx-row">
+						{@const isSelected = linkSelectedIds.includes(tx.id)}
+						{@const isNonCashflow = tx.is_cashflow_account === false}
+						<label class="link-tx-row" class:selected={isSelected}>
+							<input
+								type="checkbox"
+								class="link-tx-check"
+								checked={isSelected}
+								onchange={() => toggleLinkTxSelection(tx)}
+							/>
 							<div style="min-width: 0; flex: 1;">
-								<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
+								<div class="row" style="gap: 6px;">
+									<span style="font-weight: 600;">{tx.merchant_name || tx.description}</span>
+									{#if isNonCashflow}
+										<span class="badge">Non-Cashflow</span>
+									{/if}
+									{#if tx.is_reimbursement}
+										<span class="badge badge-sky">Reimbursable</span>
+									{/if}
+									{#if tx.is_transfer}
+										<span class="badge badge-violet">Transfer</span>
+									{/if}
+								</div>
 								<div class="dim" style="font-size: 12px;">
 									<span class="num">{fmtDate(tx.posted_date)}</span>
-									{#if tx.account_name || tx.account_code}
-										· {tx.account_name || tx.account_code}
+									{#if tx.account_code || tx.account_name}
+										· {tx.account_code || tx.account_name}
 									{/if}
 									{#if tx.description && tx.description !== tx.merchant_name}
 										· {tx.description}
 									{/if}
 								</div>
 							</div>
-							<div class="row" style="gap: 10px; flex-shrink: 0;">
-								<strong class="num neg">{fmtMoney(Math.abs(tx.amount))}</strong>
-								<button
-									type="button"
-									class="btn btn-primary btn-xs"
-									disabled={linkingTxId === tx.id}
-									onclick={() => confirmLinkTransaction(tx)}
-								>
-									{linkingTxId === tx.id ? 'Linking…' : 'Link'}
-								</button>
-							</div>
-						</div>
+							<strong
+								class="num"
+								class:dim={isNonCashflow}
+								class:pos={!isNonCashflow && Number(tx.amount) > 0}
+								class:neg={!isNonCashflow && Number(tx.amount) < 0}
+								style="white-space: nowrap; flex-shrink: 0;"
+							>
+								{fmtSignedMoney(tx.amount)}
+							</strong>
+						</label>
 					{/each}
 				{/if}
 			</div>
 
+			<!-- Remember Pattern & Auto-Group Controls -->
+			{#if linkTargetHasRecurringBill}
+				<div class="link-pattern-box">
+					<div class="field">
+						<label for="link-merchant-pattern">Remember Merchant Pattern</label>
+						<input
+							id="link-merchant-pattern"
+							type="text"
+							placeholder="e.g. US MOBILE, PENNYMAC, VENMO"
+							bind:value={linkPattern}
+							oninput={() => (linkPatternDirty = true)}
+						/>
+					</div>
+					<div class="row" style="gap: 16px; margin-top: 8px;">
+						<label class="checkbox-row" style="font-size: 12.5px;">
+							<input type="checkbox" bind:checked={linkUpdatePattern} />
+							<span>Update pattern for future months</span>
+						</label>
+						<label class="checkbox-row" style="font-size: 12.5px;">
+							<input
+								type="checkbox"
+								bind:checked={linkGroupAll}
+								onchange={() => (linkGroupAllDirty = true)}
+							/>
+							<span>Auto-group all matching charges each month</span>
+						</label>
+					</div>
+				</div>
+			{/if}
+
 			<div class="modal-footer">
-				<button type="button" class="btn" onclick={() => (linkModalBill = null)}>Close</button>
+				<button type="button" class="btn" onclick={() => (linkModalTarget = null)}>Cancel</button>
+				<button
+					type="button"
+					class="btn btn-primary"
+					disabled={savingLink ||
+						(linkModalTarget.kind === 'main' && linkSelectedCount === 0) ||
+						(linkModalTarget.kind === 'line' &&
+							linkSelectedCount === 0 &&
+							(linkModalTarget.line.linked_count ?? 0) === 0)}
+					onclick={submitLinkTransactions}
+				>
+					{#if savingLink}
+						Saving…
+					{:else if linkSelectedCount === 0}
+						Clear Linked Transactions
+					{:else}
+						Link {linkSelectedCount}
+						{linkSelectedCount === 1 ? 'Transaction' : 'Transactions'} ({fmtMoney(linkSelectedTotal)})
+					{/if}
+				</button>
 			</div>
 		</div>
 	</div>
@@ -3894,28 +4383,150 @@
 		background: var(--surface-hover);
 	}
 
+	/* Linked Transactions on This Month bill rows */
+	.linked-tx-list {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		margin-top: 6px;
+	}
+
+	.linked-tx-chip {
+		display: inline-flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding: 3px 8px;
+		border-radius: 8px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		font-size: 11.5px;
+		max-width: 100%;
+	}
+
+	.linked-tx-date {
+		color: var(--text-dim);
+		white-space: nowrap;
+	}
+
+	.linked-tx-merch {
+		font-weight: 600;
+		color: var(--text);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 220px;
+	}
+
+	.linked-tx-acct {
+		font-size: 10.5px;
+		padding: 0 6px;
+	}
+
+	.linked-tx-amt {
+		color: var(--text);
+		margin-left: auto;
+		white-space: nowrap;
+	}
+
+	.linked-tx-unlink {
+		background: transparent;
+		border: none;
+		color: var(--text-muted);
+		font-size: 14px;
+		line-height: 1;
+		padding: 0 4px;
+		border-radius: 5px;
+		cursor: pointer;
+	}
+
+	.linked-tx-unlink:hover:not(:disabled) {
+		background: var(--red-bg);
+		color: var(--red-bright);
+	}
+
+	.linked-tx-unlink:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	/* Multi-Transaction Link Modal */
+	.link-filter-box {
+		display: flex;
+		flex-direction: column;
+		gap: 9px;
+		padding: 11px 12px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 11px;
+	}
+
+	.link-range-grid {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.link-summary-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 8px 12px;
+		border-radius: 10px;
+		background: var(--emerald-bg);
+		border: 1px solid var(--emerald-border);
+		font-size: 13px;
+		color: var(--text);
+	}
+
 	.link-tx-list {
 		display: flex;
 		flex-direction: column;
-		max-height: 360px;
+		max-height: 300px;
 		overflow-y: auto;
 		border: 1px solid var(--border);
 		border-radius: 11px;
-		padding: 4px 12px;
+		padding: 4px 8px;
 		background: var(--surface-2);
 	}
 
 	.link-tx-row {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
 		gap: 10px;
-		padding: 9px 0;
+		padding: 8px 6px;
 		border-bottom: 1px solid var(--border);
+		border-radius: 8px;
+		cursor: pointer;
+		transition: background 0.12s ease;
+	}
+
+	.link-tx-row:hover {
+		background: var(--surface-hover);
+	}
+
+	.link-tx-row.selected {
+		background: var(--emerald-bg);
 	}
 
 	.link-tx-row:last-child {
 		border-bottom: none;
+	}
+
+	.link-tx-check {
+		width: 17px;
+		height: 17px;
+		accent-color: var(--emerald);
+		cursor: pointer;
+		flex-shrink: 0;
+	}
+
+	.link-pattern-box {
+		padding: 10px 12px;
+		border-radius: 11px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
 	}
 
 	/* Alternate Budget Tab */
@@ -3987,9 +4598,10 @@
 	/* Light-theme safe modal inputs */
 	.modal input[type='text'],
 	.modal input[type='number'],
+	.modal input[type='date'],
 	.modal input[type='search'],
 	.modal select {
-		background: var(--surface-2);
+		background: var(--input-bg);
 		color: var(--text);
 		border-color: var(--border-strong);
 		color-scheme: inherit;
@@ -4014,6 +4626,9 @@
 			flex-direction: column;
 			align-items: flex-end;
 			gap: 4px;
+		}
+		.link-range-grid {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
 		}
 	}
 </style>

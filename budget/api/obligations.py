@@ -31,6 +31,7 @@ class RecurringBillCreate(BaseModel):
     account_label: str = ""
     category_id: int | None = None
     match_pattern: str = ""
+    group_all_matches: bool = False
     is_variable: bool = False
     is_autopay: bool = True
     sort_order: int = 100
@@ -49,6 +50,7 @@ class RecurringBillUpdate(BaseModel):
     account_label: str | None = None
     category_id: int | None = None
     match_pattern: str | None = None
+    group_all_matches: bool | None = None
     is_variable: bool | None = None
     is_autopay: bool | None = None
     is_active: bool | None = None
@@ -328,10 +330,10 @@ async def create_bill(
                 """
                 INSERT INTO fin.recurring_bills (
                     name, cadence, item_kind, cut_flexibility, expected_amount, due_day, renewal_date,
-                    account_id, account_label, category_id, match_pattern,
+                    account_id, account_label, category_id, match_pattern, group_all_matches,
                     is_variable, is_autopay, sort_order, notes
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -346,6 +348,7 @@ async def create_bill(
                     body.account_label.strip(),
                     body.category_id,
                     body.match_pattern.strip(),
+                    body.group_all_matches,
                     body.is_variable,
                     body.is_autopay,
                     body.sort_order,

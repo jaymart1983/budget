@@ -638,17 +638,22 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             )
             occurrences_ensured += 1
 
-        # 2. Load unmatched bill occurrences for this month
+        # 2. Load unmatched bill occurrences (plus all grouped multi-charge bills) for this month
         await cur.execute(
             """
             SELECT o.id AS occ_id, o.recurring_bill_id, o.expected_amount,
+                   o.matched_transaction_id AS occ_matched_tx_id,
+                   o.is_paid AS occ_is_paid,
                    b.expected_amount AS bill_expected_amount,
-                   b.name, b.due_day, b.account_id, b.match_pattern, b.is_variable
+                   b.name, b.due_day, b.account_id, b.match_pattern, b.is_variable,
+                   COALESCE(b.group_all_matches, FALSE) AS group_all_matches
             FROM fin.recurring_bill_occurrences o
             JOIN fin.recurring_bills b ON b.id = o.recurring_bill_id
             WHERE o.budget_month = %s
-              AND o.matched_transaction_id IS NULL
-              AND o.is_paid = FALSE
+              AND (
+                  (o.matched_transaction_id IS NULL AND o.is_paid = FALSE)
+                  OR COALESCE(b.group_all_matches, FALSE) = TRUE
+              )
               AND b.is_active = TRUE
               AND b.item_kind = 'bill'
             ORDER BY b.sort_order ASC, b.id ASC
@@ -657,20 +662,28 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
         )
         unmatched_occs = await cur.fetchall()
 
-        # 3. Load candidate unlinked outgoing transactions in window (transfers allowed for explicit patterns)
+        # 3. Load candidate unlinked outgoing cashflow non-reimbursement transactions in window
         await cur.execute(
             """
             SELECT t.id, t.account_id, t.posted_date, t.amount, t.merchant_name,
                    t.description, t.is_transfer
             FROM fin.transactions t
             JOIN fin.accounts a ON a.id = t.account_id
+            LEFT JOIN fin.categories c ON c.id = t.category_id
             WHERE a.is_active = TRUE
+              AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
               AND t.posted_date >= %s
               AND t.posted_date < %s
               AND t.amount < 0
+              AND t.is_reimbursement = FALSE
+              AND COALESCE(c.kind, '') <> 'reimbursement'
               AND NOT EXISTS (
                   SELECT 1 FROM fin.recurring_bill_occurrences rbo
                   WHERE rbo.matched_transaction_id = t.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM fin.monthly_line_transactions mlt
+                  WHERE mlt.transaction_id = t.id
               )
             ORDER BY t.posted_date ASC, t.id ASC
             """,
@@ -685,8 +698,216 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
             expected = abs(q2(to_decimal(occ["expected_amount"])))
             bill_expected = abs(q2(to_decimal(occ["bill_expected_amount"])))
             is_variable = bool(occ["is_variable"])
+            group_all = bool(occ["group_all_matches"])
             match_pattern = str(occ["match_pattern"] or "").strip()
             bill_account_id = occ["account_id"]
+
+            if group_all:
+                grouped_txs: list[dict[str, Any]] = []
+                for tx in tx_candidates:
+                    tx_id = int(tx["id"])
+                    if tx_id in used_tx_ids:
+                        continue
+                    if not (month_start <= tx["posted_date"] < month_end):
+                        continue
+                    if bool(tx["is_transfer"]) and not match_pattern:
+                        continue
+
+                    tx_text = f"{tx['merchant_name']} {tx['description']}".strip()
+                    if match_pattern:
+                        if not _pattern_matches(match_pattern, tx_text):
+                            continue
+                    else:
+                        name_score = max(
+                            _merchant_similarity(bill_name, str(tx["merchant_name"] or "")),
+                            _merchant_similarity(bill_name, tx_text),
+                        )
+                        if name_score < 0.75:
+                            continue
+                    grouped_txs.append(tx)
+
+                if not grouped_txs:
+                    continue
+
+                for tx in grouped_txs:
+                    used_tx_ids.add(int(tx["id"]))
+
+                line_id: int | None = None
+                if monthly_budget_id is not None:
+                    await cur.execute(
+                        """
+                        SELECT id, matched_transaction_id
+                        FROM fin.monthly_budget_lines
+                        WHERE monthly_budget_id = %s
+                          AND recurring_bill_id = %s
+                        LIMIT 1
+                        """,
+                        (monthly_budget_id, bill_id),
+                    )
+                    line_row = await cur.fetchone()
+                    if line_row:
+                        line_id = int(line_row["id"])
+                        if line_row["matched_transaction_id"] is not None:
+                            await cur.execute(
+                                """
+                                INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                                VALUES (%s, %s)
+                                ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                                """,
+                                (line_id, int(line_row["matched_transaction_id"])),
+                            )
+
+                if line_id is not None:
+                    if occ["occ_matched_tx_id"] is not None:
+                        await cur.execute(
+                            """
+                            INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                            VALUES (%s, %s)
+                            ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                            """,
+                            (line_id, int(occ["occ_matched_tx_id"])),
+                        )
+                    for tx in grouped_txs:
+                        await cur.execute(
+                            """
+                            INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                            VALUES (%s, %s)
+                            ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                            """,
+                            (line_id, int(tx["id"])),
+                        )
+                    await cur.execute(
+                        """
+                        SELECT t.id, t.posted_date, t.amount
+                        FROM fin.monthly_line_transactions mlt
+                        JOIN fin.transactions t ON t.id = mlt.transaction_id
+                        WHERE mlt.monthly_budget_line_id = %s
+                        ORDER BY t.posted_date DESC, t.id DESC
+                        """,
+                        (line_id,),
+                    )
+                    all_linked = await cur.fetchall()
+                else:
+                    all_linked = list(grouped_txs)
+                    if occ["occ_matched_tx_id"] is not None:
+                        existing_ids = {int(t["id"]) for t in all_linked}
+                        if int(occ["occ_matched_tx_id"]) not in existing_ids:
+                            await cur.execute(
+                                "SELECT id, posted_date, amount FROM fin.transactions WHERE id = %s",
+                                (int(occ["occ_matched_tx_id"]),),
+                            )
+                            prev_tx = await cur.fetchone()
+                            if prev_tx:
+                                all_linked.append(prev_tx)
+                    all_linked.sort(key=lambda t: (t["posted_date"], int(t["id"])), reverse=True)
+
+                actual = q2(sum((abs(to_decimal(t["amount"])) for t in all_linked), Decimal("0")))
+                paid_date = max(t["posted_date"] for t in all_linked)
+                tx_id = int(all_linked[0]["id"])
+                linked_tx_ids = [int(t["id"]) for t in all_linked]
+
+                await cur.execute(
+                    """
+                    UPDATE fin.recurring_bill_occurrences
+                    SET is_paid = TRUE,
+                        actual_amount = %s,
+                        paid_date = %s,
+                        matched_transaction_id = %s,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (actual, paid_date, tx_id, int(occ["occ_id"])),
+                )
+
+                # Grouped multi-charge bills record summed monthly actual without overwriting expected_amount
+                await cur.execute(
+                    """
+                    UPDATE fin.recurring_bills
+                    SET last_seen_tx_id = %s,
+                        last_seen_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (tx_id, bill_id),
+                )
+
+                if line_id is not None:
+                    await cur.execute(
+                        """
+                        UPDATE fin.monthly_budget_lines
+                        SET is_paid = TRUE,
+                            actual_amount = %s,
+                            paid_date = %s,
+                            matched_transaction_id = %s,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (actual, paid_date, tx_id, line_id),
+                    )
+
+                creep_detected = False
+                if expected > Decimal("0") and actual > expected:
+                    delta = q2(actual - expected)
+                    pct_inc = delta / expected
+                    if pct_inc > Decimal("0.05") and delta > Decimal("3.00"):
+                        creep_detected = True
+                        await cur.execute(
+                            """
+                            SELECT id FROM ops.ai_insights
+                            WHERE kind = 'bill_creep'
+                              AND metadata->>'recurring_bill_id' = %s
+                              AND metadata->>'budget_month' = %s
+                            LIMIT 1
+                            """,
+                            (str(bill_id), month_start.isoformat()),
+                        )
+                        existing_alert = await cur.fetchone()
+                        if not existing_alert:
+                            severity = "alert" if pct_inc >= Decimal("0.15") else "warning"
+                            pct_disp = round(float(pct_inc) * 100, 1)
+                            title = f"Bill creep detected: {bill_name} (+${delta:.2f})"
+                            body = (
+                                f"{bill_name} billed ${actual:.2f} across {len(linked_tx_ids)} charges through "
+                                f"{paid_date.isoformat()}, which is ${delta:.2f} (+{pct_disp}%) above the "
+                                f"expected ${expected:.2f} for {month_start.strftime('%B %Y')}."
+                            )
+                            meta = {
+                                "recurring_bill_id": bill_id,
+                                "budget_month": month_start.isoformat(),
+                                "matched_transaction_id": tx_id,
+                                "matched_transaction_ids": linked_tx_ids,
+                                "expected_amount": f"{expected:.2f}",
+                                "actual_amount": f"{actual:.2f}",
+                                "delta": f"{delta:.2f}",
+                                "pct_increase": pct_disp,
+                            }
+                            await cur.execute(
+                                """
+                                INSERT INTO ops.ai_insights (
+                                    kind, severity, title, body, estimated_monthly_savings, source, metadata
+                                )
+                                VALUES ('bill_creep', %s, %s, %s, %s, 'reconciler', %s::jsonb)
+                                """,
+                                (severity, title, body, delta, json.dumps(meta)),
+                            )
+                            bill_creep_alerts += 1
+
+                matched_bills.append(
+                    {
+                        "recurring_bill_id": bill_id,
+                        "bill_name": bill_name,
+                        "transaction_id": tx_id,
+                        "transaction_ids": linked_tx_ids,
+                        "linked_count": len(linked_tx_ids),
+                        "grouped": True,
+                        "expected_amount": expected,
+                        "actual_amount": actual,
+                        "paid_date": paid_date.isoformat(),
+                        "bill_creep": creep_detected,
+                        "price_changed": False,
+                    }
+                )
+                continue
 
             best_tx: dict[str, Any] | None = None
             best_score = 0.0
@@ -802,6 +1023,7 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
                         updated_at = NOW()
                     WHERE monthly_budget_id = %s
                       AND recurring_bill_id = %s
+                    RETURNING id
                     """,
                     (
                         actual,
@@ -813,6 +1035,16 @@ async def auto_match_recurring_bills(conn: Any, budget_month: date) -> dict[str,
                         bill_id,
                     ),
                 )
+                upd_line = await cur.fetchone()
+                if upd_line:
+                    await cur.execute(
+                        """
+                        INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+                        VALUES (%s, %s)
+                        ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+                        """,
+                        (int(upd_line["id"]), tx_id),
+                    )
 
             creep_detected = False
             if expected > Decimal("0") and actual > expected:

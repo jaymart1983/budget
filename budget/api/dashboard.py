@@ -178,15 +178,44 @@ async def get_dashboard(
                     COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spending
                 FROM fin.transactions t
                 JOIN fin.accounts a ON a.id = t.account_id
+                LEFT JOIN fin.categories c ON c.id = t.category_id
                 WHERE a.is_active = TRUE
+                  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
                   AND t.posted_date >= %s AND t.posted_date < %s
                   AND t.is_transfer = FALSE
+                  AND t.is_reimbursement = FALSE
+                  AND COALESCE(c.kind, '') <> 'reimbursement'
                 """,
                 (month_start, month_end),
             )
             cf_row = await cur.fetchone() or {"inflow": 0, "spending": 0}
             actual_inflow = to_decimal(cf_row["inflow"])
             actual_spending = to_decimal(cf_row["spending"])
+
+            await cur.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS outflow,
+                    COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflow
+                FROM fin.transactions t
+                JOIN fin.accounts a ON a.id = t.account_id
+                LEFT JOIN fin.categories c ON c.id = t.category_id
+                WHERE a.is_active = TRUE
+                  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
+                  AND t.posted_date >= %s AND t.posted_date < %s
+                  AND t.is_transfer = FALSE
+                  AND (t.is_reimbursement = TRUE OR COALESCE(c.kind, '') = 'reimbursement')
+                """,
+                (month_start, month_end),
+            )
+            reimb_row = await cur.fetchone() or {"outflow": 0, "inflow": 0}
+            reimb_outflow = q2(to_decimal(reimb_row["outflow"]))
+            reimb_inflow = q2(to_decimal(reimb_row["inflow"]))
+            reimbursement_summary = {
+                "outflow": float(reimb_outflow),
+                "inflow": float(reimb_inflow),
+                "net_pending": float(q2(reimb_outflow - reimb_inflow)),
+            }
 
             total_known_monthly = outgoing["total_expected"] + outgoing["annual_monthly_prorated"]
             monthly_extra = q2(planned_monthly_income - total_known_monthly)
@@ -210,7 +239,13 @@ async def get_dashboard(
                     ON t.category_id = c.id
                     AND t.posted_date >= %s AND t.posted_date < %s
                     AND t.is_transfer = FALSE
-                    AND EXISTS (SELECT 1 FROM fin.accounts a WHERE a.id = t.account_id AND a.is_active = TRUE)
+                    AND t.is_reimbursement = FALSE
+                    AND EXISTS (
+                        SELECT 1 FROM fin.accounts a
+                        WHERE a.id = t.account_id
+                          AND a.is_active = TRUE
+                          AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
+                    )
                 WHERE c.is_active = TRUE AND c.kind IN ('expense', 'debt', 'savings')
                 GROUP BY c.id
                 ORDER BY spent DESC, c.sort_order, c.name
@@ -251,9 +286,11 @@ async def get_dashboard(
                 FROM fin.transactions t
                 JOIN fin.accounts a ON a.id = t.account_id
                 WHERE a.is_active = TRUE
+                  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
                   AND t.category_id IS NULL
                   AND t.posted_date >= %s AND t.posted_date < %s
                   AND t.is_transfer = FALSE
+                  AND t.is_reimbursement = FALSE
                 """,
                 (month_start, month_end),
             )
@@ -285,7 +322,9 @@ async def get_dashboard(
                 SELECT
                     t.id, t.account_id, t.posted_date, t.amount, t.merchant_name, t.description,
                     t.category_id, t.is_pending, t.is_transfer, t.notes, t.source,
-                    a.code AS account_code, a.name AS account_name,
+                    (t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement,
+                    a.code AS account_code, a.name AS account_name, a.account_type,
+                    (a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
                     COALESCE(c.name, 'Uncategorized') AS category_name,
                     COALESCE(c.color, '#94a3b8') AS category_color,
                     EXISTS (SELECT 1 FROM fin.receipts r WHERE r.matched_transaction_id = t.id) AS has_receipt,
@@ -377,6 +416,7 @@ async def get_dashboard(
             "monthly_extra": float(monthly_extra),
             "annual_savings_capability": float(annual_savings_capability),
         },
+        "reimbursement_summary": reimbursement_summary,
         "category_spending": category_progress,
         "category_progress": category_progress,
         "recent_transactions": recent_txs,

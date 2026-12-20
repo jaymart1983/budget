@@ -44,24 +44,45 @@
 		matched_tx_amount?: number | null;
 	}
 
+	type LedgerTransaction = Transaction & {
+		account_type?: string;
+		is_cashflow_account?: boolean;
+		is_reimbursement?: boolean;
+		category_kind?: string;
+	};
+
+	interface ReimbursementSummary {
+		outflow: number;
+		inflow: number;
+		net_pending: number;
+	}
+
 	type LedgerTab = 'transactions' | 'docs';
 
 	// Active tab
 	let activeTab = $state<LedgerTab>('transactions');
 
 	// Shared metadata & transactions state
-	let transactions = $state<Transaction[]>([]);
+	let transactions = $state<LedgerTransaction[]>([]);
+	let reimbursementSummary = $state<ReimbursementSummary | null>(null);
 	let accounts = $state<Account[]>([]);
 	let categories = $state<Category[]>([]);
 	let rules = $state<CategorizationRule[]>([]);
 	let loadingTx = $state(true);
 	let txError = $state('');
+	let togglingReimbId = $state<number | null>(null);
 
 	// Transaction filters
 	let search = $state('');
 	let filterMonth = $state(true);
 	let filterAccountId = $state('');
 	let filterCategoryId = $state('');
+	let dateFrom = $state('');
+	let dateTo = $state('');
+	let minAmount = $state('');
+	let maxAmount = $state('');
+	let cashflowOnly = $state(false);
+	let showRangeFilters = $state(false);
 	let lastAppliedSearch = '';
 
 	// Manual transaction modal
@@ -139,7 +160,9 @@
 		txError = '';
 		try {
 			const params = new URLSearchParams();
-			if (filterMonth && appState.month) params.set('month', appState.month);
+			if (filterMonth && appState.month && !dateFrom && !dateTo) {
+				params.set('month', appState.month);
+			}
 			if (filterAccountId) params.set('account_id', filterAccountId);
 			if (filterCategoryId === 'uncategorized') {
 				params.set('uncategorized', 'true');
@@ -147,11 +170,22 @@
 				params.set('category_id', filterCategoryId);
 			}
 			if (search.trim()) params.set('q', search.trim());
+			if (dateFrom) params.set('date_from', dateFrom);
+			if (dateTo) params.set('date_to', dateTo);
+			if (minAmount.trim() !== '') params.set('min_amount', minAmount.trim());
+			if (maxAmount.trim() !== '') params.set('max_amount', maxAmount.trim());
+			if (cashflowOnly) params.set('cashflow_only', 'true');
 			params.set('limit', '200');
-			const res = await apiFetch<{ items?: Transaction[] } | Transaction[]>(
-				`/api/transactions?${params.toString()}`
-			);
-			transactions = Array.isArray(res) ? res : (res.items ?? []);
+			const res = await apiFetch<
+				{ items?: LedgerTransaction[]; reimbursement_summary?: ReimbursementSummary } | LedgerTransaction[]
+			>(`/api/transactions?${params.toString()}`);
+			if (Array.isArray(res)) {
+				transactions = res;
+				reimbursementSummary = null;
+			} else {
+				transactions = res.items ?? [];
+				reimbursementSummary = res.reimbursement_summary ?? null;
+			}
 		} catch (err) {
 			txError = err instanceof ApiError ? err.detail : 'Failed to load transactions.';
 		} finally {
@@ -211,11 +245,17 @@
 		search = '';
 		filterAccountId = '';
 		filterCategoryId = '';
+		dateFrom = '';
+		dateTo = '';
+		minAmount = '';
+		maxAmount = '';
+		cashflowOnly = false;
 		lastAppliedSearch = '';
 		const params = new URLSearchParams();
 		if (activeTab === 'docs') params.set('tab', 'docs');
 		const qs = params.toString();
 		void goto(qs ? `/ledger?${qs}` : '/ledger', { replaceState: true, noScroll: true });
+		void loadTransactions();
 	}
 
 	// Sync URL query params into state
@@ -265,11 +305,17 @@
 		const _fm = filterMonth;
 		const _a = filterAccountId;
 		const _c = filterCategoryId;
+		const _df = dateFrom;
+		const _dt = dateTo;
+		const _cf = cashflowOnly;
 		const _v = appState.dataVersion;
 		void _m;
 		void _fm;
 		void _a;
 		void _c;
+		void _df;
+		void _dt;
+		void _cf;
 		void _v;
 		void loadTransactions();
 	});
@@ -298,26 +344,21 @@
 	});
 
 	// Tab 1 actions
-	async function updateCategory(tx: Transaction, newCatIdStr: string) {
+	async function updateCategory(tx: LedgerTransaction, newCatIdStr: string) {
 		const catId = newCatIdStr ? Number(newCatIdStr) : null;
 		try {
 			await apiFetch(`/api/transactions/${tx.id}`, {
 				method: 'PATCH',
 				body: JSON.stringify({ category_id: catId })
 			});
-			const cat = categories.find((c) => c.id === catId);
-			transactions = transactions.map((row) =>
-				row.id === tx.id
-					? { ...row, category_id: catId, category_name: cat?.name ?? 'Uncategorized' }
-					: row
-			);
 			appState.notify('Category updated');
+			await loadTransactions();
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update category', 'err');
 		}
 	}
 
-	async function toggleTransfer(tx: Transaction) {
+	async function toggleTransfer(tx: LedgerTransaction) {
 		try {
 			await apiFetch(`/api/transactions/${tx.id}`, {
 				method: 'PATCH',
@@ -328,6 +369,26 @@
 			);
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to toggle transfer', 'err');
+		}
+	}
+
+	async function toggleReimbursement(tx: LedgerTransaction) {
+		const nextVal = !tx.is_reimbursement;
+		togglingReimbId = tx.id;
+		try {
+			await apiFetch(`/api/transactions/${tx.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ is_reimbursement: nextVal })
+			});
+			await loadTransactions();
+			appState.notify(nextVal ? 'Marked as reimbursable' : 'Unmarked reimbursable');
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : 'Failed to toggle reimbursement flag',
+				'err'
+			);
+		} finally {
+			if (togglingReimbId === tx.id) togglingReimbId = null;
 		}
 	}
 
@@ -649,13 +710,41 @@
 
 	let totalInflow = $derived(
 		transactions
-			.filter((t) => !t.is_transfer && Number(t.amount) > 0)
+			.filter(
+				(t) =>
+					!t.is_transfer &&
+					t.is_cashflow_account !== false &&
+					!t.is_reimbursement &&
+					Number(t.amount) > 0
+			)
 			.reduce((sum, t) => sum + Number(t.amount), 0)
 	);
 	let totalOutflow = $derived(
 		transactions
-			.filter((t) => !t.is_transfer && Number(t.amount) < 0)
+			.filter(
+				(t) =>
+					!t.is_transfer &&
+					t.is_cashflow_account !== false &&
+					!t.is_reimbursement &&
+					Number(t.amount) < 0
+			)
 			.reduce((sum, t) => sum + Math.abs(Number(t.amount)), 0)
+	);
+	let hasAnyFilter = $derived(
+		Boolean(
+			filterCategoryId ||
+				filterAccountId ||
+				search.trim() ||
+				dateFrom ||
+				dateTo ||
+				minAmount.trim() !== '' ||
+				maxAmount.trim() !== '' ||
+				cashflowOnly
+		)
+	);
+	let activeRangeFilterCount = $derived(
+		[dateFrom, dateTo, minAmount.trim(), maxAmount.trim(), cashflowOnly ? '1' : ''].filter(Boolean)
+			.length
 	);
 	let pendingReviewCount = $derived(
 		intakeDocs.filter(
@@ -668,14 +757,24 @@
 <div class="row-between">
 	<div>
 		<h2 style="margin: 0; font-size: 20px;">Ledger</h2>
-		<p class="card-subtitle num">
+		<div class="row card-subtitle num" style="gap: 8px; margin-top: 2px;">
 			{#if activeTab === 'transactions'}
-				{transactions.length} shown · Inflow <span class="pos">{fmtMoney(totalInflow)}</span> · Spending
-				<span class="neg">{fmtMoney(totalOutflow)}</span>
+				<span>
+					{transactions.length} shown · Inflow <span class="pos">{fmtMoney(totalInflow)}</span> ·
+					Spending <span class="neg">{fmtMoney(totalOutflow)}</span>
+				</span>
+				{#if reimbursementSummary && (reimbursementSummary.outflow > 0 || reimbursementSummary.inflow > 0)}
+					<span
+						class="badge badge-sky num"
+						title="Reimbursable outflow {fmtMoney(reimbursementSummary.outflow)} − inflow {fmtMoney(reimbursementSummary.inflow)}"
+					>
+						Pending Reimb: {fmtMoney(reimbursementSummary.net_pending)}
+					</span>
+				{/if}
 			{:else}
-				{intakeDocs.length} intake items · {receipts.length} saved receipts
+				<span>{intakeDocs.length} intake items · {receipts.length} saved receipts</span>
 			{/if}
-		</p>
+		</div>
 	</div>
 
 	<div class="tabs" role="tablist" aria-label="Ledger sections">
@@ -741,42 +840,105 @@
 	<!-- Filter Bar -->
 	<section class="card card-compact themed-form">
 		<form
-			class="filter-grid"
+			class="filter-stack"
 			onsubmit={(e) => {
 				e.preventDefault();
 				void loadTransactions();
 			}}
 		>
-			<input
-				type="search"
-				placeholder="Search merchant, description, notes…"
-				bind:value={search}
-			/>
-			<select bind:value={filterAccountId} aria-label="Filter by account">
-				<option value="">All Accounts</option>
-				{#each accounts as acc (acc.id)}
-					<option value={String(acc.id)}>{acc.code} — {acc.name}</option>
-				{/each}
-			</select>
-			<select bind:value={filterCategoryId} aria-label="Filter by category">
-				<option value="">All Categories</option>
-				<option value="uncategorized">Uncategorized Only</option>
-				{#each categories as cat (cat.id)}
-					<option value={String(cat.id)}>{cat.name}</option>
-				{/each}
-			</select>
-			<div class="row">
-				<label class="checkbox-row" style="font-size: 12.5px;">
-					<input type="checkbox" bind:checked={filterMonth} />
-					<span>{appState.month} only</span>
-				</label>
-				<button type="submit" class="btn btn-sm">Search</button>
-				{#if filterCategoryId || filterAccountId || search.trim()}
-					<button type="button" class="btn btn-ghost btn-sm" onclick={clearFilters}>
-						Clear
+			<div class="filter-grid">
+				<input
+					type="search"
+					placeholder="Search merchant, description, notes…"
+					bind:value={search}
+				/>
+				<select bind:value={filterAccountId} aria-label="Filter by account">
+					<option value="">All Accounts</option>
+					{#each accounts as acc (acc.id)}
+						<option value={String(acc.id)}>{acc.code} — {acc.name}</option>
+					{/each}
+				</select>
+				<select bind:value={filterCategoryId} aria-label="Filter by category">
+					<option value="">All Categories</option>
+					<option value="uncategorized">Uncategorized Only</option>
+					{#each categories as cat (cat.id)}
+						<option value={String(cat.id)}>{cat.name}</option>
+					{/each}
+				</select>
+				<div class="row" style="gap: 6px;">
+					<label class="checkbox-row" style="font-size: 12.5px;">
+						<input type="checkbox" bind:checked={filterMonth} disabled={Boolean(dateFrom || dateTo)} />
+						<span>{appState.month} only</span>
+					</label>
+					<button
+						type="button"
+						class="btn btn-ghost btn-sm"
+						aria-expanded={showRangeFilters || activeRangeFilterCount > 0}
+						onclick={() => (showRangeFilters = !showRangeFilters)}
+					>
+						Range{#if activeRangeFilterCount > 0} ({activeRangeFilterCount}){/if}
 					</button>
-				{/if}
+					<button type="submit" class="btn btn-sm">Search</button>
+					{#if hasAnyFilter}
+						<button type="button" class="btn btn-ghost btn-sm" onclick={clearFilters}>
+							Clear
+						</button>
+					{/if}
+				</div>
 			</div>
+
+			{#if showRangeFilters || activeRangeFilterCount > 0}
+				<div class="filter-range-row">
+					<div class="range-field">
+						<label for="ledger-date-from">Date From</label>
+						<input
+							id="ledger-date-from"
+							type="date"
+							bind:value={dateFrom}
+							onchange={() => {
+								if (dateFrom) filterMonth = false;
+							}}
+						/>
+					</div>
+					<div class="range-field">
+						<label for="ledger-date-to">Date To</label>
+						<input
+							id="ledger-date-to"
+							type="date"
+							bind:value={dateTo}
+							onchange={() => {
+								if (dateTo) filterMonth = false;
+							}}
+						/>
+					</div>
+					<div class="range-field">
+						<label for="ledger-min-amt">Min $</label>
+						<input
+							id="ledger-min-amt"
+							type="number"
+							step="0.01"
+							min="0"
+							placeholder="0.00"
+							bind:value={minAmount}
+						/>
+					</div>
+					<div class="range-field">
+						<label for="ledger-max-amt">Max $</label>
+						<input
+							id="ledger-max-amt"
+							type="number"
+							step="0.01"
+							min="0"
+							placeholder="Any"
+							bind:value={maxAmount}
+						/>
+					</div>
+					<label class="checkbox-row range-cashflow-toggle" style="font-size: 12.5px;">
+						<input type="checkbox" bind:checked={cashflowOnly} />
+						<span>Cashflow only</span>
+					</label>
+				</div>
+			{/if}
 		</form>
 	</section>
 
@@ -790,8 +952,8 @@
 			<p class="muted" style="margin: 0;">Loading transactions…</p>
 		{:else if transactions.length === 0}
 			<div class="empty-state">
-				No transactions match your current filters. Try unchecking "{appState.month} only", adding a
-				manual entry, or importing CSV/OFX.
+				No transactions match your current filters. Try unchecking "{appState.month} only", widening
+				your date or dollar range, adding a manual entry, or importing CSV/OFX.
 			</div>
 		{:else}
 			<div class="table-wrap">
@@ -808,6 +970,7 @@
 					</thead>
 					<tbody>
 						{#each transactions as tx (tx.id)}
+							{@const isNonCashflow = tx.is_cashflow_account === false}
 							<tr>
 								<td class="num muted" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 								<td>
@@ -835,6 +998,9 @@
 								</td>
 								<td>
 									<div class="row" style="gap: 5px;">
+										{#if isNonCashflow}
+											<span class="badge">Non-Cashflow</span>
+										{/if}
 										{#if tx.is_pending}
 											<span class="badge badge-amber">Pending</span>
 										{/if}
@@ -847,6 +1013,17 @@
 											onclick={() => toggleTransfer(tx)}
 										>
 											{tx.is_transfer ? 'Transfer' : 'Std'}
+										</button>
+										<button
+											type="button"
+											class="badge"
+											class:badge-sky={Boolean(tx.is_reimbursement)}
+											style="cursor: pointer;"
+											disabled={togglingReimbId === tx.id}
+											title="Click to toggle employer reimbursement exclusion"
+											onclick={() => toggleReimbursement(tx)}
+										>
+											Reimbursable
 										</button>
 										{#if tx.has_receipt || tx.receipt_id}
 											<button
@@ -862,8 +1039,9 @@
 								</td>
 								<td
 									class="right num"
-									class:pos={Number(tx.amount) > 0}
-									class:neg={Number(tx.amount) < 0}
+									class:dim={isNonCashflow}
+									class:pos={!isNonCashflow && Number(tx.amount) > 0}
+									class:neg={!isNonCashflow && Number(tx.amount) < 0}
 									style="font-weight: 700; white-space: nowrap;"
 								>
 									{fmtSignedMoney(tx.amount)}
@@ -1615,27 +1793,68 @@
 	.themed-form :global(input[type='search']),
 	.themed-form :global(select),
 	.themed-form :global(textarea) {
-		background: var(--surface-2);
+		background: var(--input-bg);
 		color: var(--text);
 		border-color: var(--border-strong);
 		color-scheme: inherit;
 	}
 
+	.filter-stack {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
 	.filter-grid {
 		display: grid;
-		grid-template-columns: 1.5fr 1fr 1fr auto;
+		grid-template-columns: 1.4fr 1fr 1fr auto;
 		gap: 10px;
 		align-items: center;
+	}
+
+	.filter-range-row {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+		gap: 10px;
+		align-items: end;
+		padding-top: 10px;
+		border-top: 1px solid var(--border);
+	}
+
+	.range-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.range-field label {
+		font-size: 11.5px;
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+
+	.range-cashflow-toggle {
+		padding-bottom: 8px;
+		white-space: nowrap;
 	}
 
 	@media (max-width: 960px) {
 		.filter-grid {
 			grid-template-columns: 1fr 1fr;
 		}
+		.filter-range-row {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+		.range-cashflow-toggle {
+			padding-bottom: 0;
+		}
 	}
 
 	@media (max-width: 600px) {
 		.filter-grid {
+			grid-template-columns: 1fr;
+		}
+		.filter-range-row {
 			grid-template-columns: 1fr;
 		}
 	}

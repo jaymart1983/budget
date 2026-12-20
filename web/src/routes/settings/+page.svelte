@@ -137,12 +137,12 @@
 	let aiSettings = $state<AiSettingsState>({
 		gemini_configured: false,
 		key_source: 'none',
-		gemini_model: 'gemini-2.5-flash',
-		default_model: 'gemini-2.5-flash',
-		available_models: ['gemini-2.5-flash', 'gemini-2.5-pro']
+		gemini_model: 'gemini-3.8-flash',
+		default_model: 'gemini-3.8-flash',
+		available_models: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen', 'gemini-4-neon']
 	});
 	let aiKeyInput = $state('');
-	let aiModelInput = $state('gemini-2.5-flash');
+	let aiModelInput = $state('gemini-3.8-flash');
 	let savingAi = $state(false);
 	let clearingAi = $state(false);
 
@@ -285,12 +285,12 @@
 			aiSettings = {
 				gemini_configured: Boolean(aiRes.gemini_configured),
 				key_source: aiRes.key_source ?? 'none',
-				gemini_model: aiRes.gemini_model || 'gemini-2.5-flash',
-				default_model: aiRes.default_model || 'gemini-2.5-flash',
+				gemini_model: aiRes.gemini_model || 'gemini-3.8-flash',
+				default_model: aiRes.default_model || 'gemini-3.8-flash',
 				available_models:
 					aiRes.available_models && aiRes.available_models.length > 0
 						? aiRes.available_models
-						: ['gemini-2.5-flash', 'gemini-2.5-pro']
+						: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen', 'gemini-4-neon']
 			};
 			aiModelInput = aiSettings.gemini_model;
 

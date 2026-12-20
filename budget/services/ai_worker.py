@@ -21,7 +21,7 @@ from budget.services.reconciler import match_receipt_to_transaction
 
 log = logging.getLogger("budget.services.ai_worker")
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _VALID_INTAKE_TYPES = frozenset({"paystub", "tax_form", "receipt", "bill_statement"})

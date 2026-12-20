@@ -951,7 +951,7 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             assert stub_res.status_code == 201
 
             inc_sum = (await client.get("/api/income/summary", params={"year": 2026})).json()
-            assert inc_sum["ytd_summary"]["gross_pay"] >= 6500.0
+            assert inc_sum["ytd_summary"]["gross"] >= 6500.0
 
             tax_2026 = (await client.get("/api/taxes/estimate", params={"year": 2026})).json()
             assert tax_2026["estimate"]["states"][0]["state"] == "ID"

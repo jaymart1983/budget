@@ -203,7 +203,8 @@ async def get_dashboard(
                     c.rollover_enabled,
                     c.rollover_balance,
                     c.color,
-                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spent
+                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spent,
+                    COUNT(t.id) FILTER (WHERE t.amount < 0) AS transaction_count
                 FROM fin.categories c
                 LEFT JOIN fin.transactions t
                     ON t.category_id = c.id
@@ -237,8 +238,47 @@ async def get_dashboard(
                         "rollover_enabled": r["rollover_enabled"],
                         "rollover_balance": float(to_decimal(r["rollover_balance"])),
                         "color": r["color"],
+                        "transaction_count": int(r["transaction_count"] or 0),
+                        "is_uncategorized": False,
                     }
                 )
+
+            await cur.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) ELSE 0 END), 0) AS spent,
+                    COUNT(t.id) FILTER (WHERE t.amount < 0) AS transaction_count
+                FROM fin.transactions t
+                JOIN fin.accounts a ON a.id = t.account_id
+                WHERE a.is_active = TRUE
+                  AND t.category_id IS NULL
+                  AND t.posted_date >= %s AND t.posted_date < %s
+                  AND t.is_transfer = FALSE
+                """,
+                (month_start, month_end),
+            )
+            uncat = await cur.fetchone()
+            if uncat and to_decimal(uncat["spent"]) > 0:
+                uncat_spent = to_decimal(uncat["spent"])
+                category_progress.append(
+                    {
+                        "category_id": 0,
+                        "name": "Uncategorized",
+                        "category_name": "Uncategorized",
+                        "group_name": "Needs Review",
+                        "kind": "expense",
+                        "monthly_target": 0.0,
+                        "spent": float(uncat_spent),
+                        "remaining": float(-uncat_spent),
+                        "pct_used": 0.0,
+                        "rollover_enabled": False,
+                        "rollover_balance": 0.0,
+                        "color": "#64748b",
+                        "transaction_count": int(uncat["transaction_count"] or 0),
+                        "is_uncategorized": True,
+                    }
+                )
+                category_progress.sort(key=lambda item: (-item["spent"], item["category_name"]))
 
             await cur.execute(
                 """

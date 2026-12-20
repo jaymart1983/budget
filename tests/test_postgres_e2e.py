@@ -752,8 +752,64 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             assert dash_prop["net_worth"]["property_and_vehicles"] == 678000.0
             assert dash_prop["net_worth"]["total_assets"] >= 678000.0
 
+            # Verify category drill-down filters (exclude_transfers + uncategorized) and transaction_count
+            cats_res = (await client.get("/api/categories")).json()["items"]
+            groc_cat = next(c for c in cats_res if "Grocer" in c["name"] or c["kind"] == "expense")
+            drill_month = "2026-04"
+            wf_id = next(a["id"] for a in accts_after_restore["accounts"] if a["code"] == "WF-J")
 
+            for payload in (
+                {
+                    "account_id": wf_id,
+                    "posted_date": "2026-04-05",
+                    "amount": -85.50,
+                    "merchant_name": "TRADER JOES",
+                    "description": "Trader Joes Grocery",
+                    "category_id": groc_cat["id"],
+                    "is_transfer": False,
+                },
+                {
+                    "account_id": wf_id,
+                    "posted_date": "2026-04-06",
+                    "amount": -200.00,
+                    "merchant_name": "INTERNAL TRANSFER",
+                    "description": "Transfer test",
+                    "category_id": groc_cat["id"],
+                    "is_transfer": True,
+                },
+                {
+                    "account_id": wf_id,
+                    "posted_date": "2026-04-07",
+                    "amount": -42.25,
+                    "merchant_name": "MYSTERY SHOP",
+                    "description": "Uncategorized purchase",
+                    "category_id": None,
+                    "is_transfer": False,
+                },
+            ):
+                r_tx = await client.post("/api/transactions", json=payload, headers=origin_hdr)
+                assert r_tx.status_code == 201
 
+            dash_drill = (await client.get("/api/dashboard/summary", params={"month": drill_month})).json()
+            groc_prog = next(c for c in dash_drill["category_progress"] if c["category_id"] == groc_cat["id"])
+            assert groc_prog["spent"] == 85.5
+            assert groc_prog["transaction_count"] == 1
+            uncat_prog = next(c for c in dash_drill["category_progress"] if c.get("is_uncategorized"))
+            assert uncat_prog["spent"] == 42.25
+            assert uncat_prog["transaction_count"] == 1
 
+            cat_drill_txs = (
+                await client.get(
+                    "/api/transactions",
+                    params={"month": drill_month, "category_id": groc_cat["id"], "exclude_transfers": "true"},
+                )
+            ).json()["items"]
+            assert [t["merchant_name"] for t in cat_drill_txs] == ["TRADER JOES"]
 
-
+            uncat_drill_txs = (
+                await client.get(
+                    "/api/transactions",
+                    params={"month": drill_month, "uncategorized": "true", "exclude_transfers": "true"},
+                )
+            ).json()["items"]
+            assert [t["merchant_name"] for t in uncat_drill_txs] == ["MYSTERY SHOP"]

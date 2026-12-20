@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { page } from '$app/stores';
+	import { goto } from '$app/navigation';
 	import {
 		apiFetch,
 		ApiError,
@@ -25,6 +27,7 @@
 	let filterMonth = $state(true);
 	let filterAccountId = $state('');
 	let filterCategoryId = $state('');
+	let lastAppliedSearch = '';
 
 	// Manual transaction modal
 	let showAddModal = $state(false);
@@ -85,7 +88,11 @@
 			const params = new URLSearchParams();
 			if (filterMonth && appState.month) params.set('month', appState.month);
 			if (filterAccountId) params.set('account_id', filterAccountId);
-			if (filterCategoryId) params.set('category_id', filterCategoryId);
+			if (filterCategoryId === 'uncategorized') {
+				params.set('uncategorized', 'true');
+			} else if (filterCategoryId) {
+				params.set('category_id', filterCategoryId);
+			}
 			if (search.trim()) params.set('q', search.trim());
 			params.set('limit', '200');
 			const res = await apiFetch<{ items?: Transaction[] } | Transaction[]>(
@@ -99,13 +106,51 @@
 		}
 	}
 
+	function clearFilters() {
+		search = '';
+		filterAccountId = '';
+		filterCategoryId = '';
+		lastAppliedSearch = '';
+		if ($page.url.search) {
+			void goto('/transactions', { replaceState: true, noScroll: true });
+		}
+	}
+
+	$effect(() => {
+		const qs = $page.url.search;
+		if (qs && qs !== lastAppliedSearch) {
+			lastAppliedSearch = qs;
+			const sp = $page.url.searchParams;
+			const m = sp.get('month');
+			if (m && /^\d{4}-\d{2}$/.test(m)) {
+				appState.month = m;
+				filterMonth = true;
+			}
+			const uncat = sp.get('uncategorized');
+			const cid = sp.get('category_id');
+			if (uncat === '1' || uncat === 'true') {
+				filterCategoryId = 'uncategorized';
+			} else if (cid) {
+				filterCategoryId = cid;
+			}
+			const aid = sp.get('account_id');
+			if (aid) {
+				filterAccountId = aid;
+			}
+			const qParam = sp.get('q');
+			if (qParam !== null) {
+				search = qParam;
+			}
+		}
+	});
+
 	$effect(() => {
 		void appState.dataVersion;
 		void loadMeta();
 	});
 
 	$effect(() => {
-		// Re-run whenever global month, filters, or Gemini mutations change
+		// Re-run whenever global month, filters, or MCP mutations change
 		const _m = appState.month;
 		const _fm = filterMonth;
 		const _a = filterAccountId;
@@ -355,6 +400,7 @@
 		</select>
 		<select bind:value={filterCategoryId} aria-label="Filter by category">
 			<option value="">All Categories</option>
+			<option value="uncategorized">Uncategorized Only</option>
 			{#each categories as cat (cat.id)}
 				<option value={String(cat.id)}>{cat.name}</option>
 			{/each}
@@ -365,6 +411,9 @@
 				<span>{appState.month} only</span>
 			</label>
 			<button type="submit" class="btn btn-sm">Search</button>
+			{#if filterCategoryId || filterAccountId || search.trim()}
+				<button type="button" class="btn btn-ghost btn-sm" onclick={clearFilters}>Clear</button>
+			{/if}
 		</div>
 	</form>
 </section>

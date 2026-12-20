@@ -138,6 +138,8 @@ export interface CategoryProgress {
 	rollover_enabled: boolean;
 	rollover_balance: number;
 	color?: string;
+	transaction_count?: number;
+	is_uncategorized?: boolean;
 }
 
 export interface AiInsight {

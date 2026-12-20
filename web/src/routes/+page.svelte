@@ -8,7 +8,10 @@
 		fmtSignedMoney,
 		monthLabel,
 		progressColor,
-		type DashboardSummary
+		type Category,
+		type CategoryProgress,
+		type DashboardSummary,
+		type Transaction
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
 
@@ -16,8 +19,16 @@
 	let loading = $state(true);
 	let errorMsg = $state('');
 
-	async function loadDashboard(month: string) {
-		loading = true;
+	// Category drill-down state
+	let expandedCategoryId = $state<number | null>(null);
+	let drillTransactions = $state<Transaction[]>([]);
+	let drillCategories = $state<Category[]>([]);
+	let drillLoading = $state(false);
+	let drillError = $state('');
+	let drillRequestSeq = 0;
+
+	async function loadDashboard(month: string, silent = false) {
+		if (!silent) loading = true;
 		errorMsg = '';
 		try {
 			summary = await apiFetch<DashboardSummary>(
@@ -26,8 +37,76 @@
 		} catch (err) {
 			errorMsg = err instanceof ApiError ? err.detail : 'Failed to load dashboard summary.';
 		} finally {
-			loading = false;
+			if (!silent) loading = false;
 		}
+	}
+
+	async function toggleCategoryDrilldown(cat: CategoryProgress) {
+		if (expandedCategoryId === cat.category_id) {
+			expandedCategoryId = null;
+			drillTransactions = [];
+			drillError = '';
+			return;
+		}
+		expandedCategoryId = cat.category_id;
+		await fetchCategoryTransactions(cat);
+	}
+
+	async function fetchCategoryTransactions(cat: CategoryProgress) {
+		const seq = ++drillRequestSeq;
+		drillLoading = true;
+		drillError = '';
+		drillTransactions = [];
+		try {
+			const params = new URLSearchParams({
+				month: appState.month,
+				exclude_transfers: 'true',
+				limit: '200'
+			});
+			if (cat.is_uncategorized || cat.category_id === 0) {
+				params.set('uncategorized', 'true');
+			} else {
+				params.set('category_id', String(cat.category_id));
+			}
+			const res = await apiFetch<{ items?: Transaction[]; categories?: Category[] }>(
+				`/api/transactions?${params.toString()}`
+			);
+			if (seq !== drillRequestSeq) return;
+			drillTransactions = res.items ?? [];
+			if (Array.isArray(res.categories) && res.categories.length > 0) {
+				drillCategories = res.categories;
+			}
+		} catch (err) {
+			if (seq !== drillRequestSeq) return;
+			drillError = err instanceof ApiError ? err.detail : 'Failed to load category transactions.';
+		} finally {
+			if (seq === drillRequestSeq) drillLoading = false;
+		}
+	}
+
+	async function recategorizeDrillTx(tx: Transaction, newCatIdStr: string) {
+		const newCatId = newCatIdStr ? Number(newCatIdStr) : null;
+		try {
+			await apiFetch(`/api/transactions/${tx.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ category_id: newCatId })
+			});
+			drillTransactions = drillTransactions.filter((row) => row.id !== tx.id);
+			appState.notify('Category updated');
+			await loadDashboard(appState.month, true);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update category', 'err');
+		}
+	}
+
+	function ledgerDrillHref(cat: CategoryProgress): string {
+		const params = new URLSearchParams({ month: appState.month });
+		if (cat.is_uncategorized || cat.category_id === 0) {
+			params.set('uncategorized', '1');
+		} else {
+			params.set('category_id', String(cat.category_id));
+		}
+		return `/transactions?${params.toString()}`;
 	}
 
 	async function dismissInsight(id: number) {
@@ -51,6 +130,9 @@
 	$effect(() => {
 		const m = appState.month;
 		void appState.dataVersion;
+		expandedCategoryId = null;
+		drillTransactions = [];
+		drillError = '';
 		void loadDashboard(m);
 	});
 
@@ -263,7 +345,7 @@
 			<div class="card-header">
 				<div>
 					<h3 class="card-title">Category Spending vs Target</h3>
-					<p class="card-subtitle">Green &lt;80%, amber 80–99%, red over target</p>
+					<p class="card-subtitle">Tap any category to see transactions · Green &lt;80%, amber 80–99%, red over</p>
 				</div>
 				<a class="btn btn-ghost btn-sm" href="/transactions">View Ledger</a>
 			</div>
@@ -271,46 +353,142 @@
 			{#if summary.category_progress.length === 0}
 				<div class="empty-state">No category spending recorded for this month yet.</div>
 			{:else}
-				<div class="stack">
+				<div class="cat-list">
 					{#each summary.category_progress as cat (cat.category_id)}
 						{@const color = progressColor(cat.pct_used)}
-						<div class="cat-row">
-							<div class="row-between" style="margin-bottom: 5px;">
-								<div class="row" style="gap: 7px;">
-									<span
-										class="cat-dot"
-										style:background={cat.color || 'var(--emerald)'}
-									></span>
-									<strong>{cat.category_name}</strong>
-									{#if cat.rollover_enabled}
-										<span class="badge badge-violet num">
-											Rollover {fmtMoney(cat.rollover_balance, true)}
-										</span>
-									{/if}
-								</div>
-								<div class="num" style="font-size: 13px;">
-									<strong>{fmtMoney(cat.spent)}</strong>
+						{@const isExpanded = expandedCategoryId === cat.category_id}
+						<div class="cat-row" class:expanded={isExpanded}>
+							<button
+								type="button"
+								class="cat-row-btn"
+								aria-expanded={isExpanded}
+								onclick={() => toggleCategoryDrilldown(cat)}
+							>
+								<div class="cat-row-main">
+									<div class="row-between" style="gap: 8px;">
+										<div class="row" style="gap: 7px; min-width: 0;">
+											<span
+												class="cat-dot"
+												style:background={cat.color || 'var(--emerald)'}
+											></span>
+											<strong class="cat-name">{cat.category_name}</strong>
+											{#if (cat.transaction_count ?? 0) > 0}
+												<span class="cat-count num">{cat.transaction_count}</span>
+											{/if}
+											{#if cat.rollover_enabled}
+												<span class="badge badge-violet num">
+													Rollover {fmtMoney(cat.rollover_balance, true)}
+												</span>
+											{/if}
+										</div>
+										<div class="row num" style="gap: 6px; font-size: 13px; flex-shrink: 0;">
+											<strong>{fmtMoney(cat.spent)}</strong>
+											{#if cat.monthly_target > 0}
+												<span class="muted"> / {fmtMoney(cat.monthly_target)}</span>
+												<span
+													class:pos={color === 'green'}
+													class:warn={color === 'amber'}
+													class:neg={color === 'red'}
+												>
+													{fmtPct(cat.pct_used, 0)}
+												</span>
+											{/if}
+											<span class="cat-chevron" class:open={isExpanded} aria-hidden="true">›</span>
+										</div>
+									</div>
 									{#if cat.monthly_target > 0}
-										<span class="muted"> / {fmtMoney(cat.monthly_target)}</span>
-										<span
-											style="margin-left: 6px;"
-											class:pos={color === 'green'}
-											class:warn={color === 'amber'}
-											class:neg={color === 'red'}
-										>
-											{fmtPct(cat.pct_used, 0)}
-										</span>
+										<div class="progress progress-sm" style="margin-top: 6px;">
+											<div
+												class="progress-fill"
+												class:amber={color === 'amber'}
+												class:red={color === 'red'}
+												style:width="{Math.min(100, cat.pct_used)}%"
+											></div>
+										</div>
 									{/if}
 								</div>
-							</div>
-							{#if cat.monthly_target > 0}
-								<div class="progress progress-sm">
-									<div
-										class="progress-fill"
-										class:amber={color === 'amber'}
-										class:red={color === 'red'}
-										style:width="{Math.min(100, cat.pct_used)}%"
-									></div>
+							</button>
+
+							{#if isExpanded}
+								<div class="cat-drilldown">
+									{#if drillLoading}
+										<p class="muted" style="margin: 0; font-size: 12.5px;">Loading transactions…</p>
+									{:else if drillError}
+										<p class="neg" style="margin: 0; font-size: 12.5px;">{drillError}</p>
+									{:else if drillTransactions.length === 0}
+										<div class="row-between" style="gap: 8px;">
+											<span class="muted" style="font-size: 12.5px;">
+												No non-transfer transactions in {monthLabel(appState.month)}.
+											</span>
+											<a class="btn btn-ghost btn-xs" href={ledgerDrillHref(cat)}>
+												Open in Ledger →
+											</a>
+										</div>
+									{:else}
+										<div class="drill-tx-list">
+											{#each drillTransactions as tx (tx.id)}
+												<div class="drill-tx-row">
+													<div class="drill-tx-info">
+														<div class="drill-tx-title">
+															{tx.merchant_name || tx.description}
+														</div>
+														<div class="drill-tx-meta">
+															<span class="num">{fmtDate(tx.posted_date)}</span>
+															{#if tx.account_code}
+																<span>·</span>
+																<span>{tx.account_code}</span>
+															{/if}
+															{#if tx.is_pending}
+																<span class="badge badge-amber" style="font-size: 10px; padding: 1px 5px;">Pending</span>
+															{/if}
+															{#if tx.has_receipt}
+																<span class="badge badge-green" style="font-size: 10px; padding: 1px 5px;">Receipt</span>
+															{/if}
+														</div>
+														{#if tx.description && tx.description !== tx.merchant_name}
+															<div class="drill-tx-desc">{tx.description}</div>
+														{/if}
+													</div>
+													<div class="drill-tx-right">
+														<span
+															class="num drill-tx-amt"
+															class:pos={tx.amount > 0}
+															class:neg={tx.amount < 0}
+														>
+															{fmtSignedMoney(tx.amount)}
+														</span>
+														{#if drillCategories.length > 0}
+															<select
+																class="drill-cat-select"
+																aria-label="Reassign category for {tx.merchant_name || tx.description}"
+																value={tx.category_id ? String(tx.category_id) : ''}
+																onchange={(e) =>
+																	recategorizeDrillTx(
+																		tx,
+																		(e.currentTarget as HTMLSelectElement).value
+																	)}
+															>
+																<option value="">Uncategorized</option>
+																{#each drillCategories as c (c.id)}
+																	<option value={String(c.id)}>{c.name}</option>
+																{/each}
+															</select>
+														{/if}
+													</div>
+												</div>
+											{/each}
+										</div>
+										<div class="drill-footer">
+											<span class="dim num" style="font-size: 12px;">
+												{drillTransactions.length}
+												{drillTransactions.length === 1 ? 'transaction' : 'transactions'}
+												in {monthLabel(appState.month)}
+											</span>
+											<a class="btn btn-ghost btn-xs" href={ledgerDrillHref(cat)}>
+												Open in Ledger →
+											</a>
+										</div>
+									{/if}
 								</div>
 							{/if}
 						</div>
@@ -363,7 +541,23 @@
 											{/if}
 										</div>
 									</td>
-									<td class="muted">{tx.category_name || 'Uncategorized'}</td>
+									<td class="muted">
+										{#if tx.category_id}
+											<a
+												class="muted"
+												href="/transactions?month={encodeURIComponent(appState.month)}&category_id={tx.category_id}"
+											>
+												{tx.category_name || 'Uncategorized'}
+											</a>
+										{:else}
+											<a
+												class="muted"
+												href="/transactions?month={encodeURIComponent(appState.month)}&uncategorized=1"
+											>
+												Uncategorized
+											</a>
+										{/if}
+									</td>
 									<td
 										class="right num"
 										class:pos={tx.amount > 0}
@@ -409,8 +603,12 @@
 		flex-direction: column;
 	}
 
+	.cat-list {
+		display: flex;
+		flex-direction: column;
+	}
+
 	.cat-row {
-		padding: 6px 0;
 		border-bottom: 1px solid var(--border);
 	}
 
@@ -418,10 +616,166 @@
 		border-bottom: none;
 	}
 
+	.cat-row.expanded {
+		background: rgba(22, 32, 51, 0.55);
+		border-radius: 10px;
+		border-bottom-color: transparent;
+		margin: 4px -6px;
+		padding: 0 6px 8px;
+	}
+
+	.cat-row-btn {
+		width: 100%;
+		background: transparent;
+		border: none;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		padding: 10px 6px;
+		margin: 0 -6px;
+		border-radius: 9px;
+		cursor: pointer;
+		display: block;
+		transition: background 0.14s ease;
+	}
+
+	.cat-row-btn:hover {
+		background: var(--surface-hover);
+	}
+
+	.cat-row.expanded .cat-row-btn {
+		margin: 0;
+		padding: 10px 4px;
+	}
+
+	.cat-row.expanded .cat-row-btn:hover {
+		background: transparent;
+	}
+
+	.cat-row-main {
+		width: 100%;
+	}
+
+	.cat-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.cat-count {
+		font-size: 11px;
+		color: var(--text-dim);
+		background: rgba(148, 163, 184, 0.12);
+		padding: 1px 6px;
+		border-radius: 999px;
+		flex-shrink: 0;
+	}
+
+	.cat-chevron {
+		color: var(--text-dim);
+		font-size: 16px;
+		line-height: 1;
+		display: inline-block;
+		transition: transform 0.16s ease, color 0.16s ease;
+	}
+
+	.cat-chevron.open {
+		transform: rotate(90deg);
+		color: var(--emerald-bright);
+	}
+
 	.cat-dot {
 		width: 9px;
 		height: 9px;
 		border-radius: 999px;
 		flex-shrink: 0;
+	}
+
+	.cat-drilldown {
+		margin-top: 2px;
+		padding: 10px 10px 6px;
+		background: var(--surface-solid);
+		border: 1px solid var(--border);
+		border-radius: 10px;
+	}
+
+	.drill-tx-list {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.drill-tx-row {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 8px 0;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.drill-tx-row:last-child {
+		border-bottom: none;
+	}
+
+	.drill-tx-info {
+		min-width: 0;
+		flex: 1;
+	}
+
+	.drill-tx-title {
+		font-weight: 600;
+		font-size: 13.5px;
+		word-break: break-word;
+	}
+
+	.drill-tx-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 5px;
+		font-size: 11.5px;
+		color: var(--text-muted);
+		margin-top: 2px;
+	}
+
+	.drill-tx-desc {
+		font-size: 11.5px;
+		color: var(--text-dim);
+		margin-top: 2px;
+		word-break: break-word;
+	}
+
+	.drill-tx-right {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 5px;
+		flex-shrink: 0;
+	}
+
+	.drill-tx-amt {
+		font-weight: 700;
+		font-size: 13.5px;
+		white-space: nowrap;
+	}
+
+	.drill-cat-select {
+		width: auto;
+		max-width: 155px;
+		padding: 3px 6px;
+		font-size: 11.5px;
+		border-radius: 6px;
+		background: var(--surface-2);
+		color: var(--text-muted);
+		border: 1px solid var(--border);
+	}
+
+	.drill-footer {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding-top: 8px;
+		margin-top: 4px;
+		border-top: 1px solid var(--border);
 	}
 </style>

@@ -84,6 +84,8 @@ async def list_transactions(
     q: str = Query(default=""),
     account_id: int | None = Query(default=None),
     category_id: int | None = Query(default=None),
+    uncategorized: bool = Query(default=False),
+    exclude_transfers: bool = Query(default=False),
     month: str | None = Query(default=None),
     include_hidden: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
@@ -102,9 +104,13 @@ async def list_transactions(
     if account_id is not None:
         where.append("t.account_id = %s")
         params.append(account_id)
-    if category_id is not None:
+    if uncategorized:
+        where.append("t.category_id IS NULL")
+    elif category_id is not None:
         where.append("t.category_id = %s")
         params.append(category_id)
+    if exclude_transfers:
+        where.append("t.is_transfer = FALSE")
     if month:
         ms = parse_month(month)
         me = next_month_start(ms)

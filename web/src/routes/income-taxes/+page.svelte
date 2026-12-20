@@ -107,6 +107,9 @@
 		fsa_dependent_care: number;
 		health_insurance: number;
 		bonus_pay: number;
+		ytd_gross?: number | null;
+		ytd_federal_tax?: number | null;
+		ytd_state_tax?: number | null;
 		matched_transaction_id?: number | null;
 		matched_transaction?: {
 			id: number;
@@ -1891,6 +1894,24 @@
 													{/if}
 												</span>
 												<strong class="num">{fmtMoney(stub.matched_transaction.amount)}</strong>
+											</div>
+										{/if}
+
+										{#if stub.ytd_gross != null || stub.ytd_federal_tax != null || stub.ytd_state_tax != null}
+											<div
+												class="banner banner-sky num"
+												style="margin-bottom: 10px; padding: 8px 12px; font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 14px;"
+											>
+												<span>Stub YTD:</span>
+												{#if stub.ytd_gross != null}
+													<span>Gross <strong>{fmtMoney(stub.ytd_gross)}</strong></span>
+												{/if}
+												{#if stub.ytd_federal_tax != null}
+													<span>Federal <strong class="neg">{fmtMoney(stub.ytd_federal_tax)}</strong></span>
+												{/if}
+												{#if stub.ytd_state_tax != null}
+													<span>State ({stub.state_code || 'ID'}) <strong class="neg">{fmtMoney(stub.ytd_state_tax)}</strong></span>
+												{/if}
 											</div>
 										{/if}
 

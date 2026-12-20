@@ -701,19 +701,30 @@ def _enrich_income_source(src: dict[str, Any], actual_bonus_ytd: Decimal = ZERO)
     return out
 
 
-def _compute_income_ytd_and_projection(
-    year: int,
-    sources: list[dict[str, Any]],
-    paystubs: list[dict[str, Any]],
-    *,
-    latest_stubs_by_source: dict[int, dict[str, Any]] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    """Compute YTD totals, projected full-year totals, and IRS annual contribution limit trackers."""
-    ytd: dict[str, Decimal] = {
-        "gross": ZERO,
+_YTD_FED_RE = re.compile(r"fed(?:eral)?\s*(?:income\s*)?(?:tax|withhold|w/?h)|\bfit\b", re.IGNORECASE)
+_YTD_STATE_RE = re.compile(
+    r"state\s*(?:income\s*)?(?:tax|withhold|w/?h)|\bsit\b|\b(?:id|ut|idaho|utah)\s*(?:state\s*)?(?:income\s*)?tax\b",
+    re.IGNORECASE,
+)
+_YTD_SS_RE = re.compile(r"social\s*sec(?:urity)?|\boasdi\b|\bss\s*(?:employee\s*)?tax\b", re.IGNORECASE)
+_YTD_MED_RE = re.compile(r"medicare", re.IGNORECASE)
+_YTD_401K_RE = re.compile(r"401\s*\(?k\)?", re.IGNORECASE)
+_YTD_ROTH_RE = re.compile(r"\broth\b", re.IGNORECASE)
+_YTD_MATCH_RE = re.compile(r"\bmatch\b|employer\s*401", re.IGNORECASE)
+_YTD_HSA_RE = re.compile(r"\bhsa\b|health\s*savings", re.IGNORECASE)
+_YTD_EMPLOYER_RE = re.compile(r"\bemployer\b|\ber\b|\bcompany\b", re.IGNORECASE)
+_YTD_FSA_RE = re.compile(r"dep(?:endent)?\s*care|\bdcfsa\b|\bfsa\b", re.IGNORECASE)
+_YTD_HEALTH_RE = re.compile(r"\bmedical\b|\bhealth\b|\bdental\b|\bvision\b", re.IGNORECASE)
+_YTD_BONUS_RE = re.compile(r"\bbonus\b|\bmbo\b|\bcommission\b|\bsti\b", re.IGNORECASE)
+
+
+def _extract_stub_ytd_totals(stub: dict[str, Any]) -> dict[str, Decimal]:
+    """Extract YTD totals from a paystub's top-level ytd_* columns and nested paystub_lines."""
+    out: dict[str, Decimal] = {
+        "gross": max(ZERO, to_decimal(stub.get("ytd_gross"))),
         "pretax": ZERO,
-        "federal_tax": ZERO,
-        "state_tax": ZERO,
+        "federal_tax": max(ZERO, to_decimal(stub.get("ytd_federal_tax"))),
+        "state_tax": max(ZERO, to_decimal(stub.get("ytd_state_tax"))),
         "local_tax": ZERO,
         "social_security": ZERO,
         "medicare": ZERO,
@@ -728,41 +739,173 @@ def _compute_income_ytd_and_projection(
         "health_insurance": ZERO,
         "bonus_pay": ZERO,
     }
+    raw_lines = stub.get("lines")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        return out
+
+    earning_labels = {
+        str(ln.get("label") or "").strip().lower()
+        for ln in raw_lines
+        if isinstance(ln, dict) and str(ln.get("section") or "").strip().lower() == "earning"
+    }
+    line_fed = ZERO
+    line_state = ZERO
+    line_hsa_er = ZERO
+
+    for ln in raw_lines:
+        if not isinstance(ln, dict):
+            continue
+        ytd_amt = max(ZERO, to_decimal(ln.get("ytd_amount")))
+        if ytd_amt <= ZERO:
+            continue
+        sec = str(ln.get("section") or "").strip().lower()
+        label = str(ln.get("label") or "").strip()
+        low = label.lower()
+
+        if sec == "tax":
+            if _YTD_FED_RE.search(label):
+                line_fed += ytd_amt
+            elif _YTD_STATE_RE.search(label):
+                line_state += ytd_amt
+            elif _LOCAL_TAX_LINE_RE.search(label):
+                out["local_tax"] += ytd_amt
+            elif _YTD_SS_RE.search(label):
+                out["social_security"] += ytd_amt
+            elif _YTD_MED_RE.search(label):
+                out["medicare"] += ytd_amt
+        elif sec == "pretax":
+            out["pretax"] += ytd_amt
+            if _YTD_401K_RE.search(label):
+                if _YTD_ROTH_RE.search(label):
+                    out["roth_401k"] += ytd_amt
+                else:
+                    out["trad_401k"] += ytd_amt
+            elif _YTD_HSA_RE.search(label) and not _YTD_EMPLOYER_RE.search(label):
+                out["hsa_employee"] += ytd_amt
+            elif _YTD_FSA_RE.search(label):
+                out["fsa_dependent_care"] += ytd_amt
+            elif _YTD_HEALTH_RE.search(label):
+                out["health_insurance"] += ytd_amt
+        elif sec == "posttax":
+            if _YTD_401K_RE.search(label) and _YTD_ROTH_RE.search(label):
+                out["roth_401k"] += ytd_amt
+            # Skip Workday imputed/employer wash lines that duplicate an earning label
+            if low not in earning_labels:
+                out["posttax"] += ytd_amt
+        elif sec == "employer":
+            if _YTD_401K_RE.search(label) or _YTD_MATCH_RE.search(label):
+                out["employer_401k_match"] += ytd_amt
+            elif _YTD_HSA_RE.search(label):
+                line_hsa_er = max(line_hsa_er, ytd_amt)
+        elif sec == "earning":
+            if _YTD_HSA_RE.search(label) and _YTD_EMPLOYER_RE.search(label):
+                line_hsa_er = max(line_hsa_er, ytd_amt)
+            elif _YTD_BONUS_RE.search(label):
+                out["bonus_pay"] += ytd_amt
+
+    out["federal_tax"] = max(out["federal_tax"], line_fed)
+    out["state_tax"] = max(out["state_tax"], line_state)
+    out["hsa_employer"] = max(out["hsa_employer"], line_hsa_er)
+    out["pretax"] = max(
+        out["pretax"],
+        out["trad_401k"] + out["hsa_employee"] + out["fsa_dependent_care"] + out["health_insurance"],
+    )
+    if out["gross"] > ZERO:
+        total_taxes = (
+            out["federal_tax"] + out["state_tax"] + out["local_tax"] + out["social_security"] + out["medicare"]
+        )
+        out["net_pay"] = max(ZERO, out["gross"] - out["pretax"] - total_taxes - out["posttax"])
+    return out
+
+
+def _compute_income_ytd_and_projection(
+    year: int,
+    sources: list[dict[str, Any]],
+    paystubs: list[dict[str, Any]],
+    *,
+    latest_stubs_by_source: dict[int, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """Compute YTD totals (honoring paystub & line-item YTD values), projections, and IRS caps."""
+    metric_keys = (
+        "gross",
+        "pretax",
+        "federal_tax",
+        "state_tax",
+        "local_tax",
+        "social_security",
+        "medicare",
+        "posttax",
+        "net_pay",
+        "trad_401k",
+        "roth_401k",
+        "employer_401k_match",
+        "hsa_employee",
+        "hsa_employer",
+        "fsa_dependent_care",
+        "health_insurance",
+        "bonus_pay",
+    )
+    ytd: dict[str, Decimal] = {k: ZERO for k in metric_keys}
     state_tax_by_state: dict[str, Decimal] = {}
     stubs_by_source: dict[int, list[dict[str, Any]]] = {}
+    stubs_by_earner_group: dict[str, list[dict[str, Any]]] = {}
 
     for p in paystubs:
-        gross = to_decimal(p.get("gross_pay"))
-        pretax = _effective_pretax(p)
-        fed = to_decimal(p.get("federal_tax_withheld"))
-        st_tax = to_decimal(p.get("state_tax_withheld"))
-        local_tax = to_decimal(p.get("local_tax_withheld"))
-        st_code = str(p.get("state_code") or "ID").strip().upper() or "ID"
-
-        ytd["gross"] += gross
-        ytd["pretax"] += pretax
-        ytd["federal_tax"] += fed
-        ytd["state_tax"] += st_tax
-        ytd["local_tax"] += local_tax
-        ytd["social_security"] += to_decimal(p.get("social_security_tax"))
-        ytd["medicare"] += to_decimal(p.get("medicare_tax"))
-        ytd["posttax"] += to_decimal(p.get("posttax_deductions"))
-        ytd["net_pay"] += to_decimal(p.get("net_pay"))
-        ytd["trad_401k"] += to_decimal(p.get("trad_401k"))
-        ytd["roth_401k"] += to_decimal(p.get("roth_401k"))
-        ytd["employer_401k_match"] += to_decimal(p.get("employer_401k_match"))
-        ytd["hsa_employee"] += to_decimal(p.get("hsa_employee"))
-        ytd["hsa_employer"] += to_decimal(p.get("hsa_employer"))
-        ytd["fsa_dependent_care"] += to_decimal(p.get("fsa_dependent_care"))
-        ytd["health_insurance"] += to_decimal(p.get("health_insurance"))
-        ytd["bonus_pay"] += to_decimal(p.get("bonus_pay"))
-
-        if st_tax > ZERO:
-            state_tax_by_state[st_code] = state_tax_by_state.get(st_code, ZERO) + st_tax
-
         src_id = p.get("income_source_id")
         if src_id is not None:
             stubs_by_source.setdefault(int(src_id), []).append(p)
+            grp_key = f"src:{int(src_id)}"
+        else:
+            ename = str(p.get("earner_name") or "").strip().lower()
+            emp = str(p.get("employer_name") or "").strip().lower()
+            grp_key = f"name:{ename}@{emp}"
+        stubs_by_earner_group.setdefault(grp_key, []).append(p)
+
+    # For each earner/employer group, compare summed current periods vs latest stub's YTD columns/lines
+    for grp_stubs in stubs_by_earner_group.values():
+        grp_sum: dict[str, Decimal] = {k: ZERO for k in metric_keys}
+        grp_state_sum: dict[str, Decimal] = {}
+
+        for p in grp_stubs:
+            st_tax = to_decimal(p.get("state_tax_withheld"))
+            st_code = str(p.get("state_code") or "ID").strip().upper() or "ID"
+
+            grp_sum["gross"] += to_decimal(p.get("gross_pay"))
+            grp_sum["pretax"] += _effective_pretax(p)
+            grp_sum["federal_tax"] += to_decimal(p.get("federal_tax_withheld"))
+            grp_sum["state_tax"] += st_tax
+            grp_sum["local_tax"] += to_decimal(p.get("local_tax_withheld"))
+            grp_sum["social_security"] += to_decimal(p.get("social_security_tax"))
+            grp_sum["medicare"] += to_decimal(p.get("medicare_tax"))
+            grp_sum["posttax"] += to_decimal(p.get("posttax_deductions"))
+            grp_sum["net_pay"] += to_decimal(p.get("net_pay"))
+            grp_sum["trad_401k"] += to_decimal(p.get("trad_401k"))
+            grp_sum["roth_401k"] += to_decimal(p.get("roth_401k"))
+            grp_sum["employer_401k_match"] += to_decimal(p.get("employer_401k_match"))
+            grp_sum["hsa_employee"] += to_decimal(p.get("hsa_employee"))
+            grp_sum["hsa_employer"] += to_decimal(p.get("hsa_employer"))
+            grp_sum["fsa_dependent_care"] += to_decimal(p.get("fsa_dependent_care"))
+            grp_sum["health_insurance"] += to_decimal(p.get("health_insurance"))
+            grp_sum["bonus_pay"] += to_decimal(p.get("bonus_pay"))
+
+            if st_tax > ZERO:
+                grp_state_sum[st_code] = grp_state_sum.get(st_code, ZERO) + st_tax
+
+        # Paystubs are ordered pay_date DESC, id DESC -> grp_stubs[0] is the latest stub for this earner
+        latest_stub = grp_stubs[0]
+        stub_ytd = _extract_stub_ytd_totals(latest_stub)
+        for k in metric_keys:
+            ytd[k] += max(grp_sum[k], stub_ytd[k])
+
+        latest_state_code = str(latest_stub.get("state_code") or "ID").strip().upper() or "ID"
+        eff_state_total = max(grp_sum["state_tax"], stub_ytd["state_tax"])
+        sum_state_total = sum(grp_state_sum.values(), ZERO)
+        if eff_state_total > sum_state_total:
+            extra_state = eff_state_total - sum_state_total
+            grp_state_sum[latest_state_code] = grp_state_sum.get(latest_state_code, ZERO) + extra_state
+        for sc, val in grp_state_sum.items():
+            if val > ZERO:
+                state_tax_by_state[sc] = state_tax_by_state.get(sc, ZERO) + val
 
     # Projection for remaining pay periods
     today = date.today()
@@ -980,24 +1123,41 @@ def _compute_income_ytd_and_projection(
 
 
 async def _fetch_paystub_lines_summary_for_year(conn: Any, year: int) -> list[dict[str, Any]]:
-    """Aggregate ``fin.paystub_lines`` by ``(section, label)`` for ``year``."""
+    """Aggregate ``fin.paystub_lines`` by ``(section, label)`` using per-earner GREATEST(current sum, YTD)."""
     start = date(year, 1, 1)
     end = date(year, 12, 31)
     async with conn.cursor() as cur:
         await cur.execute(
             """
+            WITH per_earner AS (
+                SELECT
+                    COALESCE(p.income_source_id, -1) AS src_key,
+                    LOWER(TRIM(COALESCE(p.earner_name, ''))) AS earner_key,
+                    l.section,
+                    TRIM(l.label) AS label,
+                    COALESCE(SUM(l.current_amount), 0) AS cur_sum,
+                    COALESCE(MAX(l.ytd_amount), 0) AS ytd_max,
+                    COUNT(*) AS line_count
+                FROM fin.paystub_lines l
+                JOIN fin.paystubs p ON p.id = l.paystub_id
+                WHERE p.pay_date >= %s AND p.pay_date <= %s
+                GROUP BY
+                    COALESCE(p.income_source_id, -1),
+                    LOWER(TRIM(COALESCE(p.earner_name, ''))),
+                    l.section,
+                    TRIM(l.label)
+                HAVING COALESCE(SUM(l.current_amount), 0) > 0 OR COALESCE(MAX(l.ytd_amount), 0) > 0
+            )
             SELECT
-                l.section,
-                TRIM(l.label) AS label,
-                COALESCE(SUM(l.current_amount), 0) AS total_current,
-                MAX(l.ytd_amount) AS max_ytd,
-                COUNT(*) AS line_count
-            FROM fin.paystub_lines l
-            JOIN fin.paystubs p ON p.id = l.paystub_id
-            WHERE p.pay_date >= %s AND p.pay_date <= %s
-            GROUP BY l.section, TRIM(l.label)
-            HAVING COALESCE(SUM(l.current_amount), 0) > 0
-            ORDER BY COALESCE(SUM(l.current_amount), 0) DESC, TRIM(l.label) ASC
+                section,
+                label,
+                COALESCE(SUM(cur_sum), 0) AS total_current,
+                COALESCE(SUM(ytd_max), 0) AS max_ytd,
+                COALESCE(SUM(GREATEST(cur_sum, ytd_max)), 0) AS effective_ytd,
+                SUM(line_count) AS line_count
+            FROM per_earner
+            GROUP BY section, label
+            ORDER BY COALESCE(SUM(GREATEST(cur_sum, ytd_max)), 0) DESC, label ASC
             """,
             (start, end),
         )
@@ -1237,11 +1397,20 @@ def _build_annual_distributions(
         if isinstance(bucket, dict) and bucket.get("bucket") == "state_529":
             ledger_529 += max(ZERO, to_decimal(bucket.get("total_amount")))
 
+    def _line_effective_ytd(ln: dict[str, Any]) -> Decimal:
+        if ln.get("effective_ytd") is not None:
+            return max(ZERO, q2(to_decimal(ln.get("effective_ytd"))))
+        return max(
+            ZERO,
+            q2(to_decimal(ln.get("total_current"))),
+            q2(to_decimal(ln.get("max_ytd"))),
+        )
+
     paystub_529 = ZERO
     for ln in paystub_line_agg:
         lbl = str(ln.get("label") or "").strip()
         if lbl and _LINE_529_RE.search(lbl):
-            paystub_529 += max(ZERO, to_decimal(ln.get("total_current")))
+            paystub_529 += _line_effective_ytd(ln)
 
     total_529_ytd = q2(ledger_529 + paystub_529)
     if total_529_ytd > ZERO:
@@ -1256,14 +1425,25 @@ def _build_annual_distributions(
         )
 
     # 3. Dynamic AI / Custom Paystub Line Items (category = 'custom')
+    earning_line_labels = {
+        str(ln.get("label") or "").strip().lower()
+        for ln in paystub_line_agg
+        if str(ln.get("section") or "").strip().lower() == "earning"
+    }
     seen_custom_keys: set[str] = set()
     for ln in paystub_line_agg:
         section = str(ln.get("section") or "").strip().lower()
         label = str(ln.get("label") or "").strip()
-        amt = q2(to_decimal(ln.get("total_current")))
+        amt = _line_effective_ytd(ln)
         if not label or amt <= ZERO:
             continue
         if _STANDARD_PAYSTUB_LINE_RE.search(label) or _LINE_529_RE.search(label):
+            continue
+        # Pretax medical/dental/vision are already included in Health / Medical Insurance above
+        if section == "pretax" and _YTD_HEALTH_RE.search(label):
+            continue
+        # Skip Workday posttax imputed offset lines that duplicate an earning label
+        if section == "posttax" and label.lower() in earning_line_labels:
             continue
         if local_ytd > ZERO and _LOCAL_TAX_LINE_RE.search(label):
             continue

@@ -303,10 +303,22 @@
 									<span class="muted num">{String(ex.pay_date || '')}</span>
 								</div>
 								<div class="grid-3 num" style="gap: 8px;">
-									<div class="mini-stat"><span class="dim">Gross</span><strong>{fmtMoney(numField(ex, 'gross_pay') ?? 0)}</strong></div>
-									<div class="mini-stat"><span class="dim">Taxes</span><strong class="neg">{fmtMoney((numField(ex, 'federal_tax_withheld') ?? 0) + (numField(ex, 'state_tax_withheld') ?? 0) + (numField(ex, 'social_security_tax') ?? 0) + (numField(ex, 'medicare_tax') ?? 0))}</strong></div>
-									<div class="mini-stat"><span class="dim">Net Pay</span><strong class="pos">{fmtMoney(numField(ex, 'net_pay') ?? 0)}</strong></div>
+									<div class="mini-stat"><span class="dim">Current Gross</span><strong>{fmtMoney(numField(ex, 'gross_pay') ?? 0)}</strong></div>
+									<div class="mini-stat"><span class="dim">Current Taxes</span><strong class="neg">{fmtMoney((numField(ex, 'federal_tax_withheld') ?? 0) + (numField(ex, 'state_tax_withheld') ?? 0) + (numField(ex, 'social_security_tax') ?? 0) + (numField(ex, 'medicare_tax') ?? 0))}</strong></div>
+									<div class="mini-stat"><span class="dim">Current Net</span><strong class="pos">{fmtMoney(numField(ex, 'net_pay') ?? 0)}</strong></div>
 								</div>
+								{#if numField(ex, 'ytd_gross') !== null || (Array.isArray(ex.lines) && ex.lines.length > 0)}
+									<div class="grid-3 num" style="gap: 8px; margin-top: 8px;">
+										<div class="mini-stat"><span class="dim">YTD Gross</span><strong>{numField(ex, 'ytd_gross') !== null ? fmtMoney(numField(ex, 'ytd_gross') ?? 0) : '—'}</strong></div>
+										<div class="mini-stat"><span class="dim">YTD Federal</span><strong class="neg">{numField(ex, 'ytd_federal_tax') !== null ? fmtMoney(numField(ex, 'ytd_federal_tax') ?? 0) : '—'}</strong></div>
+										<div class="mini-stat"><span class="dim">YTD State</span><strong class="neg">{numField(ex, 'ytd_state_tax') !== null ? fmtMoney(numField(ex, 'ytd_state_tax') ?? 0) : '—'}</strong></div>
+									</div>
+									{#if Array.isArray(ex.lines)}
+										<p class="muted" style="margin: 6px 0 0; font-size: 12px;">
+											Extracted <strong>{ex.lines.length}</strong> detailed line items ({ex.lines.filter((l) => l && typeof l === 'object' && Number((l as Record<string, unknown>).ytd_amount ?? 0) > 0).length} with YTD amounts).
+										</p>
+									{/if}
+								{/if}
 							{:else if activeDoc.detected_type === 'receipt'}
 								<div class="row-between">
 									<strong>{String(ex.merchant_name || 'Receipt')}</strong>

@@ -503,3 +503,71 @@ async def test_simplefin_sync_skips_hidden_accounts() -> None:
     assert tx_account_ids == [7]
 
 
+def test_paystub_ytd_rollup_from_single_stub_and_lines() -> None:
+    """Uploading a single mid/late-year paystub must roll up full YTD totals from ytd_* and paystub_lines."""
+    from datetime import date
+    from decimal import Decimal
+
+    from budget.api.income_taxes import _compute_income_ytd_and_projection
+
+    stub = {
+        "id": 1,
+        "income_source_id": 10,
+        "earner_name": "Alex",
+        "employer_name": "Acme",
+        "pay_date": date(2026, 12, 18),
+        "gross_pay": Decimal("5000.00"),
+        "pretax_deductions": Decimal("900.00"),
+        "federal_tax_withheld": Decimal("600.00"),
+        "state_tax_withheld": Decimal("250.00"),
+        "local_tax_withheld": Decimal("0.00"),
+        "state_code": "ID",
+        "social_security_tax": Decimal("300.00"),
+        "medicare_tax": Decimal("72.50"),
+        "posttax_deductions": Decimal("50.00"),
+        "net_pay": Decimal("2827.50"),
+        "trad_401k": Decimal("500.00"),
+        "roth_401k": Decimal("0.00"),
+        "employer_401k_match": Decimal("200.00"),
+        "hsa_employee": Decimal("200.00"),
+        "hsa_employer": Decimal("50.00"),
+        "fsa_dependent_care": Decimal("0.00"),
+        "health_insurance": Decimal("200.00"),
+        "bonus_pay": Decimal("0.00"),
+        "ytd_gross": Decimal("135000.00"),
+        "ytd_federal_tax": Decimal("16500.00"),
+        "ytd_state_tax": Decimal("6500.00"),
+        "lines": [
+            {"section": "earning", "label": "Salary", "current_amount": 5000, "ytd_amount": 120000},
+            {"section": "earning", "label": "MBO Bonus", "current_amount": 0, "ytd_amount": 12000},
+            {"section": "earning", "label": "HSA Employer", "current_amount": 50, "ytd_amount": 1200},
+            {"section": "posttax", "label": "HSA Employer", "current_amount": 50, "ytd_amount": 1200},
+            {"section": "posttax", "label": "PET", "current_amount": 50, "ytd_amount": 1200},
+            {"section": "pretax", "label": "401K Percentage", "current_amount": 500, "ytd_amount": 18000},
+            {"section": "pretax", "label": "HSA", "current_amount": 200, "ytd_amount": 4800},
+            {"section": "pretax", "label": "Medical", "current_amount": 150, "ytd_amount": 3600},
+            {"section": "pretax", "label": "Dental", "current_amount": 50, "ytd_amount": 1200},
+            {"section": "tax", "label": "Federal Income Tax", "current_amount": 600, "ytd_amount": 16500},
+            {"section": "tax", "label": "ID State Income Tax", "current_amount": 250, "ytd_amount": 6500},
+            {"section": "tax", "label": "Social Security Employee Tax", "current_amount": 300, "ytd_amount": 10918.20},
+            {"section": "tax", "label": "Employee Medicare", "current_amount": 72.50, "ytd_amount": 1957.50},
+        ],
+    }
+
+    ytd, _proj, _limits = _compute_income_ytd_and_projection(2026, [], [stub])
+    assert ytd["gross"] == Decimal("135000.00")
+    assert ytd["federal_tax"] == Decimal("16500.00")
+    assert ytd["state_tax"] == Decimal("6500.00")
+    assert ytd["state_tax_by_state"]["ID"] == Decimal("6500.00")
+    assert ytd["social_security"] == Decimal("10918.20")
+    assert ytd["medicare"] == Decimal("1957.50")
+    assert ytd["trad_401k"] == Decimal("18000.00")
+    assert ytd["hsa_employee"] == Decimal("4800.00")
+    assert ytd["hsa_employer"] == Decimal("1200.00")
+    assert ytd["health_insurance"] == Decimal("4800.00")
+    assert ytd["bonus_pay"] == Decimal("12000.00")
+    # Posttax wash line "HSA Employer" must NOT be double-counted; only PET ($1,200) counts
+    assert ytd["posttax"] == Decimal("1200.00")
+
+
+

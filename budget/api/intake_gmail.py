@@ -419,7 +419,7 @@ async def update_ai_settings(
             "settings.ai.updated",
             user_id=user.id,
             actor_email=user.email,
-            details={"cleared": body.clear, "model_updated": bool(body.gemini_model)},
+            detail={"cleared": body.clear, "model_updated": bool(body.gemini_model)},
         )
         await conn.commit()
         api_key, model = await resolve_gemini_config(conn, settings)
@@ -567,7 +567,7 @@ async def upsert_gmail_slot(
             "settings.gmail.updated",
             user_id=user.id,
             actor_email=user.email,
-            details={"slot": slot, "auth_mode": body.auth_mode},
+            detail={"slot": slot, "auth_mode": body.auth_mode},
         )
         await conn.commit()
 
@@ -594,7 +594,7 @@ async def delete_gmail_slot(
             "settings.gmail.deleted",
             user_id=user.id,
             actor_email=user.email,
-            details={"slot": slot},
+            detail={"slot": slot},
         )
         await conn.commit()
     return {"ok": True, "slot": slot}

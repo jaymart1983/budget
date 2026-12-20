@@ -62,6 +62,11 @@ class DecodeVinRequest(BaseModel):
 class DebtProfileUpsert(BaseModel):
     apr: Decimal = Decimal("0")
     scheduled_payment: Decimal = Decimal("0")
+    escrow_monthly: Decimal = Decimal("0")
+    pmi_monthly: Decimal = Decimal("0")
+    escrow_balance: Decimal | None = None
+    property_tax_monthly: Decimal = Decimal("0")
+    insurance_monthly: Decimal = Decimal("0")
     payoff_date: date | None = None
     payment_match_pattern: str = ""
     auto_amortize: bool = False
@@ -594,13 +599,21 @@ async def upsert_debt_profile(
             await cur.execute(
                 """
                 INSERT INTO fin.debt_profiles (
-                    account_id, apr, scheduled_payment, payoff_date,
-                    payment_match_pattern, auto_amortize, tax_interest_category, notes
+                    account_id, apr, scheduled_payment,
+                    escrow_monthly, pmi_monthly, escrow_balance,
+                    property_tax_monthly, insurance_monthly,
+                    payoff_date, payment_match_pattern, auto_amortize,
+                    tax_interest_category, notes
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (account_id) DO UPDATE SET
                     apr = EXCLUDED.apr,
                     scheduled_payment = EXCLUDED.scheduled_payment,
+                    escrow_monthly = EXCLUDED.escrow_monthly,
+                    pmi_monthly = EXCLUDED.pmi_monthly,
+                    escrow_balance = EXCLUDED.escrow_balance,
+                    property_tax_monthly = EXCLUDED.property_tax_monthly,
+                    insurance_monthly = EXCLUDED.insurance_monthly,
                     payoff_date = EXCLUDED.payoff_date,
                     payment_match_pattern = EXCLUDED.payment_match_pattern,
                     auto_amortize = EXCLUDED.auto_amortize,
@@ -613,6 +626,11 @@ async def upsert_debt_profile(
                     account_id,
                     apr_clamped,
                     q2(body.scheduled_payment),
+                    max(ZERO, q2(body.escrow_monthly)),
+                    max(ZERO, q2(body.pmi_monthly)),
+                    q2(body.escrow_balance) if body.escrow_balance is not None else None,
+                    max(ZERO, q2(body.property_tax_monthly)),
+                    max(ZERO, q2(body.insurance_monthly)),
                     body.payoff_date,
                     body.payment_match_pattern.strip(),
                     body.auto_amortize,

@@ -1247,6 +1247,9 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                 dp.id AS profile_id,
                 dp.account_id,
                 dp.apr,
+                dp.escrow_monthly,
+                dp.pmi_monthly,
+                dp.escrow_balance,
                 dp.payment_match_pattern,
                 dp.last_amortized_tx_id,
                 dp.last_amortized_date,
@@ -1273,6 +1276,12 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
 
             apr_raw = max(Decimal("0"), to_decimal(dp["apr"]))
             annual_rate = apr_raw / Decimal("100") if apr_raw > Decimal("1") else apr_raw
+            escrow_monthly = max(Decimal("0"), q2(to_decimal(dp.get("escrow_monthly"))))
+            pmi_monthly = max(Decimal("0"), q2(to_decimal(dp.get("pmi_monthly"))))
+            escrow_pmi_total = q2(escrow_monthly + pmi_monthly)
+            escrow_balance = (
+                q2(to_decimal(dp["escrow_balance"])) if dp.get("escrow_balance") is not None else None
+            )
             balance = abs(q2(to_decimal(dp["current_balance"])))
             cutoff_date = dp["last_amortized_date"] or date(1900, 1, 1)
 
@@ -1282,6 +1291,8 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                 FROM fin.transactions t
                 JOIN fin.accounts a ON a.id = t.account_id
                 WHERE a.is_active = TRUE
+                  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
+                  AND t.account_id <> %s
                   AND t.amount < 0
                   AND t.posted_date > %s
                   AND NOT EXISTS (
@@ -1290,7 +1301,7 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                   )
                 ORDER BY t.posted_date ASC, t.id ASC
                 """,
-                (cutoff_date,),
+                (debt_account_id, cutoff_date),
             )
             txs = await cur.fetchall()
 
@@ -1308,9 +1319,13 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                     continue
 
                 prev_balance = balance
+                escrow_portion = q2(min(payment, escrow_pmi_total))
+                pi_payment = q2(max(Decimal("0"), payment - escrow_portion))
                 monthly_interest = q2(prev_balance * annual_rate / Decimal("12"))
-                principal = q2(max(Decimal("0"), payment - monthly_interest))
+                principal = q2(max(Decimal("0"), pi_payment - monthly_interest))
                 new_balance = q2(max(Decimal("0"), prev_balance - principal))
+                if escrow_balance is not None and escrow_monthly > Decimal("0"):
+                    escrow_balance = q2(escrow_balance + min(payment, escrow_monthly))
 
                 tx_id = int(tx["id"])
                 rec_date: date = tx["posted_date"]
@@ -1320,9 +1335,9 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                     """
                     INSERT INTO fin.debt_reconciliations (
                         account_id, reconcile_date, kind, previous_balance, new_balance,
-                        payment_amount, principal_paid, interest_paid, transaction_id, notes
+                        payment_amount, principal_paid, interest_paid, escrow_paid, transaction_id, notes
                     )
-                    VALUES (%s, %s, 'auto_payment', %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, 'auto_payment', %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         debt_account_id,
@@ -1332,6 +1347,7 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                         payment,
                         principal,
                         monthly_interest,
+                        escrow_portion if escrow_portion > Decimal("0") else None,
                         tx_id,
                         f"Auto-amortized from {label}",
                     ),
@@ -1361,6 +1377,7 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                         "payment_amount": payment,
                         "principal_paid": principal,
                         "interest_paid": monthly_interest,
+                        "escrow_paid": escrow_portion,
                     }
                 )
 
@@ -1378,10 +1395,11 @@ async def auto_amortize_debts(conn: Any, account_id: int | None = None) -> dict[
                     UPDATE fin.debt_profiles
                     SET last_amortized_tx_id = %s,
                         last_amortized_date = %s,
+                        escrow_balance = COALESCE(%s, escrow_balance),
                         updated_at = NOW()
                     WHERE id = %s
                     """,
-                    (last_tx_id, last_date, profile_id),
+                    (last_tx_id, last_date, escrow_balance, profile_id),
                 )
 
     await conn.commit()

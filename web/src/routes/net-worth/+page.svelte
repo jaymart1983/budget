@@ -77,6 +77,11 @@
 		account_id: number;
 		apr: number;
 		scheduled_payment: number;
+		escrow_monthly?: number;
+		pmi_monthly?: number;
+		escrow_balance?: number | null;
+		property_tax_monthly?: number;
+		insurance_monthly?: number;
 		payoff_date: string | null;
 		payment_match_pattern: string;
 		auto_amortize: boolean;
@@ -91,12 +96,13 @@
 		id: number;
 		account_id: number;
 		reconcile_date: string;
-		kind: 'auto_payment' | 'manual_reconcile' | string;
+		kind: 'auto_payment' | 'manual_reconcile' | 'statement_upload' | string;
 		previous_balance: number;
 		new_balance: number;
 		payment_amount?: number | null;
 		principal_paid?: number | null;
 		interest_paid?: number | null;
+		escrow_paid?: number | null;
 		transaction_id?: number | null;
 		notes: string;
 		created_at?: string;
@@ -252,6 +258,9 @@
 	let debtProfileModalAcc = $state<WealthDebtAccount | null>(null);
 	let dpAprPct = $state(0);
 	let dpScheduledPayment = $state(0);
+	let dpEscrowMonthly = $state(0);
+	let dpPmiMonthly = $state(0);
+	let dpEscrowBalance = $state<number | null>(null);
 	let dpPayoffDate = $state('');
 	let dpPattern = $state('');
 	let dpAutoAmortize = $state(false);
@@ -1006,6 +1015,9 @@
 		const p = d.debt_profile;
 		dpAprPct = d.effective_apr_pct || 0;
 		dpScheduledPayment = Number(p?.scheduled_payment ?? 0);
+		dpEscrowMonthly = Number(p?.escrow_monthly ?? 0);
+		dpPmiMonthly = Number(p?.pmi_monthly ?? 0);
+		dpEscrowBalance = p?.escrow_balance != null ? Number(p.escrow_balance) : null;
 		dpPayoffDate = p?.payoff_date ? p.payoff_date.slice(0, 10) : '';
 		dpPattern = p?.payment_match_pattern ?? '';
 		dpAutoAmortize = Boolean(p?.auto_amortize);
@@ -1023,6 +1035,9 @@
 				body: JSON.stringify({
 					apr: Number(dpAprPct) / 100,
 					scheduled_payment: Number(dpScheduledPayment) || 0,
+					escrow_monthly: Number(dpEscrowMonthly) || 0,
+					pmi_monthly: Number(dpPmiMonthly) || 0,
+					escrow_balance: dpEscrowBalance != null && Number.isFinite(Number(dpEscrowBalance)) ? Number(dpEscrowBalance) : null,
 					payoff_date: dpPayoffDate.trim() || null,
 					payment_match_pattern: dpPattern.trim(),
 					auto_amortize: dpAutoAmortize,
@@ -1965,9 +1980,18 @@
 					Enable <strong>Auto-Amortizing from Ledger</strong> on non-SimpleFIN loans (e.g. PennyMac, Aidvantage, SoFi) to automatically split principal vs. interest every time a payment posts
 				</p>
 			</div>
-			<button type="button" class="btn btn-sm" onclick={() => openAddModal('account')}>
-				+ Add Loan / Card
-			</button>
+			<div class="row" style="gap: 8px;">
+				<button
+					type="button"
+					class="btn btn-primary btn-sm"
+					onclick={() => appState.openIntake('bill_statement')}
+				>
+					+ Upload Mortgage / Loan Statement
+				</button>
+				<button type="button" class="btn btn-sm" onclick={() => openAddModal('account')}>
+					+ Add Loan / Card
+				</button>
+			</div>
 		</div>
 
 		{#if debts.length === 0}
@@ -1998,10 +2022,19 @@
 									{/if}
 								</div>
 
-								<div class="row muted num" style="gap: 14px; font-size: 12.5px;">
+								<div class="row muted num" style="gap: 14px; font-size: 12.5px; flex-wrap: wrap;">
 									<span>Est. Interest: <strong class="neg">{fmtMoney(d.monthly_interest_est)}/mo</strong></span>
 									{#if prof && Number(prof.scheduled_payment) > 0}
 										<span>Scheduled Payment: <strong>{fmtMoney(prof.scheduled_payment)}/mo</strong></span>
+									{/if}
+									{#if prof && Number(prof.escrow_monthly ?? 0) > 0}
+										<span>Escrow: <strong>{fmtMoney(prof.escrow_monthly ?? 0)}/mo</strong></span>
+									{/if}
+									{#if prof && Number(prof.pmi_monthly ?? 0) > 0}
+										<span>PMI: <strong>{fmtMoney(prof.pmi_monthly ?? 0)}/mo</strong></span>
+									{/if}
+									{#if prof?.escrow_balance != null}
+										<span>Escrow Bal: <strong class="pos">{fmtMoney(prof.escrow_balance)}</strong></span>
 									{/if}
 									{#if prof?.payoff_date}
 										<span>Target Payoff: <strong>{fmtDate(prof.payoff_date)}</strong></span>
@@ -2023,9 +2056,12 @@
 												<strong>{fmtMoney(lastAuto.payment_amount)}</strong> →
 												<span class="pos">Principal {fmtMoney(lastAuto.principal_paid)}</span> /
 												<span class="neg">Interest {fmtMoney(lastAuto.interest_paid)}</span>
+												{#if lastAuto.escrow_paid && Number(lastAuto.escrow_paid) > 0}
+													/ <span class="muted">Escrow {fmtMoney(lastAuto.escrow_paid)}</span>
+												{/if}
 											</span>
 										{:else}
-											<span class="dim">No auto-amortized payments recorded yet — click Run Amortization</span>
+											<span class="dim">Upload latest PITI statement or click Run Amortization after your next payment</span>
 										{/if}
 									</div>
 								{/if}
@@ -2042,7 +2078,14 @@
 						</div>
 
 						<!-- Debt Action Row -->
-						<div class="row" style="gap: 6px; padding-top: 8px; border-top: 1px solid var(--border);">
+						<div class="row" style="gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); flex-wrap: wrap;">
+							<button
+								type="button"
+								class="btn btn-primary btn-xs"
+								onclick={() => appState.openIntake('bill_statement')}
+							>
+								Upload PITI Statement
+							</button>
 							<button type="button" class="btn btn-xs" onclick={() => openDebtProfileModal(d)}>
 								Configure Auto-Amortize
 							</button>
@@ -2051,13 +2094,13 @@
 								class="btn btn-xs"
 								disabled={amortizingId === d.id || !prof?.auto_amortize}
 								title={prof?.auto_amortize
-									? 'Scan Ledger transactions and apply principal/interest reduction'
+									? 'Scan Ledger transactions and apply principal/interest/escrow reduction'
 									: 'Enable Auto-Amortize first'}
 								onclick={() => runDebtAmortization(d)}
 							>
 								{amortizingId === d.id ? 'Amortizing…' : 'Run Amortization'}
 							</button>
-							<button type="button" class="btn btn-primary btn-xs" onclick={() => openReconcileModal(d)}>
+							<button type="button" class="btn btn-xs" onclick={() => openReconcileModal(d)}>
 								Reconcile Balance
 							</button>
 							<button
@@ -2100,6 +2143,7 @@
 												<th class="right">Payment</th>
 												<th class="right">Principal</th>
 												<th class="right">Interest</th>
+												<th class="right">Escrow</th>
 												<th>Notes</th>
 											</tr>
 										</thead>
@@ -2112,8 +2156,13 @@
 															class="badge"
 															class:badge-sky={r.kind === 'auto_payment'}
 															class:badge-green={r.kind === 'manual_reconcile'}
+															class:badge-violet={r.kind === 'statement_upload'}
 														>
-															{r.kind === 'auto_payment' ? 'Auto-Payment' : 'Manual Snap'}
+															{r.kind === 'auto_payment'
+																? 'Auto-Payment'
+																: r.kind === 'statement_upload'
+																	? 'PITI Statement'
+																	: 'Manual Snap'}
 														</span>
 													</td>
 													<td class="right num muted">{fmtMoney(r.previous_balance)}</td>
@@ -2126,6 +2175,9 @@
 													</td>
 													<td class="right num neg">
 														{r.interest_paid != null ? fmtMoney(r.interest_paid) : '—'}
+													</td>
+													<td class="right num muted">
+														{r.escrow_paid != null && Number(r.escrow_paid) > 0 ? fmtMoney(r.escrow_paid) : '—'}
 													</td>
 													<td class="muted" style="font-size: 12px;">{r.notes || '—'}</td>
 												</tr>
@@ -2978,12 +3030,33 @@
 					<MoneyInput id="dp-apr" mode="percent" bind:value={dpAprPct} />
 				</div>
 				<div class="field">
-					<label for="dp-pmt">Scheduled Payment / mo</label>
+					<label for="dp-pmt">Total Payment / mo (PITI)</label>
 					<MoneyInput id="dp-pmt" mode="currency" bind:value={dpScheduledPayment} />
 				</div>
 				<div class="field">
 					<label for="dp-date">Target Payoff Date</label>
 					<input id="dp-date" type="date" bind:value={dpPayoffDate} />
+				</div>
+			</div>
+
+			<div class="form-row-3">
+				<div class="field">
+					<label for="dp-escrow">Monthly Escrow (Tax + Ins)</label>
+					<MoneyInput id="dp-escrow" mode="currency" bind:value={dpEscrowMonthly} />
+				</div>
+				<div class="field">
+					<label for="dp-pmi">Monthly PMI (optional)</label>
+					<MoneyInput id="dp-pmi" mode="currency" bind:value={dpPmiMonthly} />
+				</div>
+				<div class="field">
+					<label for="dp-escrow-bal">Escrow Balance (optional)</label>
+					<input
+						id="dp-escrow-bal"
+						type="number"
+						step="0.01"
+						placeholder="e.g. 2400.00"
+						bind:value={dpEscrowBalance}
+					/>
 				</div>
 			</div>
 

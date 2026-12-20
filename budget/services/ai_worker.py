@@ -338,16 +338,31 @@ Follow the exact schema for "data" based on detected_type:
 
 4. If detected_type == "bill_statement":
 {
-  "provider_name": "string",
+  "provider_name": "string (e.g. PennyMac, Sparklight, Aidvantage)",
   "statement_date": "YYYY-MM-DD",
   "due_date": "YYYY-MM-DD or null",
   "total_amount": 0.00,
   "previous_amount": null,
-  "summary": "concise 1-2 sentence summary including notable changes",
+  "is_loan_statement": false,
+  "loan_type": "mortgage|student_loan|auto_loan|personal_loan|null",
+  "principal_balance": null,
+  "interest_rate_apr": null,
+  "monthly_principal": null,
+  "monthly_interest": null,
+  "monthly_escrow": null,
+  "monthly_pmi": null,
+  "property_tax_monthly": null,
+  "insurance_monthly": null,
+  "escrow_balance": null,
+  "payoff_date": "YYYY-MM-DD or null",
+  "ytd_interest_paid": null,
+  "ytd_property_tax_paid": null,
+  "summary": "concise 1-2 sentence summary including notable PITI or bill changes",
   "lines": [
     {"line_label": "string", "line_type": "plan|device|tax_fee|discount|usage|charge", "amount": 0.00}
   ]
 }
+For mortgage or loan statements (e.g. PennyMac, SoFi, Aidvantage), set is_loan_statement=true and extract EVERY PITI component shown (principal_balance, interest_rate_apr as percentage like 6.25, monthly_principal, monthly_interest, monthly_escrow, monthly_pmi, property_tax_monthly, insurance_monthly, escrow_balance, payoff_date/maturity_date, ytd_interest_paid, ytd_property_tax_paid) and also include Principal, Interest, Escrow, PMI, and Fees as items in lines[].
 
 Use positive numbers for amounts unless a discount/credit is explicitly negative.
 Never fabricate values; use 0 or null when a field is absent.
@@ -1110,7 +1125,244 @@ async def _apply_bill_statement(
                 ),
             )
 
-    return "fin.bill_statements", stmt_id, serialize_row(stmt) or {}, {"recurring_bill_id": recurring_bill_id}
+        # If this is a mortgage/loan statement with PITI / principal details, reconcile the matching debt account
+        is_loan = bool(data.get("is_loan_statement"))
+        principal_bal = _parse_optional_decimal(data.get("principal_balance"))
+        monthly_escrow = _parse_optional_decimal(data.get("monthly_escrow"))
+        monthly_pmi = _parse_optional_decimal(data.get("monthly_pmi"))
+        monthly_principal = _parse_optional_decimal(data.get("monthly_principal"))
+        monthly_interest = _parse_optional_decimal(data.get("monthly_interest"))
+        prop_tax_mo = _parse_optional_decimal(data.get("property_tax_monthly"))
+        ins_mo = _parse_optional_decimal(data.get("insurance_monthly"))
+        escrow_bal = _parse_optional_decimal(data.get("escrow_balance"))
+        apr_raw = _parse_optional_decimal(data.get("interest_rate_apr"))
+        payoff_dt = _parse_optional_date(data.get("payoff_date"))
+        loan_type = str(data.get("loan_type") or "").strip().lower()
+        explicit_account_id = data.get("account_id")
+
+        reconciled_debt: dict[str, Any] | None = None
+        if is_loan or principal_bal is not None or (monthly_escrow is not None and monthly_escrow > Decimal("0")):
+            debt_acct = None
+            if explicit_account_id is not None:
+                await cur.execute(
+                    "SELECT * FROM fin.accounts WHERE id = %s AND is_active = TRUE AND is_asset = FALSE",
+                    (int(explicit_account_id),),
+                )
+                debt_acct = await cur.fetchone()
+            if not debt_acct:
+                await cur.execute(
+                    """
+                    SELECT a.*
+                    FROM fin.accounts a
+                    LEFT JOIN fin.institutions i ON i.id = a.institution_id
+                    LEFT JOIN fin.debt_profiles dp ON dp.account_id = a.id
+                    WHERE a.is_active = TRUE
+                      AND a.is_asset = FALSE
+                      AND (
+                          LOWER(a.name) ILIKE %s
+                          OR LOWER(%s) LIKE '%%' || LOWER(SPLIT_PART(a.name, ' ', 1)) || '%%'
+                          OR (i.name IS NOT NULL AND LOWER(i.name) ILIKE %s)
+                          OR (dp.payment_match_pattern IS NOT NULL
+                              AND TRIM(dp.payment_match_pattern) <> ''
+                              AND LOWER(%s) LIKE '%%' || LOWER(dp.payment_match_pattern) || '%%')
+                      )
+                    ORDER BY (a.account_type = 'mortgage') DESC, a.id ASC
+                    LIMIT 1
+                    """,
+                    (f"%{provider_name}%", provider_name, f"%{provider_name}%", provider_name),
+                )
+                debt_acct = await cur.fetchone()
+            if not debt_acct and (loan_type == "mortgage" or "mortgage" in provider_name.lower()):
+                await cur.execute(
+                    """
+                    SELECT * FROM fin.accounts
+                    WHERE is_active = TRUE AND is_asset = FALSE AND account_type = 'mortgage'
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """
+                )
+                debt_acct = await cur.fetchone()
+
+            if debt_acct:
+                aid = int(debt_acct["id"])
+                prev_bal = abs(q2(to_decimal(debt_acct["current_balance"])))
+                new_bal = q2(abs(principal_bal)) if principal_bal is not None else prev_bal
+
+                apr_dec: Decimal | None = None
+                if apr_raw is not None and apr_raw > Decimal("0"):
+                    apr_dec = (
+                        apr_raw / Decimal("100") if apr_raw > Decimal("1") else apr_raw
+                    ).quantize(Decimal("0.0001"))
+
+                await cur.execute("SELECT * FROM fin.debt_profiles WHERE account_id = %s", (aid,))
+                existing_dp = await cur.fetchone()
+
+                eff_apr = (
+                    apr_dec
+                    if apr_dec is not None
+                    else (
+                        to_decimal(existing_dp["apr"])
+                        if existing_dp and existing_dp.get("apr") is not None
+                        else to_decimal(debt_acct.get("interest_rate"))
+                    )
+                )
+                eff_sched = (
+                    total_amount
+                    if total_amount > Decimal("0")
+                    else (to_decimal(existing_dp["scheduled_payment"]) if existing_dp else Decimal("0"))
+                )
+                eff_escrow = (
+                    max(Decimal("0"), q2(monthly_escrow))
+                    if monthly_escrow is not None
+                    else (
+                        q2(max(Decimal("0"), prop_tax_mo or Decimal("0")) + max(Decimal("0"), ins_mo or Decimal("0")))
+                        if (prop_tax_mo is not None or ins_mo is not None)
+                        else (to_decimal(existing_dp["escrow_monthly"]) if existing_dp else Decimal("0"))
+                    )
+                )
+                eff_pmi = (
+                    max(Decimal("0"), q2(monthly_pmi))
+                    if monthly_pmi is not None
+                    else (to_decimal(existing_dp["pmi_monthly"]) if existing_dp else Decimal("0"))
+                )
+                eff_prop_tax = (
+                    max(Decimal("0"), q2(prop_tax_mo))
+                    if prop_tax_mo is not None
+                    else (to_decimal(existing_dp["property_tax_monthly"]) if existing_dp else Decimal("0"))
+                )
+                eff_ins = (
+                    max(Decimal("0"), q2(ins_mo))
+                    if ins_mo is not None
+                    else (to_decimal(existing_dp["insurance_monthly"]) if existing_dp else Decimal("0"))
+                )
+                eff_escrow_bal = (
+                    q2(escrow_bal)
+                    if escrow_bal is not None
+                    else (existing_dp.get("escrow_balance") if existing_dp else None)
+                )
+                eff_payoff = payoff_dt or (existing_dp.get("payoff_date") if existing_dp else None)
+                eff_pattern = (
+                    str(existing_dp["payment_match_pattern"]).strip()
+                    if existing_dp and str(existing_dp.get("payment_match_pattern") or "").strip()
+                    else provider_name.split()[0]
+                )
+                eff_tax_cat = (
+                    str(existing_dp["tax_interest_category"])
+                    if existing_dp and existing_dp.get("tax_interest_category") not in (None, "none")
+                    else (
+                        "mortgage_1098"
+                        if (loan_type == "mortgage" or str(debt_acct["account_type"]) == "mortgage")
+                        else ("student_loan_1098e" if loan_type == "student_loan" else "none")
+                    )
+                )
+                prev_amort_date = existing_dp.get("last_amortized_date") if existing_dp else None
+                eff_amort_date = (
+                    max(prev_amort_date, statement_date) if prev_amort_date is not None else statement_date
+                )
+
+                await cur.execute(
+                    """
+                    UPDATE fin.accounts
+                    SET current_balance = %s,
+                        interest_rate = COALESCE(%s, interest_rate),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (new_bal, apr_dec, aid),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO fin.debt_profiles (
+                        account_id, apr, scheduled_payment,
+                        escrow_monthly, pmi_monthly, escrow_balance,
+                        property_tax_monthly, insurance_monthly,
+                        payoff_date, payment_match_pattern, auto_amortize,
+                        last_amortized_date, last_reconciled_at,
+                        tax_interest_category, notes
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, NOW(), %s, %s)
+                    ON CONFLICT (account_id) DO UPDATE SET
+                        apr = EXCLUDED.apr,
+                        scheduled_payment = EXCLUDED.scheduled_payment,
+                        escrow_monthly = EXCLUDED.escrow_monthly,
+                        pmi_monthly = EXCLUDED.pmi_monthly,
+                        escrow_balance = COALESCE(EXCLUDED.escrow_balance, fin.debt_profiles.escrow_balance),
+                        property_tax_monthly = EXCLUDED.property_tax_monthly,
+                        insurance_monthly = EXCLUDED.insurance_monthly,
+                        payoff_date = COALESCE(EXCLUDED.payoff_date, fin.debt_profiles.payoff_date),
+                        payment_match_pattern = EXCLUDED.payment_match_pattern,
+                        auto_amortize = TRUE,
+                        last_amortized_date = GREATEST(
+                            COALESCE(fin.debt_profiles.last_amortized_date, '1900-01-01'::date),
+                            EXCLUDED.last_amortized_date
+                        ),
+                        last_reconciled_at = NOW(),
+                        tax_interest_category = EXCLUDED.tax_interest_category,
+                        updated_at = NOW()
+                    """,
+                    (
+                        aid,
+                        eff_apr,
+                        eff_sched,
+                        eff_escrow,
+                        eff_pmi,
+                        eff_escrow_bal,
+                        eff_prop_tax,
+                        eff_ins,
+                        eff_payoff,
+                        eff_pattern,
+                        eff_amort_date,
+                        eff_tax_cat,
+                        str(existing_dp["notes"]) if existing_dp else "",
+                    ),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO fin.debt_reconciliations (
+                        account_id, reconcile_date, kind, previous_balance, new_balance,
+                        payment_amount, principal_paid, interest_paid, escrow_paid, notes
+                    )
+                    VALUES (%s, %s, 'statement_upload', %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        aid,
+                        statement_date,
+                        prev_bal,
+                        new_bal,
+                        total_amount if total_amount > Decimal("0") else None,
+                        q2(monthly_principal) if monthly_principal is not None else q2(prev_bal - new_bal),
+                        q2(monthly_interest) if monthly_interest is not None else None,
+                        q2(eff_escrow + eff_pmi) if (eff_escrow + eff_pmi) > Decimal("0") else None,
+                        f"Reconciled from {provider_name} PITI statement (#{stmt_id})",
+                    ),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, source)
+                    VALUES (%s, %s, %s, 'manual')
+                    ON CONFLICT (account_id, snapshot_date)
+                    DO UPDATE SET balance = EXCLUDED.balance, source = EXCLUDED.source
+                    """,
+                    (aid, statement_date, new_bal),
+                )
+                reconciled_debt = {
+                    "account_id": aid,
+                    "account_name": str(debt_acct["name"]),
+                    "previous_balance": float(prev_bal),
+                    "new_balance": float(new_bal),
+                    "escrow_monthly": float(eff_escrow),
+                    "pmi_monthly": float(eff_pmi),
+                }
+
+    return (
+        "fin.bill_statements",
+        stmt_id,
+        serialize_row(stmt) or {},
+        {
+            "recurring_bill_id": recurring_bill_id,
+            "reconciled_debt": reconciled_debt,
+        },
+    )
 
 
 async def apply_intake_document(

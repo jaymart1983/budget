@@ -98,11 +98,25 @@ async def run_full_sync_cycle(conn: Any, settings: Settings, *, lookback_days: i
     access_url = await resolve_simplefin_url(conn, settings)
     sync_result: dict[str, Any] = {"skipped": True, "reason": "SimpleFIN not configured"}
     if access_url:
-        try:
-            sync_result = await sync_simplefin_to_db(conn, access_url, lookback_days=lookback_days)
-        except SimpleFINError as exc:
-            log.error("SimpleFIN sync failed: %s", exc)
-            sync_result = {"skipped": False, "error": str(exc)}
+        recently_synced = False
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT 1 FROM ops.sync_runs
+                WHERE status = 'succeeded'
+                  AND finished_at > NOW() - INTERVAL '30 minutes'
+                LIMIT 1
+                """
+            )
+            recently_synced = bool(await cur.fetchone())
+        if recently_synced:
+            sync_result = {"skipped": True, "reason": "Synced within last 30 minutes"}
+        else:
+            try:
+                sync_result = await sync_simplefin_to_db(conn, access_url, lookback_days=lookback_days)
+            except SimpleFINError as exc:
+                log.error("SimpleFIN sync failed: %s", exc)
+                sync_result = {"skipped": False, "error": str(exc)}
 
     reconcile_result = await run_reconciliation_pass(conn)
 

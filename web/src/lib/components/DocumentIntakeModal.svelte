@@ -321,10 +321,33 @@
 									<span class="badge badge-violet">{String(ex.tax_year || '')}</span>
 								</div>
 							{:else}
-								<div class="row-between">
+								<div class="row-between" style="margin-bottom: 6px;">
 									<strong>{String(ex.provider_name || 'Bill Statement')}</strong>
 									<strong class="num">{fmtMoney(numField(ex, 'total_amount') ?? 0)}</strong>
 								</div>
+								{#if ex.is_loan_statement || numField(ex, 'principal_balance') !== null || numField(ex, 'monthly_escrow') !== null}
+									<div class="grid-3 num" style="gap: 8px; margin-top: 8px;">
+										<div class="mini-stat">
+											<span class="dim">Principal Balance</span>
+											<strong>{numField(ex, 'principal_balance') !== null ? fmtMoney(numField(ex, 'principal_balance') ?? 0) : '—'}</strong>
+										</div>
+										<div class="mini-stat">
+											<span class="dim">P &amp; I</span>
+											<strong>
+												{fmtMoney(numField(ex, 'monthly_principal') ?? 0)} / {fmtMoney(numField(ex, 'monthly_interest') ?? 0)}
+											</strong>
+										</div>
+										<div class="mini-stat">
+											<span class="dim">Escrow{numField(ex, 'monthly_pmi') ? ' + PMI' : ''}</span>
+											<strong>{fmtMoney((numField(ex, 'monthly_escrow') ?? 0) + (numField(ex, 'monthly_pmi') ?? 0))}</strong>
+										</div>
+									</div>
+									<p class="muted" style="margin: 6px 0 0; font-size: 12px;">
+										{#if numField(ex, 'interest_rate_apr')}APR: <strong>{numField(ex, 'interest_rate_apr')}%</strong> · {/if}
+										{#if numField(ex, 'escrow_balance') !== null}Escrow Bal: <strong>{fmtMoney(numField(ex, 'escrow_balance') ?? 0)}</strong> · {/if}
+										Confirming will auto-reconcile your matching loan balance &amp; PITI auto-amortization.
+									</p>
+								{/if}
 							{/if}
 
 							<details style="margin-top: 10px;">

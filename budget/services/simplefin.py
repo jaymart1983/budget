@@ -494,12 +494,18 @@ async def sync_simplefin_to_db(
             for acct in data["accounts"]:
                 inst_id = inst_id_by_ext.get(acct["institution_external_id"])
                 await cur.execute(
-                    "SELECT id, is_active FROM fin.accounts WHERE external_id = %s LIMIT 1",
+                    """
+                    SELECT a.id, a.is_active, COALESCE(dp.auto_amortize, FALSE) AS auto_amortize
+                    FROM fin.accounts a
+                    LEFT JOIN fin.debt_profiles dp ON dp.account_id = a.id
+                    WHERE a.external_id = %s
+                    LIMIT 1
+                    """,
                     (acct["external_id"],),
                 )
                 existing_acct = await cur.fetchone()
                 if existing_acct:
-                    if not existing_acct.get("is_active", True):
+                    if not existing_acct.get("is_active", True) or existing_acct.get("auto_amortize", False):
                         accounts_hidden_skipped += 1
                         continue
                     acct_id = int(existing_acct["id"])

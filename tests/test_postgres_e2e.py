@@ -1138,4 +1138,62 @@ async def test_full_oidc_api_and_gemini_mcp_flow() -> None:
             # Dependent Care FSA was $0 so it must be omitted from Annual Distributions!
             assert not any("Dependent Care FSA" in lbl for lbl in dist_labels)
 
+            # D. Mortgage PITI Escrow Auto-Amortize + Statement Upload Reconciliation (migration 0015)
+            mort_r = await client.post(
+                "/api/accounts",
+                json={
+                    "code": "PM-MORT",
+                    "name": "PennyMac Mortgage",
+                    "account_type": "mortgage",
+                    "current_balance": 360000.00,
+                    "is_asset": False,
+                    "interest_rate": 0.06,
+                },
+                headers=origin_hdr,
+            )
+            assert mort_r.status_code == 201
+            mort_id = mort_r.json()["account"]["id"]
+
+            dp_r = await client.put(
+                f"/api/wealth/debts/{mort_id}/profile",
+                json={
+                    "apr": 0.06,
+                    "scheduled_payment": 2700.00,
+                    "escrow_monthly": 500.00,
+                    "pmi_monthly": 0.00,
+                    "escrow_balance": 2000.00,
+                    "payment_match_pattern": "PENNYMAC",
+                    "auto_amortize": True,
+                    "tax_interest_category": "mortgage_1098",
+                },
+                headers=origin_hdr,
+            )
+            assert dp_r.status_code == 200
+            assert float(dp_r.json()["profile"]["escrow_monthly"]) == 500.0
+
+            # Post a $2,700 PennyMac ACH debit from Wells Fargo checking:
+            # Escrow = $500, P&I = $2,200, Monthly Interest = $360k * 6%/12 = $1,800, Principal = $400 -> New Balance = $359,600!
+            pm_tx = await client.post(
+                "/api/transactions",
+                json={
+                    "account_id": wf_id,
+                    "posted_date": "2026-05-01",
+                    "amount": -2700.00,
+                    "merchant_name": "PENNYMAC LOAN SERVICES",
+                    "description": "Monthly mortgage ACH",
+                },
+                headers=origin_hdr,
+            )
+            assert pm_tx.status_code == 201
+
+            amort_r = await client.post(f"/api/wealth/debts/{mort_id}/amortize", headers=origin_hdr)
+            assert amort_r.status_code == 200
+            assert amort_r.json()["payments_applied"] == 1
+            ev = amort_r.json()["events"][0]
+            assert float(ev["escrow_paid"]) == 500.0
+            assert float(ev["interest_paid"]) == 1800.0
+            assert float(ev["principal_paid"]) == 400.0
+            assert float(ev["new_balance"]) == 359600.0
+
+
 

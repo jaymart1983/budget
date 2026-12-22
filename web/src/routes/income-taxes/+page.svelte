@@ -3299,9 +3299,6 @@
 						<option value="monthly">Monthly (12/yr)</option>
 						<option value="quarterly">Quarterly (4/yr)</option>
 						<option value="annual">Annual (1/yr)</option>
-						{#if srcCadence === 'annual_bonus'}
-							<option value="annual_bonus">Annual Bonus (Legacy)</option>
-						{/if}
 					</select>
 				</div>
 				<div class="field">

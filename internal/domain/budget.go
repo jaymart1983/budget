@@ -50,15 +50,8 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	// Recurring Bills (/api/bills/*)
 	mux.Handle("GET /api/bills", d.authWrap(d.handleListBills))
 	mux.Handle("POST /api/bills", d.authWrap(d.handleCreateBill))
-	mux.Handle("GET /api/bills/statements", d.authWrap(d.handleListBillStatements))
-	mux.Handle("POST /api/bills/statements", d.authWrap(d.handleCreateBillStatement))
-	mux.Handle("GET /api/bills/autopay", d.authWrap(d.handleListBillsAutopay))
-	mux.Handle("POST /api/bills/autopay", d.authWrap(d.handleCreateBillsAutopay))
-	mux.Handle("POST /api/bills/auto-match", d.authWrap(d.handleTriggerBillAutoMatch))
 	mux.Handle("PATCH /api/bills/{bill_id}", d.authWrap(d.handleUpdateBill))
 	mux.Handle("DELETE /api/bills/{bill_id}", d.authWrap(d.handleDeleteBill))
-	mux.Handle("POST /api/bills/{bill_id}/occurrence", d.authWrap(d.handleUpsertBillOccurrence))
-	mux.Handle("POST /api/bills/{bill_id}/mark-paid", d.authWrap(d.handleUpsertBillOccurrence))
 
 	// Master / Main Budget (/api/budget/main/*)
 	mux.Handle("GET /api/budget/main", d.authWrap(d.handleGetMainBudget))
@@ -72,18 +65,14 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	// Monthly Working Sheet (/api/budget/month/*)
 	mux.Handle("GET /api/budget/month", d.authWrap(d.handleGetBudgetMonth))
 	mux.Handle("GET /api/budget/month/list", d.authWrap(d.handleListBudgetMonths))
-	mux.Handle("POST /api/budget/month", d.authWrap(d.handleCreateBudgetMonth))
 	mux.Handle("POST /api/budget/month/create", d.authWrap(d.handleCreateBudgetMonth))
 	mux.Handle("PATCH /api/budget/month/{month}", d.authWrap(d.handleUpdateBudgetMonth))
 	mux.Handle("DELETE /api/budget/month/{month}", d.authWrap(d.handleDeleteBudgetMonth))
 	mux.Handle("POST /api/budget/month/lines", d.authWrap(d.handleAddMonthlyBudgetLine))
-	mux.Handle("POST /api/budget/month/{month}/lines", d.authWrap(d.handleAddMonthlyBudgetLine))
 	mux.Handle("PATCH /api/budget/month/lines/{line_id}", d.authWrap(d.handleUpdateMonthlyBudgetLine))
 	mux.Handle("DELETE /api/budget/month/lines/{line_id}", d.authWrap(d.handleDeleteMonthlyBudgetLine))
 	mux.Handle("POST /api/budget/month/lines/{line_id}/transactions", d.authWrap(d.handleLinkMonthlyLineTransactions))
-	mux.Handle("POST /api/budget/month/lines/{line_id}/link-transaction", d.authWrap(d.handleLinkMonthlyLineTransactions))
 	mux.Handle("DELETE /api/budget/month/lines/{line_id}/transactions/{tx_id}", d.authWrap(d.handleUnlinkMonthlyLineTransaction))
-	mux.Handle("DELETE /api/budget/month/lines/{line_id}/link-transaction/{tx_id}", d.authWrap(d.handleUnlinkMonthlyLineTransaction))
 
 	// Named Alternate Budgets (/api/budget/alternates/*)
 	mux.Handle("GET /api/budget/alternates", d.authWrap(d.handleListAlternateBudgets))
@@ -94,8 +83,6 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/budget/alternates/{alt_id}/items", d.authWrap(d.handleAddAlternateBudgetItem))
 	mux.Handle("PATCH /api/budget/alternates/items/{item_id}", d.authWrap(d.handleUpdateAlternateBudgetItem))
 	mux.Handle("DELETE /api/budget/alternates/items/{item_id}", d.authWrap(d.handleDeleteAlternateBudgetItem))
-	mux.Handle("PATCH /api/budget/alternates/{alt_id}/items/{item_id}", d.authWrap(d.handleUpdateAlternateBudgetItem))
-	mux.Handle("DELETE /api/budget/alternates/{alt_id}/items/{item_id}", d.authWrap(d.handleDeleteAlternateBudgetItem))
 	mux.Handle("POST /api/budget/alternates/{alt_id}/promote", d.authWrap(d.handlePromoteAlternateBudget))
 
 	// AI Insights (/api/ai/insights/*; POST /api/ai/budget-review is registered in integrations.go)
@@ -1060,87 +1047,6 @@ func (d *Domain) handleListBills(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (d *Domain) handleListBillStatements(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryRowsMaps(r.Context(), d.db, `
-		SELECT s.*,
-			CASE WHEN s.previous_amount IS NOT NULL THEN s.total_amount - s.previous_amount ELSE NULL END AS delta_amount,
-			COALESCE(
-				(SELECT json_agg(json_build_object(
-					'id', l.id, 'line_label', l.line_label,
-					'line_type', l.line_type, 'amount', l.amount, 'notes', l.notes
-				) ORDER BY l.id)
-				FROM fin.bill_statement_lines l WHERE l.bill_statement_id = s.id),
-				'[]'::json
-			) AS lines
-		FROM fin.bill_statements s
-		ORDER BY s.statement_date DESC, s.id DESC
-		LIMIT 50
-	`)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items":           rows,
-		"bill_statements": rows,
-	})
-}
-
-func (d *Domain) handleListBillsAutopay(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryRowsMaps(r.Context(), d.db, "SELECT * FROM fin.autopay_directory ORDER BY merchant_name")
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items":   rows,
-		"entries": rows,
-	})
-}
-
-func (d *Domain) handleCreateBillsAutopay(w http.ResponseWriter, r *http.Request) {
-	body, err := decodeJSONMap(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
-		return
-	}
-	merchantName := mapString(body, "merchant_name", "")
-	if merchantName == "" || len(merchantName) > 120 {
-		writeErr(w, http.StatusBadRequest, "merchant_name is required (1-120 chars)")
-		return
-	}
-	var accountID any
-	if p := mapOptInt64(body, "account_id"); p != nil {
-		accountID = *p
-	}
-
-	row, err := queryRowMap(r.Context(), d.db, `
-		INSERT INTO fin.autopay_directory
-			(merchant_name, account_label, account_id, billing_address_note, portal_url, notes)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (merchant_name) DO UPDATE SET
-			account_label = EXCLUDED.account_label,
-			account_id = EXCLUDED.account_id,
-			billing_address_note = EXCLUDED.billing_address_note,
-			portal_url = EXCLUDED.portal_url,
-			notes = EXCLUDED.notes,
-			updated_at = NOW()
-		RETURNING *
-	`,
-		merchantName,
-		mapString(body, "account_label", ""),
-		accountID,
-		mapString(body, "billing_address_note", ""),
-		mapString(body, "portal_url", ""),
-		mapString(body, "notes", ""),
-	)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"entry": row})
-}
-
 func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 	body, err := decodeJSONMap(r)
 	if err != nil {
@@ -1391,192 +1297,6 @@ func (d *Domain) handleDeleteBill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (d *Domain) handleUpsertBillOccurrence(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	billID, err := pathInt64(r, "bill_id")
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid bill_id")
-		return
-	}
-	body, err := decodeJSONMap(r)
-	if err != nil {
-		// Allow empty body for /mark-paid convenience calls
-		body = map[string]any{}
-	}
-
-	monthRaw := mapString(body, "month", "")
-	if monthRaw == "" {
-		monthRaw = r.URL.Query().Get("month")
-	}
-	monthStart := parseMonthStart(monthRaw)
-	isPaid := mapBool(body, "is_paid", true)
-
-	bill, err := queryRowMap(ctx, d.db, "SELECT expected_amount FROM fin.recurring_bills WHERE id = $1", billID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeErr(w, http.StatusNotFound, "Bill not found")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	expected := toFloat(bill["expected_amount"])
-	if p := mapOptFloat(body, "expected_amount"); p != nil {
-		expected = *p
-	}
-	expected = round2(expected)
-
-	paidDate := mapOptDate(body, "paid_date")
-	if paidDate == nil && isPaid {
-		paidDate = budgetTodayUTC()
-	}
-
-	var actual any
-	if p := mapOptFloat(body, "actual_amount"); p != nil {
-		actual = round2(*p)
-	} else if isPaid {
-		actual = expected
-	}
-
-	occ, err := queryRowMap(ctx, d.db, `
-		INSERT INTO fin.recurring_bill_occurrences
-			(recurring_bill_id, budget_month, expected_amount, actual_amount, is_paid, paid_date, notes)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (recurring_bill_id, budget_month) DO UPDATE SET
-			expected_amount = EXCLUDED.expected_amount,
-			actual_amount = EXCLUDED.actual_amount,
-			is_paid = EXCLUDED.is_paid,
-			paid_date = EXCLUDED.paid_date,
-			notes = EXCLUDED.notes,
-			updated_at = NOW()
-		RETURNING *
-	`, billID, monthStart, expected, actual, isPaid, paidDate, mapString(body, "notes", ""))
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"occurrence": occ})
-}
-
-func (d *Domain) handleTriggerBillAutoMatch(w http.ResponseWriter, r *http.Request) {
-	result, err := d.runReconciler(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-func (d *Domain) handleCreateBillStatement(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	body, err := decodeJSONMap(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
-		return
-	}
-	providerName := mapString(body, "provider_name", "")
-	if providerName == "" || len(providerName) > 120 {
-		writeErr(w, http.StatusBadRequest, "provider_name is required (1-120 chars)")
-		return
-	}
-	stmtDate := mapOptDate(body, "statement_date")
-	if stmtDate == nil {
-		writeErr(w, http.StatusBadRequest, "statement_date is required (YYYY-MM-DD)")
-		return
-	}
-
-	var recBillID any
-	if p := mapOptInt64(body, "recurring_bill_id"); p != nil {
-		recBillID = *p
-	}
-	var sourceRef any
-	if v, ok := body["source_ref"]; ok && v != nil {
-		s := strings.TrimSpace(toString(v))
-		if s != "" {
-			sourceRef = s
-		}
-	}
-	source := mapString(body, "source", "manual")
-	if source == "" {
-		source = "manual"
-	}
-
-	tx, err := d.db.Begin(ctx)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var prevAmt any
-	prevRow, err := budgetQueryMap(ctx, tx, `
-		SELECT total_amount FROM fin.bill_statements
-		WHERE LOWER(provider_name) = LOWER($1) AND statement_date < $2
-		ORDER BY statement_date DESC LIMIT 1
-	`, providerName, stmtDate)
-	if err == nil && prevRow != nil {
-		prevAmt = prevRow["total_amount"]
-	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	stmt, err := budgetQueryMap(ctx, tx, `
-		INSERT INTO fin.bill_statements (
-			recurring_bill_id, provider_name, statement_date, due_date,
-			total_amount, previous_amount, source, source_ref, summary
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		RETURNING *
-	`,
-		recBillID,
-		providerName,
-		stmtDate,
-		mapOptDate(body, "due_date"),
-		round2(mapFloat(body, "total_amount", 0)),
-		prevAmt,
-		source,
-		sourceRef,
-		mapString(body, "summary", ""),
-	)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	stmtID := toInt64(stmt["id"])
-	if rawLines, ok := body["lines"].([]any); ok {
-		for _, rl := range rawLines {
-			lm, ok := rl.(map[string]any)
-			if !ok {
-				continue
-			}
-			lineLabel := mapString(lm, "line_label", "")
-			if lineLabel == "" {
-				continue
-			}
-			lineType := mapString(lm, "line_type", "charge")
-			if lineType == "" {
-				lineType = "charge"
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO fin.bill_statement_lines (bill_statement_id, line_label, line_type, amount, notes)
-				VALUES ($1, $2, $3, $4, $5)
-			`, stmtID, lineLabel, lineType, round2(mapFloat(lm, "amount", 0)), mapString(lm, "notes", "")); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"statement": stmt})
 }
 
 // ---------------------------------------------------------------------------

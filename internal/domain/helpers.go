@@ -97,14 +97,8 @@ func New(d Deps) *Domain {
 	}
 }
 
-// RegisterRoutes mounts all Budget domain routes and compatibility aliases onto mux.
+// RegisterRoutes mounts all Budget domain routes onto mux.
 func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
-	// Auth compatibility alias for legacy PWA calls (/api/auth/me -> same payload as /api/me).
-	mux.HandleFunc("GET /api/auth/me", d.auth.HandleMe)
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
-	})
-
 	d.registerAccountAndLedgerRoutes(mux)
 	d.registerBudgetRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)
@@ -283,15 +277,16 @@ func (d *Domain) deleteKVSetting(ctx context.Context, key string) error {
 	return err
 }
 
-// resolveGeminiConfig resolves the active Gemini API key and model from kv_settings -> env/secret file.
+// resolveGeminiConfig resolves the active Gemini API key and model from kv_settings or container env.
 func (d *Domain) resolveGeminiConfig(ctx context.Context) (apiKey, model string) {
 	if v, ok := d.getKVSetting(ctx, "gemini_api_key"); ok && strings.TrimSpace(v) != "" {
 		apiKey = strings.TrimSpace(v)
 	}
 	if apiKey == "" {
-		apiKey = readFileOrEnv("GEMINI_API_KEY_FILE", "/run/secrets/gemini_api_key", "GEMINI_API_KEY")
-		if apiKey == "" && d.cfg != nil {
-			apiKey = d.cfg.GeminiAPIKey
+		if d.cfg != nil && strings.TrimSpace(d.cfg.GeminiAPIKey) != "" {
+			apiKey = strings.TrimSpace(d.cfg.GeminiAPIKey)
+		} else {
+			apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 		}
 	}
 	if v, ok := d.getKVSetting(ctx, "gemini_model"); ok && strings.TrimSpace(v) != "" {
@@ -307,27 +302,12 @@ func (d *Domain) resolveGeminiConfig(ctx context.Context) (apiKey, model string)
 	return apiKey, model
 }
 
-// resolveSimpleFINAccessURL returns the active SimpleFIN access URL from kv_settings or secret file/env.
+// resolveSimpleFINAccessURL returns the active SimpleFIN access URL from kv_settings or container env.
 func (d *Domain) resolveSimpleFINAccessURL(ctx context.Context) string {
 	if v, ok := d.getKVSetting(ctx, "simplefin_access_url"); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
 	}
-	return readFileOrEnv("SIMPLEFIN_ACCESS_URL_FILE", "/run/secrets/simplefin_access_url", "SIMPLEFIN_ACCESS_URL")
-}
-
-func readFileOrEnv(pathEnv, defaultPath, rawEnv string) string {
-	p := strings.TrimSpace(os.Getenv(pathEnv))
-	if p == "" {
-		p = defaultPath
-	}
-	if p != "" {
-		if b, err := os.ReadFile(p); err == nil {
-			if s := strings.TrimSpace(string(b)); s != "" {
-				return s
-			}
-		}
-	}
-	return strings.TrimSpace(os.Getenv(rawEnv))
+	return strings.TrimSpace(os.Getenv("SIMPLEFIN_ACCESS_URL"))
 }
 
 // ---------------------------------------------------------------------------

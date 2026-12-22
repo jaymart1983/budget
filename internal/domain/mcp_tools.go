@@ -566,13 +566,6 @@ func (d *Domain) registerMCPReadTools() {
 		InputSchema:   thisMonthSchema,
 		Handler:       thisMonthBudgetHandler("get_this_month_budget"),
 	})
-	d.mcp.RegisterTool(mcp.ToolDefinition{
-		Name:          "get_monthly_budget_surplus",
-		Description:   thisMonthDesc,
-		RequiredScope: mcp.ScopeRead,
-		InputSchema:   thisMonthSchema,
-		Handler:       thisMonthBudgetHandler("get_monthly_budget_surplus"),
-	})
 
 	// 6. list_accounts
 	d.mcp.RegisterTool(mcp.ToolDefinition{
@@ -1137,64 +1130,8 @@ func (d *Domain) registerMCPReadTools() {
 		InputSchema:   taxSchema,
 		Handler:       taxSummaryHandler("get_income_and_tax_summary"),
 	})
-	d.mcp.RegisterTool(mcp.ToolDefinition{
-		Name:          "get_tax_estimate",
-		Description:   "Return the live Federal Form 1040 + Idaho/Utah state tax estimate, Standard vs Itemized comparison, W-4 Withholding Tuner recommendation, detected ledger deductions, and active Apply-to-Estimate strategies.",
-		RequiredScope: mcp.ScopeRead,
-		InputSchema:   taxSchema,
-		Handler:       taxSummaryHandler("get_tax_estimate"),
-	})
 
-	// 15. get_scenarios_and_retirement
-	d.mcp.RegisterTool(mcp.ToolDefinition{
-		Name:          "get_scenarios_and_retirement",
-		Description:   "Return saved What-If budget scenarios, income sources, and 401(k)/retirement projections.",
-		RequiredScope: mcp.ScopeRead,
-		InputSchema: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{},
-		},
-		Handler: mcpWrapTool(d, "get_scenarios_and_retirement", false, func(ctx context.Context, _ *mcp.Principal, _ json.RawMessage) (any, error) {
-			scs, err := queryRowsMaps(ctx, d.db, `SELECT * FROM fin.budget_scenarios ORDER BY is_baseline DESC, updated_at DESC`)
-			if err != nil {
-				return nil, err
-			}
-			outScs := make([]map[string]any, 0, len(scs))
-			for _, sc := range scs {
-				items, err := queryRowsMaps(ctx, d.db, `SELECT * FROM fin.scenario_items WHERE scenario_id = $1`, toInt64(sc["id"]))
-				if err != nil {
-					items = []map[string]any{}
-				}
-				proj := mcpSimulateRetirement(
-					toFloat(sc["retirement_current_balance"]),
-					toFloat(sc["retirement_monthly_contrib"]),
-					12,
-					int(toInt64(sc["retirement_years"])),
-					toFloat(sc["retirement_return_rate"]),
-					toFloat(sc["safe_withdrawal_rate"]),
-				)
-				sc["items"] = items
-				sc["retirement_projection"] = map[string]any{
-					"future_value":       proj["future_value"],
-					"annual_withdrawal":  proj["annual_withdrawal"],
-					"monthly_withdrawal": proj["monthly_withdrawal"],
-				}
-				outScs = append(outScs, sc)
-			}
-			incomes, err := queryRowsMaps(ctx, d.db, `SELECT * FROM fin.income_sources WHERE is_active = TRUE`)
-			if err != nil {
-				return nil, err
-			}
-			retPlan, _ := d.mcpBuildRetirementPlanPayload(ctx)
-			return map[string]any{
-				"scenarios":       outScs,
-				"income_sources":  incomes,
-				"retirement_plan": retPlan,
-			}, nil
-		}),
-	})
-
-	// 16. get_retirement_plan_and_goals
+	// 15. get_retirement_plan_and_goals
 	d.mcp.RegisterTool(mcp.ToolDefinition{
 		Name:          "get_retirement_plan_and_goals",
 		Description:   "Return the household retirement plan (target date, inflation-adjusted real vs nominal nest egg, Social Security, real estate investments) and the full versioned Retirement Goal Statement history.",
@@ -2415,92 +2352,7 @@ func (d *Domain) registerMCPWriteTools() {
 		}),
 	})
 
-	// 28. create_scenario_draft
-	d.mcp.RegisterTool(mcp.ToolDefinition{
-		Name:          "create_scenario_draft",
-		Description:   "Create a named What-If budget scenario draft so the household can compare it side-by-side in the PWA.",
-		RequiredScope: mcp.ScopeWrite,
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name":                       map[string]any{"type": "string"},
-				"monthly_net_income":         map[string]any{"type": "number"},
-				"items":                      map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"description":                map[string]any{"type": "string"},
-				"annual_bonuses":             map[string]any{"type": "number"},
-				"retirement_monthly_contrib": map[string]any{"type": "number"},
-			},
-			"required": []string{"name", "monthly_net_income", "items"},
-		},
-		Handler: mcpWrapTool(d, "create_scenario_draft", false, func(ctx context.Context, _ *mcp.Principal, raw json.RawMessage) (any, error) {
-			var in struct {
-				Name                     string           `json:"name"`
-				MonthlyNetIncome         float64          `json:"monthly_net_income"`
-				Items                    []map[string]any `json:"items"`
-				Description              string           `json:"description"`
-				AnnualBonuses            float64          `json:"annual_bonuses"`
-				RetirementMonthlyContrib float64          `json:"retirement_monthly_contrib"`
-			}
-			if err := mcpDecodeArgs(raw, &in); err != nil {
-				return nil, err
-			}
-			scName := mcpTruncate(strings.TrimSpace(in.Name), 120)
-			if scName == "" {
-				return nil, errors.New("name is required")
-			}
-
-			tx, err := d.db.Begin(ctx)
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-
-			var scID int64
-			if err := tx.QueryRow(ctx, `
-				INSERT INTO fin.budget_scenarios (
-					name, description, is_baseline, monthly_net_income,
-					annual_bonuses, retirement_monthly_contrib
-				)
-				VALUES ($1, $2, FALSE, $3, $4, $5)
-				ON CONFLICT (name) DO UPDATE SET
-					description = EXCLUDED.description,
-					monthly_net_income = EXCLUDED.monthly_net_income,
-					annual_bonuses = EXCLUDED.annual_bonuses,
-					retirement_monthly_contrib = EXCLUDED.retirement_monthly_contrib,
-					updated_at = NOW()
-				RETURNING id
-			`, scName, strings.TrimSpace(in.Description), round2(in.MonthlyNetIncome), round2(in.AnnualBonuses), round2(in.RetirementMonthlyContrib)).Scan(&scID); err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM fin.scenario_items WHERE scenario_id = $1`, scID); err != nil {
-				return nil, err
-			}
-			saved := 0
-			for _, it := range in.Items {
-				iname := strings.TrimSpace(toString(it["name"]))
-				if iname == "" {
-					continue
-				}
-				cad := "monthly"
-				if strings.EqualFold(strings.TrimSpace(toString(it["cadence"])), "annual") {
-					cad = "annual"
-				}
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO fin.scenario_items (scenario_id, name, cadence, amount, account_label, category_name)
-					VALUES ($1, $2, $3, $4, $5, $6)
-				`, scID, iname, cad, round2(toFloat(it["amount"])), strings.TrimSpace(toString(it["account_label"])), strings.TrimSpace(toString(it["category_name"]))); err != nil {
-					return nil, err
-				}
-				saved++
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return nil, err
-			}
-			return map[string]any{"scenario_id": scID, "name": scName, "items_saved": saved}, nil
-		}),
-	})
-
-	// 29. propose_tax_strategy
+	// 25. propose_tax_strategy
 	d.mcp.RegisterTool(mcp.ToolDefinition{
 		Name:          "propose_tax_strategy",
 		Description:   "Save a structured tax-saving strategy card onto the Taxes page so the user can toggle 'Apply to Estimate' in the UI and immediately recalculate Form 1040, ID/UT state tax, and W-4 withholding.",

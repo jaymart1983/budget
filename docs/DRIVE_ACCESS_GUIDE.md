@@ -3,7 +3,7 @@
 *(Human-reviewable reference mirrored to the Budget Google Drive folder. NEVER paste real secrets, tokens, or personal financial figures here.)*
 
 ## 1. Architecture Summary
-- **Platform:** Built on `jaymart1983/modular-web-app-platform` (`Go 1.26` single static binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + in-process `pkg/jobs` scheduler).
+- **Platform:** Built on `jaymart1983/modular-web-app-platform` (`Go 1.26` single static distroless binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + in-process `pkg/jobs` scheduler).
 - **Database:** PostgreSQL 16 (`budget_owner`, `budget_app`, `budget_readonly` with zero `auth` or `ops.kv_settings` privileges).
 - **Ingress:** Zero published host ports; dedicated `cloudflared` sidecar container connected outbound via Cloudflare Tunnel.
 
@@ -18,10 +18,10 @@
 | Route | Purpose |
 |---|---|
 | `/` | Dashboard — Net Worth (with physical assets), Cashflow, End-of-Month Projected Surplus, Spending by Category |
-| `/ledger` | Full Transaction Ledger (cashflow vs. neutral non-cashflow entries, Employer Reimbursements, date/dollar search, CSV/OFX import, Receipts) |
+| `/ledger` | Full Transaction Ledger (cashflow vs. neutral non-cashflow entries, Employer Reimbursements, date/dollar search, CSV/OFX import, Receipts & AI Intake) |
 | `/budget` | Master Budget (merchant memory & bill-creep review), This Month Budget (multi-tx bill linking & checking-only EOM surplus), Alternate Budgets |
-| `/income` | Income & Taxes — `Person @ Company` dynamic bonuses, YTD Paystub rollups, Taxes-backed Annual Distributions, Federal Form 1040 + Idaho/Utah Estimator & W-4 Tuner |
-| `/wealth` | Assets & Debts — Unified Asset Editor, VIN Decode, Gemini Search Valuation, PITI Escrow/PMI Auto-Amortize, Debt Snowball/Avalanche & Mortgage Calculators |
+| `/income-taxes` | Income & Taxes — `Person @ Company` dynamic bonuses, YTD Paystub rollups, Taxes-backed Annual Distributions, Federal Form 1040 + Idaho/Utah Estimator & W-4 Tuner |
+| `/net-worth` | Assets & Debts — Unified Asset Editor, VIN Decode, Gemini Search Valuation, PITI Escrow/PMI Auto-Amortize, Debt Snowball/Avalanche & Mortgage Calculators |
 | `/retirement` | Retirement & Goals — Today's vs. Future Dollars, Real Estate, Social Security, AI Goal History & Review |
 | `/settings` | Theme Picker, Connected AI & MCP Clients (1-click OAuth 2.1 + PATs), Internal Gemini AI (`gemini-3.8-flash`), SimpleFIN Sync, Dual Gmail Intake |
 

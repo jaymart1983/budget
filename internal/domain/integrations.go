@@ -73,7 +73,7 @@ var (
 	validSources      = map[string]bool{"camera": true, "upload": true, "gmail": true}
 	validPaystubSecs  = map[string]bool{"earning": true, "pretax": true, "tax": true, "posttax": true, "employer": true}
 	validBillLineTyps = map[string]bool{"plan": true, "device": true, "tax_fee": true, "discount": true, "usage": true, "charge": true}
-	validSeverities = map[string]bool{"info": true, "tip": true, "warning": true, "alert": true}
+	validSeverities   = map[string]bool{"info": true, "tip": true, "warning": true, "alert": true}
 	allowedGmailMimes = map[string]bool{
 		"application/pdf": true, "image/jpeg": true, "image/png": true, "image/webp": true,
 	}
@@ -115,13 +115,11 @@ const intakeListCols = `
 func (d *Domain) registerIntegrationAndSettingsRoutes(mux *http.ServeMux) {
 	// Status & Sync Runs
 	mux.Handle("GET /api/settings/status", d.authWrap(d.handleGetIntegrationsStatus))
-	mux.Handle("GET /api/settings/integrations", d.authWrap(d.handleGetIntegrationsStatus))
 	mux.Handle("GET /api/sync/runs", d.authWrap(d.handleListSyncRuns))
 
 	// SimpleFIN Claim & Manual Sync
 	mux.Handle("POST /api/settings/simplefin/claim", d.adminWrap(d.handleClaimSimpleFIN))
 	mux.Handle("POST /api/sync/simplefin", d.authWrap(d.handleTriggerSimpleFINSync))
-	mux.Handle("POST /api/settings/simplefin/sync", d.authWrap(d.handleTriggerSimpleFINSync))
 
 	// Household Preferences
 	mux.Handle("GET /api/settings/preferences", d.authWrap(d.handleGetPreferences))
@@ -135,10 +133,8 @@ func (d *Domain) registerIntegrationAndSettingsRoutes(mux *http.ServeMux) {
 	// Dual-Account Gmail Settings & Sync (slot 1/2)
 	mux.Handle("GET /api/settings/gmail", d.authWrap(d.handleGetGmailSettings))
 	mux.Handle("PUT /api/settings/gmail/{slot}", d.adminWrap(d.handleUpsertGmailSlot))
-	mux.Handle("POST /api/settings/gmail/{slot}", d.adminWrap(d.handleUpsertGmailSlot))
 	mux.Handle("DELETE /api/settings/gmail/{slot}", d.adminWrap(d.handleDeleteGmailSlot))
 	mux.Handle("POST /api/settings/gmail/{slot}/test", d.authWrap(d.handleTestGmailSlot))
-	mux.Handle("POST /api/settings/gmail/sync-now", d.authWrap(d.handleSyncGmailNow))
 	mux.Handle("POST /api/settings/gmail/sync", d.authWrap(d.handleSyncGmailNow))
 
 	// Unified Camera / PDF / Text Intake Queue
@@ -146,8 +142,6 @@ func (d *Domain) registerIntegrationAndSettingsRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/intake/documents", d.authWrap(d.handleListIntakeDocuments))
 	mux.Handle("GET /api/intake/documents/{doc_id}", d.authWrap(d.handleGetIntakeDocument))
 	mux.Handle("POST /api/intake/documents/{doc_id}/confirm", d.authWrap(d.handleConfirmIntakeDocument))
-	mux.Handle("POST /api/intake/documents/{doc_id}/approve", d.authWrap(d.handleConfirmIntakeDocument))
-	mux.Handle("POST /api/intake/documents/{doc_id}/apply", d.authWrap(d.handleConfirmIntakeDocument))
 	mux.Handle("POST /api/intake/documents/{doc_id}/reprocess", d.authWrap(d.handleReprocessIntakeDocument))
 	mux.Handle("DELETE /api/intake/documents/{doc_id}", d.authWrap(d.handleDeleteIntakeDocument))
 }
@@ -1111,9 +1105,9 @@ func (d *Domain) resolveAndMirrorSimpleFINURL(ctx context.Context) string {
 	if v, ok := d.getKVSetting(ctx, "simplefin_access_url"); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
 	}
-	fileURL := readFileOrEnv("SIMPLEFIN_ACCESS_URL_FILE", "/run/secrets/simplefin_access_url", "SIMPLEFIN_ACCESS_URL")
-	if fileURL != "" && d.secretKey != "" {
-		if enc, err := EncryptSecret(fileURL, d.secretKey); err == nil {
+	envURL := strings.TrimSpace(os.Getenv("SIMPLEFIN_ACCESS_URL"))
+	if envURL != "" && d.secretKey != "" {
+		if enc, err := EncryptSecret(envURL, d.secretKey); err == nil {
 			_, _ = d.db.Exec(ctx, `
 				INSERT INTO ops.kv_settings (key, value_encrypted, is_secret, updated_at)
 				VALUES ('simplefin_access_url', $1, TRUE, NOW())
@@ -1121,7 +1115,7 @@ func (d *Domain) resolveAndMirrorSimpleFINURL(ctx context.Context) string {
 			`, enc)
 		}
 	}
-	return fileURL
+	return envURL
 }
 
 func (d *Domain) runSimpleFINSync(ctx context.Context) (map[string]any, error) {

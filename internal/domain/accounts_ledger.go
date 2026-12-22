@@ -47,17 +47,13 @@ var (
 // registerAccountAndLedgerRoutes mounts Accounts, Autopay, Categories, Transactions,
 // Categorization Rules, Receipts, CSV/OFX Importers, and Dashboard Summary routes.
 func (d *Domain) registerAccountAndLedgerRoutes(mux *http.ServeMux) {
-	// Accounts & Autopay
+	// Accounts
 	mux.Handle("GET /api/accounts", d.authWrap(d.handleListAccounts))
 	mux.Handle("POST /api/accounts", d.authWrap(d.handleCreateAccount))
 	mux.Handle("GET /api/accounts/{id}/holdings", d.authWrap(d.handleGetAccountHoldings))
 	mux.Handle("PATCH /api/accounts/{id}", d.authWrap(d.handleUpdateAccount))
 	mux.Handle("DELETE /api/accounts/{id}", d.authWrap(d.handleDeactivateAccount))
 	mux.Handle("POST /api/accounts/{id}/restore", d.authWrap(d.handleRestoreAccount))
-	mux.Handle("POST /api/accounts/{id}/balance", d.authWrap(d.handleRecordAccountBalance))
-	mux.Handle("GET /api/autopay", d.authWrap(d.handleListAutopay))
-	mux.Handle("POST /api/autopay", d.authWrap(d.handleUpsertAutopay))
-	mux.Handle("DELETE /api/autopay/{id}", d.authWrap(d.handleDeleteAutopay))
 
 	// Categories
 	mux.Handle("GET /api/categories", d.authWrap(d.handleListCategories))
@@ -91,11 +87,8 @@ func (d *Domain) registerAccountAndLedgerRoutes(mux *http.ServeMux) {
 	// CSV / OFX Importers
 	mux.Handle("POST /api/imports/csv", d.authWrap(d.handleImportCSVOrOFX))
 	mux.Handle("POST /api/imports/ofx", d.authWrap(d.handleImportCSVOrOFX))
-	mux.Handle("POST /api/imports/csv-ofx", d.authWrap(d.handleImportCSVOrOFX))
-	mux.Handle("POST /api/import/csv-ofx", d.authWrap(d.handleImportCSVOrOFX))
 
 	// Dashboard
-	mux.Handle("GET /api/dashboard", d.authWrap(d.handleGetDashboard))
 	mux.Handle("GET /api/dashboard/summary", d.authWrap(d.handleGetDashboard))
 }
 
@@ -685,149 +678,6 @@ func (d *Domain) handleRestoreAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	acct["is_hidden"] = false
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acct})
-}
-
-func (d *Domain) handleRecordAccountBalance(w http.ResponseWriter, r *http.Request) {
-	accountID, err := pathInt64(r, "id")
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid account id")
-		return
-	}
-	raw, err := alDecodeRawMap(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
-		return
-	}
-	bal, ok, err := alParseFlexFloat(raw["balance"])
-	if err != nil || !ok {
-		writeErr(w, http.StatusBadRequest, "balance is required")
-		return
-	}
-	var availBal any
-	if v, ok, err := alParseFlexFloat(raw["available_balance"]); err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid available_balance")
-		return
-	} else if ok {
-		availBal = round2(v)
-	}
-	snapDateStr, _, _ := alParseFlexString(raw["snapshot_date"])
-	snapDate := parseDateOrToday(snapDateStr)
-
-	ctx := r.Context()
-	tx, err := d.db.Begin(ctx)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	acct, err := alTxQueryRowMap(ctx, tx, `
-		UPDATE fin.accounts
-		SET current_balance = $1,
-		    available_balance = COALESCE($2, available_balance),
-		    updated_at = NOW()
-		WHERE id = $3 RETURNING *
-	`, round2(bal), availBal, accountID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "Account not found")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	_, err = tx.Exec(ctx, `
-		INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, available_balance, source)
-		VALUES ($1, $2, $3, $4, 'manual')
-		ON CONFLICT (account_id, snapshot_date)
-		DO UPDATE SET balance = EXCLUDED.balance, available_balance = EXCLUDED.available_balance
-	`, accountID, snapDate, round2(bal), availBal)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	acct["is_hidden"] = !toBool(acct["is_active"])
-	writeJSON(w, http.StatusOK, map[string]any{"account": acct})
-}
-
-func (d *Domain) handleListAutopay(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryRowsMaps(r.Context(), d.db, `
-		SELECT ap.*, a.name AS account_name, a.code AS account_code
-		FROM fin.autopay_directory ap
-		LEFT JOIN fin.accounts a ON a.id = ap.account_id
-		ORDER BY ap.merchant_name
-	`)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": rows})
-}
-
-func (d *Domain) handleUpsertAutopay(w http.ResponseWriter, r *http.Request) {
-	raw, err := alDecodeRawMap(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
-		return
-	}
-	merchant, _, _ := alParseFlexString(raw["merchant_name"])
-	merchant = strings.TrimSpace(merchant)
-	if merchant == "" || len(merchant) > 120 {
-		writeErr(w, http.StatusBadRequest, "merchant_name is required")
-		return
-	}
-	accountLabel, _, _ := alParseFlexString(raw["account_label"])
-	var accountID any
-	if v, ok, err := alParseFlexInt64(raw["account_id"]); err == nil && ok {
-		accountID = v
-	}
-	billingNote, _, _ := alParseFlexString(raw["billing_address_note"])
-	portalURL, _, _ := alParseFlexString(raw["portal_url"])
-	notes, _, _ := alParseFlexString(raw["notes"])
-
-	entry, err := queryRowMap(r.Context(), d.db, `
-		INSERT INTO fin.autopay_directory
-			(merchant_name, account_label, account_id, billing_address_note, portal_url, notes)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (merchant_name) DO UPDATE SET
-			account_label = EXCLUDED.account_label,
-			account_id = EXCLUDED.account_id,
-			billing_address_note = EXCLUDED.billing_address_note,
-			portal_url = EXCLUDED.portal_url,
-			notes = EXCLUDED.notes,
-			updated_at = NOW()
-		RETURNING *
-	`, merchant, strings.TrimSpace(accountLabel), accountID, strings.TrimSpace(billingNote), strings.TrimSpace(portalURL), strings.TrimSpace(notes))
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"entry": entry})
-}
-
-func (d *Domain) handleDeleteAutopay(w http.ResponseWriter, r *http.Request) {
-	entryID, err := pathInt64(r, "id")
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Invalid entry id")
-		return
-	}
-	var id int64
-	err = d.db.QueryRow(r.Context(), "DELETE FROM fin.autopay_directory WHERE id = $1 RETURNING id", entryID).Scan(&id)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "Entry not found")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // ---------------------------------------------------------------------------

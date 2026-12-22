@@ -402,7 +402,7 @@
 				messages_ingested?: number;
 				documents_created?: number;
 				connections_checked?: number;
-			}>('/api/settings/gmail/sync-now', { method: 'POST' });
+			}>('/api/settings/gmail/sync', { method: 'POST' });
 			appState.notify(
 				`Gmail sync checked ${res.connections_checked ?? 0} account(s): ${res.messages_ingested ?? 0} message(s), ${res.documents_created ?? 0} intake doc(s) queued`,
 				res.ok ? 'ok' : 'info'

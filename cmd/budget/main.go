@@ -70,9 +70,6 @@ func main() {
 	defer pool.Close()
 
 	roDSN := strings.TrimSpace(cfg.DatabaseReadonlyURL)
-	if roDSN == "" {
-		roDSN = strings.TrimSpace(os.Getenv("READONLY_DATABASE_URL"))
-	}
 	var roPool = pool
 	if roDSN != "" && roDSN != cfg.DatabaseURL {
 		rp, err := db.Open(ctx, roDSN)

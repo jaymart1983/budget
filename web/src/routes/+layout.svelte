@@ -87,11 +87,10 @@
 
 	async function loadAuth() {
 		try {
-			const data = await apiFetch<AuthMeResponse>('/api/auth/me', { skipAuthRedirect: true });
-			appState.user = data.authenticated ? data.user : null;
-			appState.devLoginEnabled = Boolean(data.dev_login_enabled);
-			appState.googleConfigured = data.google_configured ?? true;
-			appState.publicOrigin = data.public_origin ?? '';
+			const data = await apiFetch<AuthMeResponse>('/api/me', { skipAuthRedirect: true });
+			appState.user = data.authenticated ? (data.user ?? null) : null;
+			appState.devLoginEnabled = Boolean(data.dev_login);
+			appState.googleConfigured = true;
 		} catch {
 			appState.user = null;
 		} finally {
@@ -137,7 +136,7 @@
 		signingOut = true;
 		moreOpen = false;
 		try {
-			await apiFetch('/api/auth/logout', { method: 'POST', skipAuthRedirect: true });
+			await apiFetch('/auth/logout', { method: 'POST', skipAuthRedirect: true });
 		} catch {
 			// Ignore logout error and redirect to login
 		} finally {

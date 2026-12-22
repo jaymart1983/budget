@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
-# Encrypted PostgreSQL backup script for Unraid (writes to /mnt/main/budget-backups).
+# Daily PostgreSQL logical backup for Budget Management (retains 30 days).
 set -euo pipefail
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DC="${SCRIPT_DIR}/dc.sh"
 BACKUP_DIR="${BUDGET_BACKUPS_DIR:-/mnt/main/budget-backups}"
-PASSPHRASE_FILE="${BUDGET_SECRETS_DIR:-/mnt/user/appdata/budget/secrets}/backup_passphrase"
+mkdir -p "${BACKUP_DIR}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT="${BACKUP_DIR}/budget-${TS}.sql.gz"
 
-mkdir -p "$BACKUP_DIR"
-if [[ ! -s "$PASSPHRASE_FILE" ]]; then
-  echo "Missing backup passphrase file: $PASSPHRASE_FILE" >&2
-  exit 1
-fi
-
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT_FILE="${BACKUP_DIR}/budget-${STAMP}.sql.gz.enc"
-
-"${SCRIPT_DIR}/dc.sh" exec -T db pg_dump -U postgres -d budget --no-owner \
-  | gzip -9 \
-  | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:${PASSPHRASE_FILE}" -out "$OUT_FILE"
-
-chmod 600 "$OUT_FILE"
-# Keep last 30 backups
-ls -1t "${BACKUP_DIR}"/budget-*.sql.gz.enc 2>/dev/null | tail -n +31 | xargs -r rm -f
-echo "Backup written: $OUT_FILE"
+"${DC}" exec -T db pg_dump -U postgres budget | gzip > "${OUT}"
+chmod 600 "${OUT}"
+find "${BACKUP_DIR}" -name "budget-*.sql.gz" -mtime +30 -delete
+echo "Backup written: ${OUT}"

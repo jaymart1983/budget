@@ -1,33 +1,24 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-.ruff_cache/
-*.egg-info/
-dist/
+# Go build & test outputs
+/bin/
+*.test
+*.out
 
 # Node / SvelteKit
 web/node_modules/
 web/.svelte-kit/
-web/build/
+web/build/*
+!web/build/index.html
 
-# Secrets, env & local financial data (NEVER commit!)
+# Secrets & local env
 .env
 .env.*
-!.env.example
 ops/env/*.env
 !ops/env/*.env.example
 secrets/
-*.xlsx
-*.csv
-*.ofx
-*.qfx
-*.pdf
-*.sql.gz
-*.gpg
-*.age
-pgdata/
-backups/
-uploads/
+*.pem
+*.key
+
+# OS / editor artifacts
 .DS_Store
+.vscode/
+.idea/

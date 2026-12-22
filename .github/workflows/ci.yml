@@ -5,7 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm --prefix web ci --no-audit --no-fund
+      - name: Lint (no-{@html} / no-innerHTML guard)
+        run: npm --prefix web run lint
+      - name: WCAG 2.1 AA token contrast gate
+        run: npm --prefix web run test:contrast
+      - name: Type-check SvelteKit
+        run: npm --prefix web run check
+      - name: Build static PWA bundle
+        run: npm --prefix web run build
+
   backend:
     runs-on: ubuntu-latest
     services:
@@ -24,13 +45,10 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-      - run: uv sync --dev
-      - name: Lint with ruff
-        run: uv run ruff check budget tests
-      - name: Bootstrap 5 roles and apply SQL migrations
+          go-version-file: go.mod
+      - name: Bootstrap 5 roles and apply SQL migrations (0001..0016)
         run: |
           export PGPASSWORD=ci_postgres_password
           psql -h 127.0.0.1 -U postgres -d budget_test -v ON_ERROR_STOP=1 -f db/migrations/0001_roles_and_extensions.sql
@@ -44,21 +62,44 @@ jobs:
           export PGPASSWORD=ci_owner_pw
           for f in db/migrations/*.sql; do
             [[ "$f" == *"/0001_"* ]] && continue
-            awk '/-- migrate:down/{exit} {print}' "$f" | psql -h 127.0.0.1 -U budget_owner -d budget_test -v ON_ERROR_STOP=1
+            if [[ "$f" == *"/0016_"* ]]; then
+              # 0016 creates pgcrypto extension & budget_explorer role as superuser then runs DDL as budget_owner
+              export PGPASSWORD=ci_postgres_password
+              awk '/-- migrate:down/{exit} {print}' "$f" | psql -h 127.0.0.1 -U postgres -d budget_test -v ON_ERROR_STOP=1
+              export PGPASSWORD=ci_owner_pw
+            else
+              awk '/-- migrate:down/{exit} {print}' "$f" | psql -h 127.0.0.1 -U budget_owner -d budget_test -v ON_ERROR_STOP=1
+            fi
           done
-      - name: Run unit and PostgreSQL 16 E2E tests
+      - name: Go vet (vendored)
+        run: go vet -mod=vendor ./cmd/... ./internal/...
+      - name: Go unit, MCP compliance, and PostgreSQL 16 E2E tests
         env:
-          TEST_DATABASE_URL: postgresql://budget_app:ci_app_pw@127.0.0.1:5432/budget_test
-          TEST_READONLY_DATABASE_URL: postgresql://budget_readonly:ci_readonly_pw@127.0.0.1:5432/budget_test
-        run: uv run pytest -v
+          TEST_DATABASE_URL: postgresql://budget_app:ci_app_pw@127.0.0.1:5432/budget_test?sslmode=disable
+          TEST_READONLY_DATABASE_URL: postgresql://budget_readonly:ci_readonly_pw@127.0.0.1:5432/budget_test?sslmode=disable
+        run: go test -mod=vendor -v -race ./cmd/... ./internal/...
 
-  web:
+  docker:
     runs-on: ubuntu-latest
+    needs: [web, backend]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
         with:
-          node-version: "22"
-      - run: npm --prefix web ci --no-audit --no-fund
-      - run: npm --prefix web run check
-      - run: npm --prefix web run build
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and push on main) distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/budget-management:main
+            ghcr.io/${{ github.repository_owner }}/budget-management:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

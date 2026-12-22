@@ -1,0 +1,459 @@
+package domain
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/db"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/jobs"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/security"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/server"
+	"github.com/jaymart1983/modular-web-app-platform/pkg/sse"
+)
+
+// TestPythonFernetWireCompatibility verifies that a Fernet token encrypted by Python's
+// budget/services/crypto.py decrypts identically in Go so existing Unraid ops.kv_settings
+// secrets (SimpleFIN URL, Gemini API key) survive the Go cutover with zero re-entry.
+func TestPythonFernetWireCompatibility(t *testing.T) {
+	const (
+		key   = "test-secret-key-for-fernet-compat-32bytes"
+		token = "gAAAAABrKfX6gmrPY3o4sHiKUEOCZGmCxlPxhnNXiVGTHkK7cLL9_oBF_K9SBS1lo0edxnBvR6rSWBvjL3qXQI_rk6wuf3l69At19uV7nV5kNL80RjF2flH1q6xwmvdWiBO-fx_NNm1TJJWdJQnMU5CFF-arGV43Zg=="
+		want  = "https://<username>:<password>@bridge.example.invalid/simplefin"
+	)
+	got := DecryptSecret(token, key, true)
+	if got != want {
+		t.Fatalf("DecryptSecret(python token) = %q, want %q", got, want)
+	}
+}
+
+func newTestConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":          "budget",
+			"APP_NAME":          "Budget",
+			"APP_PUBLIC_ORIGIN": "http://127.0.0.1:8080",
+			"APP_SESSION_KEY":   strings.Repeat("b", 40),
+			"AUTH_DEV_LOGIN":    "1",
+			"AUTH_ADMIN_EMAILS": "admin@localhost",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	return cfg
+}
+
+// TestBudgetServerRoutingAndMCPCompliance exercises route wiring, /healthz, auth guard,
+// and full OAuth 2.1 + MCP compliance (including Gemini icons, ui:// resources, confidential DCR,
+// and Gemini non-rotating refresh) without requiring PostgreSQL.
+func TestBudgetServerRoutingAndMCPCompliance(t *testing.T) {
+	cfg := newTestConfig(t)
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpStore := mcp.NewMemoryStore()
+	mcpSrv := mcp.NewServer(cfg, mcpStore, authSvc, authStore)
+	sched := jobs.NewScheduler(nil)
+
+	dom := New(Deps{
+		Cfg:        cfg,
+		Auth:       authSvc,
+		MCP:        mcpSrv,
+		SSE:        sse.NewBroker(),
+		Jobs:       sched,
+		SecretKey:  string(cfg.SessionKey),
+		UploadsDir: t.TempDir(),
+	})
+
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	sched.RegisterRoutes(mux, authSvc)
+	dom.RegisterRoutes(mux)
+	dom.RegisterMCP()
+	dom.RegisterJobs()
+
+	handler := server.NewHandler(server.Options{Config: cfg, Mux: mux})
+
+	// 1. /healthz returns 200 ok unauthenticated with zero PII.
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil))
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"ok"`) {
+		t.Fatalf("/healthz failed: %d %s", recHealth.Code, recHealth.Body.String())
+	}
+
+	// 2. Domain routes require authentication.
+	for _, ep := range []string{"/api/dashboard/summary", "/api/accounts", "/api/budget/main", "/api/income/summary", "/api/taxes/estimate"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+ep, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on %s, got %d", ep, rec.Code)
+		}
+	}
+
+	// 3. Unauthenticated /mcp returns 401 + WWW-Authenticate pointing to protected resource metadata.
+	reqUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	reqUnauth.Host = "127.0.0.1:8080"
+	recUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized || !strings.Contains(recUnauth.Header().Get("WWW-Authenticate"), "/.well-known/oauth-protected-resource/mcp") {
+		t.Fatalf("expected 401 + WWW-Authenticate, got %d %q", recUnauth.Code, recUnauth.Header().Get("WWW-Authenticate"))
+	}
+
+	// 4. DNS rebinding check returns 421.
+	reqEvil := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", strings.NewReader(`{}`))
+	reqEvil.Host = "127.0.0.1:8080"
+	reqEvil.Header.Set("Origin", "https://evil.example")
+	recEvil := httptest.NewRecorder()
+	handler.ServeHTTP(recEvil, reqEvil)
+	if recEvil.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 on bad origin, got %d", recEvil.Code)
+	}
+
+	// 5. Protected resource metadata includes resource_name=Budget and logo_uri.
+	recPRM := httptest.NewRecorder()
+	handler.ServeHTTP(recPRM, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp", nil))
+	if recPRM.Code != http.StatusOK || !strings.Contains(recPRM.Body.String(), `"resource_name":"Budget"`) || !strings.Contains(recPRM.Body.String(), `/icons/icon-512.png`) {
+		t.Fatalf("unexpected PRM: %d %s", recPRM.Code, recPRM.Body.String())
+	}
+
+	// 6. Confidential DCR (Gemini-style redirect URI) mints client_secret and pending status.
+	regBody := `{"client_name":"Gemini","redirect_uris":["https://oauth-redirect.googleusercontent.com/r/budget-test"],"token_endpoint_auth_method":"client_secret_post"}`
+	recReg := httptest.NewRecorder()
+	handler.ServeHTTP(recReg, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/register", strings.NewReader(regBody)))
+	if recReg.Code != http.StatusCreated {
+		t.Fatalf("register failed: %d %s", recReg.Code, recReg.Body.String())
+	}
+	var reg struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+		Status       string `json:"status"`
+	}
+	_ = json.NewDecoder(recReg.Body).Decode(&reg)
+	if reg.Status != "pending" || !strings.HasPrefix(reg.ClientID, "budget_cli_") || !strings.HasPrefix(reg.ClientSecret, "budget_sec_") {
+		t.Fatalf("unexpected DCR response: %+v", reg)
+	}
+
+	// 7. Dev login + 1-click consent approval + PKCE S256 token exchange.
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/auth/dev/login", strings.NewReader(`{"email":"admin@localhost"}`)))
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("dev login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	sessionCookies := recLogin.Result().Cookies()
+
+	verifier, _ := security.RandomToken("", 32)
+	challenge := security.PKCEChallengeS256(verifier)
+	redir := "https://oauth-redirect.googleusercontent.com/r/budget-test"
+	authzURL := "http://127.0.0.1:8080/authorize?response_type=code&client_id=" + url.QueryEscape(reg.ClientID) +
+		"&redirect_uri=" + url.QueryEscape(redir) +
+		"&code_challenge=" + url.QueryEscape(challenge) +
+		"&code_challenge_method=S256&scope=read+write&state=st1"
+	reqAuthz := httptest.NewRequest(http.MethodGet, authzURL, nil)
+	for _, c := range sessionCookies {
+		reqAuthz.AddCookie(c)
+	}
+	recAuthz := httptest.NewRecorder()
+	handler.ServeHTTP(recAuthz, reqAuthz)
+	if recAuthz.Code != http.StatusOK || !strings.Contains(recAuthz.Body.String(), "Approve &amp; Connect") {
+		t.Fatalf("consent page failed: %d", recAuthz.Code)
+	}
+	bodyStr := recAuthz.Body.String()
+	marker := `name="csrf_token" value="`
+	idx := strings.Index(bodyStr, marker)
+	csrfVal := bodyStr[idx+len(marker) : idx+len(marker)+strings.Index(bodyStr[idx+len(marker):], `"`)]
+
+	form := url.Values{
+		"csrf_token":            {csrfVal},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redir},
+		"state":                 {"st1"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"read write"},
+		"decision":              {"approve"},
+	}
+	reqApprove := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/authorize", strings.NewReader(form.Encode()))
+	reqApprove.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqApprove.Header.Set("Origin", "http://127.0.0.1:8080")
+	for _, c := range sessionCookies {
+		reqApprove.AddCookie(c)
+	}
+	for _, c := range recAuthz.Result().Cookies() {
+		reqApprove.AddCookie(c)
+	}
+	recApprove := httptest.NewRecorder()
+	handler.ServeHTTP(recApprove, reqApprove)
+	if recApprove.Code != http.StatusFound {
+		t.Fatalf("approve failed: %d %s", recApprove.Code, recApprove.Body.String())
+	}
+	cbURL, _ := url.Parse(recApprove.Header().Get("Location"))
+	code := cbURL.Query().Get("code")
+
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"client_secret": {reg.ClientSecret},
+		"code":          {code},
+		"code_verifier": {verifier},
+		"redirect_uri":  {redir},
+	}
+	reqTok := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/token", strings.NewReader(tokForm.Encode()))
+	reqTok.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recTok := httptest.NewRecorder()
+	handler.ServeHTTP(recTok, reqTok)
+	if recTok.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %s", recTok.Code, recTok.Body.String())
+	}
+	var tok struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(recTok.Body).Decode(&tok)
+	if !strings.HasPrefix(tok.AccessToken, "budget_at_") || !strings.HasPrefix(tok.RefreshToken, "budget_rt_") {
+		t.Fatalf("unexpected token prefixes: %+v", tok)
+	}
+
+	// 8. MCP initialize returns serverInfo.name="Budget", icons, and io.modelcontextprotocol/ui.
+	callMCP := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewBufferString(payload))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recInit := callMCP(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	if recInit.Code != http.StatusOK || !strings.Contains(recInit.Body.String(), `"name":"Budget"`) || !strings.Contains(recInit.Body.String(), `icon-512.png`) || !strings.Contains(recInit.Body.String(), `io.modelcontextprotocol/ui`) {
+		t.Fatalf("unexpected initialize response: %d %s", recInit.Code, recInit.Body.String())
+	}
+
+	// 9. resources/list includes ui://budget/dashboard and tools/list includes get_app_guide + query_ledger_sql.
+	recRes := callMCP(`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`)
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), `ui://budget/dashboard`) {
+		t.Fatalf("unexpected resources/list: %d %s", recRes.Code, recRes.Body.String())
+	}
+	recTools := callMCP(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if recTools.Code != http.StatusOK || !strings.Contains(recTools.Body.String(), `get_app_guide`) || !strings.Contains(recTools.Body.String(), `query_ledger_sql`) {
+		t.Fatalf("unexpected tools/list: %d %s", recTools.Code, recTools.Body.String())
+	}
+
+	// 10. Gemini non-rotating refresh token succeeds twice in a row.
+	for i := 0; i < 2; i++ {
+		refForm := url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {reg.ClientID},
+			"client_secret": {reg.ClientSecret},
+			"refresh_token": {tok.RefreshToken},
+		}
+		reqRef := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/token", strings.NewReader(refForm.Encode()))
+		reqRef.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		recRef := httptest.NewRecorder()
+		handler.ServeHTTP(recRef, reqRef)
+		if recRef.Code != http.StatusOK {
+			t.Fatalf("Gemini non-rotating refresh #%d failed: %d %s", i+1, recRef.Code, recRef.Body.String())
+		}
+	}
+
+	// 11. /revoke revokes the refresh token cleanly.
+	revForm := url.Values{"token": {tok.RefreshToken}}
+	reqRev := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/revoke", strings.NewReader(revForm.Encode()))
+	reqRev.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recRev := httptest.NewRecorder()
+	handler.ServeHTTP(recRev, reqRev)
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("/revoke failed: %d", recRev.Code)
+	}
+}
+
+// TestPostgresE2E runs full PostgreSQL 16 integration tests against migrated 0001..0016 schemas
+// when TEST_DATABASE_URL is configured (automatically enabled in GitHub Actions CI).
+func TestPostgresE2E(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping PostgreSQL 16 E2E test")
+	}
+	roDSN := strings.TrimSpace(os.Getenv("TEST_READONLY_DATABASE_URL"))
+	if roDSN == "" {
+		roDSN = dsn
+	}
+
+	ctx := context.Background()
+	pool, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("db.Open app pool: %v", err)
+	}
+	defer pool.Close()
+
+	roPool, err := db.Open(ctx, roDSN)
+	if err != nil {
+		t.Fatalf("db.Open readonly pool: %v", err)
+	}
+	defer roPool.Close()
+
+	cfg := newTestConfig(t)
+	authStore := auth.NewPostgresStore(pool)
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpStore := mcp.NewPostgresStore(pool)
+	mcpSrv := mcp.NewServer(cfg, mcpStore, authSvc, authStore)
+	sched := jobs.NewScheduler(nil)
+
+	dom := New(Deps{
+		Cfg:        cfg,
+		DB:         pool,
+		RODB:       roPool,
+		Auth:       authSvc,
+		MCP:        mcpSrv,
+		SSE:        sse.NewBroker(),
+		Jobs:       sched,
+		SecretKey:  string(cfg.SessionKey),
+		UploadsDir: t.TempDir(),
+	})
+
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	dom.RegisterRoutes(mux)
+	dom.RegisterMCP()
+	handler := server.NewHandler(server.Options{Config: cfg, Mux: mux})
+
+	// 1. Verify budget_readonly has ZERO privileges on auth.users and ops.kv_settings.
+	if roDSN != dsn {
+		if _, err := db.QueryReadOnly(ctx, roPool, "SELECT * FROM auth.users", 10, 0); err == nil {
+			t.Fatalf("SECURITY VIOLATION: budget_readonly was able to read auth.users")
+		}
+		if _, err := db.QueryReadOnly(ctx, roPool, "SELECT * FROM ops.kv_settings", 10, 0); err == nil {
+			t.Fatalf("SECURITY VIOLATION: budget_readonly was able to read ops.kv_settings")
+		}
+	}
+
+	// 2. Sign in via dev login (creates UUID user + session in Postgres auth.users/auth.sessions).
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/auth/dev/login", strings.NewReader(`{"email":"admin@localhost"}`)))
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("postgres dev login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	cookies := recLogin.Result().Cookies()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 3. Create checking account + mortgage account + transactions (cashflow vs non-cashflow + reimbursement).
+	recChk := doReq(http.MethodPost, "/api/accounts", `{"name":"WF Joint Checking","code":"WF-J","account_type":"checking","current_balance":8500}`)
+	if recChk.Code != http.StatusOK && recChk.Code != http.StatusCreated {
+		t.Fatalf("create checking failed: %d %s", recChk.Code, recChk.Body.String())
+	}
+	var chkResp map[string]any
+	_ = json.NewDecoder(recChk.Body).Decode(&chkResp)
+	chkID := extractID(chkResp)
+	if chkID == 0 {
+		t.Fatalf("expected checking account id, got %+v", chkResp)
+	}
+
+	recMtg := doReq(http.MethodPost, "/api/accounts", `{"name":"PennyMac Mortgage","code":"PM-MTG","account_type":"mortgage","current_balance":-320000}`)
+	if recMtg.Code != http.StatusOK && recMtg.Code != http.StatusCreated {
+		t.Fatalf("create mortgage failed: %d %s", recMtg.Code, recMtg.Body.String())
+	}
+	var mtgResp map[string]any
+	_ = json.NewDecoder(recMtg.Body).Decode(&mtgResp)
+	mtgID := extractID(mtgResp)
+
+	// Configure PITI escrow auto-amortize profile on mortgage.
+	recProf := doReq(http.MethodPut, "/api/wealth/debts/"+itoa(mtgID)+"/profile",
+		`{"apr":6.25,"scheduled_payment":2450,"escrow_monthly":420,"pmi_monthly":95,"escrow_balance":3100,"auto_amortize":true,"payment_match_pattern":"pennymac"}`)
+	if recProf.Code != http.StatusOK {
+		t.Fatalf("upsert debt PITI profile failed: %d %s", recProf.Code, recProf.Body.String())
+	}
+
+	// 4. Verify Dashboard, Main Budget, Monthly Budget, Income Summary, Tax Estimate, and Settings Status all return 200.
+	for _, ep := range []string{
+		"/api/me",
+		"/api/dashboard/summary",
+		"/api/accounts",
+		"/api/transactions",
+		"/api/budget/main",
+		"/api/budget/month",
+		"/api/budget/alternates",
+		"/api/wealth/assets",
+		"/api/wealth/debts",
+		"/api/retirement",
+		"/api/income/summary",
+		"/api/taxes/estimate",
+		"/api/settings/status",
+		"/api/settings/mcp",
+	} {
+		rec := doReq(http.MethodGet, ep, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Mint a PAT via /api/settings/mcp/pats and call MCP query_ledger_sql + get_financial_overview.
+	recPAT := doReq(http.MethodPost, "/api/settings/mcp/pats", `{"name":"CI Test PAT","scopes":["read","write"],"expiry_days":7}`)
+	if recPAT.Code != http.StatusCreated {
+		t.Fatalf("create PAT failed: %d %s", recPAT.Code, recPAT.Body.String())
+	}
+	var patResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(recPAT.Body).Decode(&patResp)
+	if !strings.HasPrefix(patResp.Token, "budget_pat_") {
+		t.Fatalf("unexpected PAT prefix: %q", patResp.Token)
+	}
+
+	reqOverview := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_financial_overview","arguments":{}}}`))
+	reqOverview.Host = "127.0.0.1:8080"
+	reqOverview.Header.Set("Authorization", "Bearer "+patResp.Token)
+	recOverview := httptest.NewRecorder()
+	handler.ServeHTTP(recOverview, reqOverview)
+	if recOverview.Code != http.StatusOK || strings.Contains(recOverview.Body.String(), `"isError":true`) {
+		t.Fatalf("MCP get_financial_overview failed: %d %s", recOverview.Code, recOverview.Body.String())
+	}
+
+	reqSQL := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"query_ledger_sql","arguments":{"sql":"SELECT count(*) AS cnt FROM fin.accounts"}}}`))
+	reqSQL.Host = "127.0.0.1:8080"
+	reqSQL.Header.Set("Authorization", "Bearer "+patResp.Token)
+	recSQL := httptest.NewRecorder()
+	handler.ServeHTTP(recSQL, reqSQL)
+	if recSQL.Code != http.StatusOK || strings.Contains(recSQL.Body.String(), `"isError":true`) {
+		t.Fatalf("MCP query_ledger_sql failed: %d %s", recSQL.Code, recSQL.Body.String())
+	}
+}
+
+func extractID(m map[string]any) int64 {
+	if id := toInt64(m["id"]); id > 0 {
+		return id
+	}
+	if acc, ok := m["account"].(map[string]any); ok {
+		return toInt64(acc["id"])
+	}
+	return 0
+}
+
+func itoa(n int64) string {
+	return json.Number(strings.TrimSpace(toString(n))).String()
+}

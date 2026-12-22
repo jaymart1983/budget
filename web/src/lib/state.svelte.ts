@@ -87,11 +87,24 @@ class AppState {
 
 	private nextToastId = 1;
 
+	private storageBound = false;
+
 	initTheme() {
 		if (typeof window === 'undefined') return;
 		const saved = window.localStorage.getItem('budget_theme') as ThemeId | null;
 		const valid = THEMES.find((t) => t.id === saved);
 		this.applyTheme(valid ? valid.id : 'midnight-emerald');
+		if (!this.storageBound) {
+			this.storageBound = true;
+			window.addEventListener('storage', (ev) => {
+				if (ev.key === 'budget_theme' && ev.newValue) {
+					const hit = THEMES.find((t) => t.id === ev.newValue);
+					if (hit && hit.id !== this.theme) {
+						this.applyTheme(hit.id);
+					}
+				}
+			});
+		}
 	}
 
 	applyTheme(id: ThemeId) {
@@ -100,9 +113,16 @@ class AppState {
 		document.documentElement.setAttribute('data-theme', id);
 		window.localStorage.setItem('budget_theme', id);
 		const meta = THEMES.find((t) => t.id === id);
-		const themeMeta = document.querySelector('meta[name="theme-color"]');
-		if (themeMeta && meta) {
-			themeMeta.setAttribute('content', meta.themeColor);
+		if (meta) {
+			window.localStorage.setItem('color-scheme', meta.mode);
+			const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+			if (schemeMeta) {
+				schemeMeta.setAttribute('content', meta.mode);
+			}
+			const themeMeta = document.querySelector('meta[name="theme-color"]');
+			if (themeMeta) {
+				themeMeta.setAttribute('content', meta.themeColor);
+			}
 		}
 	}
 

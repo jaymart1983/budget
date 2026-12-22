@@ -11,7 +11,7 @@ export class ApiError extends Error {
 }
 
 export interface AuthUser {
-	id: number;
+	id: string | number;
 	email: string;
 	display_name: string;
 	avatar_url?: string;
@@ -20,10 +20,10 @@ export interface AuthUser {
 
 export interface AuthMeResponse {
 	authenticated: boolean;
-	user: AuthUser | null;
-	dev_login_enabled?: boolean;
-	google_configured?: boolean;
-	public_origin?: string;
+	app_slug?: string;
+	app_name?: string;
+	dev_login?: boolean;
+	user?: AuthUser | null;
 }
 
 export interface Account {
@@ -335,25 +335,35 @@ export interface BudgetScenario {
 }
 
 export interface OAuthClient {
-	id: number;
 	client_id: string;
 	client_name: string;
-	client_kind: 'gemini' | 'claude' | 'public' | 'mcp_other';
 	redirect_uris: string[];
-	status: 'active' | 'pending' | 'disabled';
-	created_at: string;
+	token_endpoint_auth_method: string;
+	registration_mode: 'dcr' | 'cimd' | 'static' | string;
+	status: 'pending' | 'active' | 'revoked' | string;
+	approved_by_user_id?: string;
+	approved_at?: string | null;
 	last_used_at?: string | null;
+	expires_at?: string | null;
+	created_at: string;
 }
 
 export interface PersonalAccessToken {
-	id: number;
+	id: string;
+	user_id?: string;
 	name: string;
-	token_prefix: string;
+	display_prefix: string;
 	scopes: string[];
 	created_at: string;
 	expires_at?: string | null;
 	last_used_at?: string | null;
 	revoked_at?: string | null;
+}
+
+export interface McpSettingsOverview {
+	mcp_url: string;
+	clients: OAuthClient[];
+	pats: PersonalAccessToken[];
 }
 
 export interface SyncRun {
@@ -420,6 +430,11 @@ export async function apiFetch<T = unknown>(
 				'detail' in payload &&
 				typeof (payload as { detail: unknown }).detail === 'string' &&
 				(payload as { detail: string }).detail) ||
+			(typeof payload === 'object' &&
+				payload !== null &&
+				'error' in payload &&
+				typeof (payload as { error: unknown }).error === 'string' &&
+				(payload as { error: string }).error) ||
 			(typeof payload === 'string' && payload.trim()) ||
 			`Request failed (${res.status})`;
 		throw new ApiError(res.status, detail);

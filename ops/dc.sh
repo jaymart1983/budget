@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Wrapper around docker compose for Unraid production deployment.
+# Wrapper for docker compose using the canonical host-local budget.env file.
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_DIR="${BUDGET_ENV_DIR:-/mnt/user/appdata/budget/env}"
-HOST_ENV="${ENV_DIR}/host.env"
 
-if [[ -f "$HOST_ENV" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$HOST_ENV"
-  set +a
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${BUDGET_ENV_FILE:-/mnt/user/appdata/budget/env/budget.env}"
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  echo "ERROR: missing ${ENV_FILE}. Copy ops/env/budget.env.example and chmod 600." >&2
+  exit 1
 fi
 
-exec docker compose -f "${SCRIPT_DIR}/compose.yml" "$@"
+exec docker compose -f "${SCRIPT_DIR}/compose.yml" --env-file "${ENV_FILE}" "$@"

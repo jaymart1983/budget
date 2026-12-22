@@ -7,10 +7,7 @@
 
 	let loading = $state(true);
 	let devLoginEnabled = $state(false);
-	let googleConfigured = $state(true);
-	let showDeviceCode = $state(false);
-	let deviceCode = $state('');
-	let devEmail = $state('demo@localhost');
+	let devEmail = $state('dev@localhost');
 	let busy = $state(false);
 	let errorMsg = $state('');
 
@@ -31,9 +28,8 @@
 					: `Sign-in error: ${errParam}`;
 		}
 		try {
-			const data = await apiFetch<AuthMeResponse>('/api/auth/me', { skipAuthRedirect: true });
-			devLoginEnabled = Boolean(data.dev_login_enabled);
-			googleConfigured = data.google_configured ?? true;
+			const data = await apiFetch<AuthMeResponse>('/api/me', { skipAuthRedirect: true });
+			devLoginEnabled = Boolean(data.dev_login);
 			appState.devLoginEnabled = devLoginEnabled;
 			if (data.authenticated && data.user) {
 				appState.user = data.user;
@@ -48,43 +44,17 @@
 		}
 	});
 
-	async function redeemDeviceCode(e: SubmitEvent) {
+	async function handleDevLogin(e: SubmitEvent) {
 		e.preventDefault();
-		const trimmed = deviceCode.trim();
-		if (!trimmed) return;
 		busy = true;
 		errorMsg = '';
 		try {
-			await apiFetch('/api/auth/device-code/redeem', {
-				method: 'POST',
-				skipAuthRedirect: true,
-				body: JSON.stringify({ code: trimmed })
-			});
-			const me = await apiFetch<AuthMeResponse>('/api/auth/me', { skipAuthRedirect: true });
-			if (me.authenticated && me.user) {
-				appState.user = me.user;
-				appState.authChecked = true;
-				await goto(nextPath, { replaceState: true });
-				return;
-			}
-			errorMsg = 'Device code accepted, but session could not be established.';
-		} catch (err) {
-			errorMsg = err instanceof ApiError ? err.detail : 'Invalid or expired device code.';
-		} finally {
-			busy = false;
-		}
-	}
-
-	async function handleDevLogin() {
-		busy = true;
-		errorMsg = '';
-		try {
-			await apiFetch('/auth/dev-login', {
+			await apiFetch('/auth/dev/login', {
 				method: 'POST',
 				skipAuthRedirect: true,
 				body: JSON.stringify({ email: devEmail.trim() || 'dev@localhost' })
 			});
-			const me = await apiFetch<AuthMeResponse>('/api/auth/me', { skipAuthRedirect: true });
+			const me = await apiFetch<AuthMeResponse>('/api/me', { skipAuthRedirect: true });
 			if (me.authenticated && me.user) {
 				appState.user = me.user;
 				appState.authChecked = true;
@@ -118,61 +88,27 @@
 			<p class="muted" style="text-align: center; padding: 14px 0;">Checking session…</p>
 		{:else}
 			<div class="stack">
-				{#if googleConfigured}
-					<a class="btn btn-primary google-btn" href={googleStartHref}>
-						<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-							<path
-								fill="currentColor"
-								d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.48-1.71 4.35-5.27 4.35-3.17 0-5.76-2.62-5.76-5.85s2.59-5.85 5.76-5.85c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.21 14.69 3.3 12.17 3.3 7.1 3.3 3 7.4 3 12.58s4.1 9.28 9.17 9.28c5.29 0 8.8-3.72 8.8-8.96 0-.6-.06-1.06-.15-1.8z"
-							/>
-						</svg>
-						<span>Sign in with Google</span>
-					</a>
-				{/if}
-
-				<div class="divider"><span>iOS Home Screen PWA</span></div>
-
-				<button
-					type="button"
-					class="btn"
-					onclick={() => (showDeviceCode = !showDeviceCode)}
-				>
-					{showDeviceCode ? 'Hide 1-Time Device Code' : 'Sign in with 1-Time Device Code'}
-				</button>
-
-				{#if showDeviceCode}
-					<form class="stack device-box" onsubmit={redeemDeviceCode}>
-						<p class="muted" style="margin: 0; font-size: 12.5px;">
-							Generate a 2-minute sign-in code in <strong>Settings</strong> on a signed-in browser tab, then enter it here.
-						</p>
-						<div class="field">
-							<label for="device-code">1-Time Device Code</label>
-							<input
-								id="device-code"
-								type="text"
-								placeholder="e.g. ABCD-EFGH"
-								autocomplete="one-time-code"
-								bind:value={deviceCode}
-								required
-							/>
-						</div>
-						<button type="submit" class="btn btn-primary" disabled={busy}>
-							{busy ? 'Verifying…' : 'Redeem Code & Sign In'}
-						</button>
-					</form>
-				{/if}
+				<a class="btn btn-primary google-btn" href={googleStartHref}>
+					<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+						<path
+							fill="currentColor"
+							d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.48-1.71 4.35-5.27 4.35-3.17 0-5.76-2.62-5.76-5.85s2.59-5.85 5.76-5.85c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.21 14.69 3.3 12.17 3.3 7.1 3.3 3 7.4 3 12.58s4.1 9.28 9.17 9.28c5.29 0 8.8-3.72 8.8-8.96 0-.6-.06-1.06-.15-1.8z"
+						/>
+					</svg>
+					<span>Sign in with Google</span>
+				</a>
 
 				{#if devLoginEnabled}
 					<div class="divider"><span>Localhost Development Only</span></div>
-					<div class="stack device-box">
+					<form class="stack device-box" onsubmit={handleDevLogin}>
 						<div class="field">
 							<label for="dev-email">Local Dev Account Email</label>
-							<input id="dev-email" type="text" bind:value={devEmail} />
+							<input id="dev-email" type="email" bind:value={devEmail} required />
 						</div>
-						<button type="button" class="btn" disabled={busy} onclick={handleDevLogin}>
+						<button type="submit" class="btn" disabled={busy}>
 							{busy ? 'Signing in…' : 'Local Dev Sign-In'}
 						</button>
-					</div>
+					</form>
 				{/if}
 			</div>
 		{/if}
@@ -248,7 +184,7 @@
 	.device-box {
 		padding: 12px;
 		border-radius: 12px;
-		background: rgba(11, 19, 36, 0.7);
+		background: var(--surface-2);
 		border: 1px solid var(--border);
 	}
 

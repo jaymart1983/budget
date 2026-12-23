@@ -11,6 +11,9 @@
     "lint": "eslint src",
     "test:contrast": "node --test tests/tokens-contrast.test.mjs"
   },
+  "dependencies": {
+    "@mwap/ui": "file:./vendor/mwap-ui"
+  },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.8",
     "@sveltejs/kit": "^2.17.3",

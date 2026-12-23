@@ -3,7 +3,7 @@
 *(Human-reviewable reference mirrored to the Budget Google Drive folder. NEVER paste real secrets, tokens, or personal financial figures here.)*
 
 ## 1. Architecture Summary
-- **Platform:** Built on `jaymart1983/modular-web-app-platform` (`Go 1.26` single static distroless binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + in-process `pkg/jobs` scheduler).
+- **Platform:** Built on `jaymart1983/homelab-ops/platform` (`Go 1.26` single static distroless binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + in-process `pkg/jobs` scheduler).
 - **Database:** PostgreSQL 16 (`budget_owner`, `budget_app`, `budget_readonly` with zero `auth` or `ops.kv_settings` privileges).
 - **Ingress:** Zero published host ports; dedicated `cloudflared` sidecar container connected outbound via Cloudflare Tunnel.
 

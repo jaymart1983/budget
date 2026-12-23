@@ -1,8 +1,11 @@
-const CACHE_NAME = 'budget-pwa-v2';
+const CACHE_NAME = 'budget-pwa-v3';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
   '/favicon.ico',
+  '/favicon.svg',
+  '/logo.svg',
+  '/mcp-icon.png',
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png'

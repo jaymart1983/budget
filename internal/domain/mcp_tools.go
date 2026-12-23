@@ -13,8 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/db"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/db"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 )
 
 const (
@@ -124,8 +124,8 @@ func (d *Domain) RegisterMCP() {
 		Description: "Household budget, zero-based 1-month-ahead cashflow, monthly bills, income, taxes, retirement, and net worth.",
 		WebsiteURL:  origin,
 		Icons: []mcp.Icon{
-			{Src: origin + "/icons/icon-512.png", MIMEType: "image/png", Sizes: []string{"512x512"}},
-			{Src: origin + "/icons/icon.svg", MIMEType: "image/svg+xml", Sizes: []string{"any"}},
+			{Src: origin + "/mcp-icon.png", MIMEType: "image/png", Sizes: []string{"512x512"}},
+			{Src: origin + "/logo.svg", MIMEType: "image/svg+xml", Sizes: []string{"any"}},
 			{Src: origin + "/icons/icon-192.png", MIMEType: "image/png", Sizes: []string{"192x192"}},
 		},
 		Instructions: mcpServerInstructions,

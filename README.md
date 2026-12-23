@@ -1,6 +1,6 @@
 # Budget Management
 
-Self-hosted household financial & budget management **PWA + MCP server** for **Unraid** behind **Cloudflare Tunnel**, built on **`jaymart1983/modular-web-app-platform`** (`Go 1.26` single static distroless binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + PostgreSQL 16 + dedicated `cloudflared` sidecar).
+Self-hosted household financial & budget management **PWA + MCP server** for **Unraid** behind **Cloudflare Tunnel**, built on **`jaymart1983/homelab-ops/platform`** (`Go 1.26` single static distroless binary + embedded SvelteKit 5 PWA + CSS `@layer` WCAG 2.1 AA tokens + PostgreSQL 16 + dedicated `cloudflared` sidecar).
 
 ## Highlights
 

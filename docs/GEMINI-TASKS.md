@@ -54,15 +54,14 @@ For each receipt photo found:
 
 ## 3. Gemini Scheduled Task #2: Weekly Telecom & Utility Bill Breakdown (Gmail → `@Budget`)
 
-T-Mobile, Sparklight, US Mobile, and utility providers don't expose banking APIs, but they email detailed monthly statements.
+Wireless, internet, and utility providers don't expose banking APIs, but they email detailed monthly statements.
 
 ### Scheduled Task Setup (Schedule: Weekly on Sundays at 7:00 PM)
 
 Paste this prompt:
 
 ```text
-Search my Gmail from the last 10 days for monthly bill or statement emails from:
-my wireless, internet, electric, natural gas, water, sanitation, and insurance providers.
+Search my Gmail from the last 10 days for monthly bill or statement emails from my wireless, internet, electric, natural gas, water, sanitation, and insurance providers.
 For each bill email found:
 1. Extract provider_name, statement_date (YYYY-MM-DD), due_date (YYYY-MM-DD if shown), total_amount, a 1-sentence summary (including any promo expiration or rate change notice), and itemized lines (plan charge, device installment, taxes/fees, autopay discount, usage).
 2. Call @Budget tool `ingest_bill_statement` with a deterministic source_ref (e.g. "gmail:<message_id>") so repeats are deduplicated.

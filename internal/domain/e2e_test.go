@@ -27,7 +27,7 @@ import (
 func TestPythonFernetWireCompatibility(t *testing.T) {
 	const (
 		key   = "test-secret-key-for-fernet-compat-32bytes"
-		token = "gAAAAABrKfX6gmrPY3o4sHiKUEOCZGmCxlPxhnNXiVGTHkK7cLL9_oBF_K9SBS1lo0edxnBvR6rSWBvjL3qXQI_rk6wuf3l69At19uV7nV5kNL80RjF2flH1q6xwmvdWiBO-fx_NNm1TJJWdJQnMU5CFF-arGV43Zg=="
+		token = "gAAAAABrK1VbsH4SNtAVNX-Hz6NssgdILrNagUpFKmmstCOeqMWrau95VQvqPbivHJRJQjmz17oOQW_Yy-IvsGYb_QjkDHze2FZ3vyLVQgcDYDqvpKJbJ_FVtN_xxCzezKClpW_2nwmO2TJ4CirxjhlDsrroXTEyjg=="
 		want  = "https://<username>:<password>@bridge.example.invalid/simplefin"
 	)
 	got := DecryptSecret(token, key, true)

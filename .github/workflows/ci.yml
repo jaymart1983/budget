@@ -79,9 +79,78 @@ jobs:
           TEST_READONLY_DATABASE_URL: postgresql://budget_readonly:ci_readonly_pw@127.0.0.1:5432/budget_test?sslmode=disable
         run: go test -mod=vendor -v -race ./cmd/... ./internal/...
 
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public-safe redacted privacy & secret scan
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          rules = [
+              ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("gcp_api_key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+              ("google_oauth_secret", re.compile(r"GOCSPX-[0-9A-Za-z_-]{20,}")),
+              ("github_pat", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}")),
+              ("tailscale_auth_key", re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}")),
+              ("simplefin_bridge_url", re.compile(r"https?://[^/\s\"'<>]+:[^/\s\"'<>]+@[A-Za-z0-9.-]*simplefin\.org")),
+              ("app_pat_token", re.compile(r"budget_pat_[A-Za-z0-9_-]{20,}")),
+              ("hardcoded_gmail", re.compile(r"(?i)\b(?!(?:test|example|alice|bob|user|demo|sample)@)[a-z0-9._%+-]+@gmail\.com\b")),
+          ]
+          skip_prefixes = ("vendor/", "node_modules/", "web/node_modules/", ".git/")
+          skip_files = {"go.sum", "web/package-lock.json", "package-lock.json", ".github/workflows/ci.yml"}
+          bin_exts = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".pdf", ".zip"}
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "replace").split("\0")
+          findings = []
+          for path in files:
+              if not path:
+                  continue
+              base = os.path.basename(path)
+              if (base == ".env" or base.endswith(".env")) and not base.endswith(".env.example"):
+                  findings.append(("committed_env_file", path, 0))
+                  continue
+              if path in skip_files or path.startswith(skip_prefixes):
+                  continue
+              if os.path.splitext(path)[1].lower() in bin_exts:
+                  continue
+              try:
+                  raw = open(path, "rb").read()
+              except OSError:
+                  continue
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", "replace")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for rule_id, rx in rules:
+                      if rx.search(line):
+                          findings.append((rule_id, path, lineno))
+
+          if findings:
+              for rule_id, path, lineno in findings:
+                  loc = f"{path}:{lineno}" if lineno else path
+                  print(f"FAIL [{rule_id}] {loc}")
+              print(f"Privacy/secret scan failed with {len(findings)} finding(s) (matched values redacted).")
+              sys.exit(1)
+          print(f"Privacy/secret scan passed ({len([f for f in files if f])} tracked files checked, 0 findings).")
+          PY
+      - name: Private blocked-terms privacy scan (when configured)
+        if: env.HAS_OPS_TOKEN == 'true'
+        env:
+          HAS_OPS_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN != '' }}
+          HOMELAB_OPS_READ_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN }}
+        run: |
+          TMP_OPS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OPS"' EXIT
+          git clone --depth 1 --quiet \
+            "https://x-access-token:${HOMELAB_OPS_READ_TOKEN}@github.com/jaymart1983/homelab-ops.git" \
+            "$TMP_OPS"
+          python3 "$TMP_OPS/bin/privacy-scan" --working-tree .
+
   docker:
     runs-on: ubuntu-latest
-    needs: [web, backend]
+    needs: [web, backend, privacy]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

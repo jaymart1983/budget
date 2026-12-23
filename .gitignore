@@ -4,6 +4,7 @@
 *.out
 
 # Node / SvelteKit
+node_modules/
 web/node_modules/
 web/.svelte-kit/
 web/build/*

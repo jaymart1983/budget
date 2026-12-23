@@ -25,18 +25,18 @@ github.com/jackc/pgx/v5/pgxpool
 ## explicit; go 1.19
 github.com/jackc/puddle/v2
 github.com/jackc/puddle/v2/internal/genstack
-# github.com/jaymart1983/modular-web-app-platform v0.1.0 => ../modular-web-app-platform
+# github.com/jaymart1983/homelab-ops/platform v0.8.0 => ../homelab-ops/platform
 ## explicit; go 1.26.0
-github.com/jaymart1983/modular-web-app-platform/pkg/auth
-github.com/jaymart1983/modular-web-app-platform/pkg/config
-github.com/jaymart1983/modular-web-app-platform/pkg/db
-github.com/jaymart1983/modular-web-app-platform/pkg/jobs
-github.com/jaymart1983/modular-web-app-platform/pkg/mcp
-github.com/jaymart1983/modular-web-app-platform/pkg/media
-github.com/jaymart1983/modular-web-app-platform/pkg/notify
-github.com/jaymart1983/modular-web-app-platform/pkg/security
-github.com/jaymart1983/modular-web-app-platform/pkg/server
-github.com/jaymart1983/modular-web-app-platform/pkg/sse
+github.com/jaymart1983/homelab-ops/platform/pkg/auth
+github.com/jaymart1983/homelab-ops/platform/pkg/config
+github.com/jaymart1983/homelab-ops/platform/pkg/db
+github.com/jaymart1983/homelab-ops/platform/pkg/jobs
+github.com/jaymart1983/homelab-ops/platform/pkg/mcp
+github.com/jaymart1983/homelab-ops/platform/pkg/media
+github.com/jaymart1983/homelab-ops/platform/pkg/notify
+github.com/jaymart1983/homelab-ops/platform/pkg/security
+github.com/jaymart1983/homelab-ops/platform/pkg/server
+github.com/jaymart1983/homelab-ops/platform/pkg/sse
 # golang.org/x/sync v0.25.0
 ## explicit; go 1.26.0
 golang.org/x/sync/semaphore
@@ -55,4 +55,4 @@ golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
 golang.org/x/text/width
-# github.com/jaymart1983/modular-web-app-platform => ../modular-web-app-platform
+# github.com/jaymart1983/homelab-ops/platform => ../homelab-ops/platform

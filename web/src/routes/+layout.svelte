@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
+	import { AppSwitcher } from '@mwap/ui';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
@@ -90,9 +91,14 @@
 			const data = await apiFetch<AuthMeResponse>('/api/me', { skipAuthRedirect: true });
 			appState.user = data.authenticated ? (data.user ?? null) : null;
 			appState.devLoginEnabled = Boolean(data.dev_login);
+			appState.turnstileEnabled = Boolean(data.turnstile_enabled);
+			appState.turnstileSiteKey = data.turnstile_site_key ?? '';
+			appState.ssoEnabled = Boolean(data.sso_enabled);
+			appState.ssoApps = data.sso_apps ?? [];
 			appState.googleConfigured = true;
 		} catch {
 			appState.user = null;
+			appState.ssoApps = [];
 		} finally {
 			appState.authChecked = true;
 		}
@@ -166,14 +172,14 @@
 	{@render children()}
 {:else if !appState.authChecked}
 	<div class="auth-splash">
-		<img src="/icons/icon.svg" alt="" width="48" height="48" />
+		<img src="/logo.svg" alt="" width="48" height="48" />
 		<p class="muted">Loading Household Budget…</p>
 	</div>
 {:else if appState.user}
 	<div class="app-shell">
 		<aside class="sidebar" aria-label="Primary Navigation">
 			<div class="brand">
-				<img class="brand-mark" src="/icons/icon.svg" alt="Household Budget" />
+				<img class="brand-mark" src="/logo.svg" alt="Household Budget" />
 				<div>
 					<div class="brand-title">Household Budget</div>
 					<div class="brand-sub">V2 Zero-Based Finance</div>
@@ -252,6 +258,7 @@
 							</button>
 						</div>
 					{/if}
+					<AppSwitcher apps={appState.ssoApps} currentSlug="budget" label="Apps" align="right" />
 					<ThemePicker compact={true} />
 					<button
 						type="button"

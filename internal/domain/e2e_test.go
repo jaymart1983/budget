@@ -11,14 +11,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/db"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/jobs"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/security"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/server"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/sse"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/db"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/server"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
+	"time"
 )
 
 // TestPythonFernetWireCompatibility verifies that a Fernet token encrypted by Python's
@@ -122,10 +123,10 @@ func TestBudgetServerRoutingAndMCPCompliance(t *testing.T) {
 		t.Fatalf("expected 421 on bad origin, got %d", recEvil.Code)
 	}
 
-	// 5. Protected resource metadata includes resource_name=Budget and logo_uri.
+	// 5. Protected resource metadata includes resource_name=Budget and logo_uri=/mcp-icon.png.
 	recPRM := httptest.NewRecorder()
 	handler.ServeHTTP(recPRM, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp", nil))
-	if recPRM.Code != http.StatusOK || !strings.Contains(recPRM.Body.String(), `"resource_name":"Budget"`) || !strings.Contains(recPRM.Body.String(), `/icons/icon-512.png`) {
+	if recPRM.Code != http.StatusOK || !strings.Contains(recPRM.Body.String(), `"resource_name":"Budget"`) || !strings.Contains(recPRM.Body.String(), `/mcp-icon.png`) {
 		t.Fatalf("unexpected PRM: %d %s", recPRM.Code, recPRM.Body.String())
 	}
 
@@ -237,7 +238,7 @@ func TestBudgetServerRoutingAndMCPCompliance(t *testing.T) {
 	}
 
 	recInit := callMCP(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
-	if recInit.Code != http.StatusOK || !strings.Contains(recInit.Body.String(), `"name":"Budget"`) || !strings.Contains(recInit.Body.String(), `icon-512.png`) || !strings.Contains(recInit.Body.String(), `io.modelcontextprotocol/ui`) {
+	if recInit.Code != http.StatusOK || !strings.Contains(recInit.Body.String(), `"name":"Budget"`) || !strings.Contains(recInit.Body.String(), `/mcp-icon.png`) || !strings.Contains(recInit.Body.String(), `/logo.svg`) || !strings.Contains(recInit.Body.String(), `io.modelcontextprotocol/ui`) {
 		t.Fatalf("unexpected initialize response: %d %s", recInit.Code, recInit.Body.String())
 	}
 
@@ -276,6 +277,222 @@ func TestBudgetServerRoutingAndMCPCompliance(t *testing.T) {
 	handler.ServeHTTP(recRev, reqRev)
 	if recRev.Code != http.StatusOK {
 		t.Fatalf("/revoke failed: %d", recRev.Code)
+	}
+}
+
+type stubTurnstileVerifier struct {
+	expected string
+}
+
+func (s stubTurnstileVerifier) Verify(_ context.Context, token, _ string) error {
+	if strings.TrimSpace(token) != s.expected {
+		return auth.ErrTurnstileFailed
+	}
+	return nil
+}
+
+// TestSSOHandoffAndTurnstileExemptions verifies platform/v0.8.0 Ed25519 cross-app SSO handoff,
+// Cloudflare Turnstile enforcement on /auth/google/start, and strict exemption of MCP & OAuth
+// machine endpoints (/mcp, /.well-known/*, /register, /token).
+func TestSSOHandoffAndTurnstileExemptions(t *testing.T) {
+	hubSigner, err := auth.NewSSOSigner("https://hub.example.com", []byte(strings.Repeat("h", 40)))
+	if err != nil {
+		t.Fatalf("NewSSOSigner(hub): %v", err)
+	}
+	evilSigner, err := auth.NewSSOSigner("https://evil.example.com", []byte(strings.Repeat("e", 40)))
+	if err != nil {
+		t.Fatalf("NewSSOSigner(evil): %v", err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(hubSigner.HandleJWKS))
+	defer jwksSrv.Close()
+
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":                 "budget",
+			"APP_NAME":                 "Budget",
+			"APP_PUBLIC_ORIGIN":        "https://budget.example.com",
+			"APP_SESSION_KEY":          strings.Repeat("b", 40),
+			"GOOGLE_CLIENT_ID":         "test-google-client-id",
+			"GOOGLE_CLIENT_SECRET":     "test-google-client-secret",
+			"AUTH_ALLOWED_EMAILS":      "admin@example.com,member@example.com",
+			"AUTH_ADMIN_EMAILS":        "admin@example.com",
+			"AUTH_SSO_TRUSTED_ISSUERS": "https://hub.example.com",
+			"AUTH_SSO_APPS":            "hub=https://hub.example.com|Homelab HQ,budget=https://budget.example.com|Budget",
+			"TURNSTILE_SITE_KEY":       "ts-site-key-test",
+			"TURNSTILE_SECRET_KEY":     "ts-secret-key-test",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	authSvc.SSOVerifier().SetIssuerJWKSURL("https://hub.example.com", jwksSrv.URL)
+	authSvc.SetTurnstileVerifier(stubTurnstileVerifier{expected: "valid-turnstile-token"})
+
+	mcpStore := mcp.NewMemoryStore()
+	mcpSrv := mcp.NewServer(cfg, mcpStore, authSvc, authStore)
+	dom := New(Deps{
+		Cfg:        cfg,
+		Auth:       authSvc,
+		MCP:        mcpSrv,
+		SSE:        sse.NewBroker(),
+		Jobs:       jobs.NewScheduler(nil),
+		SecretKey:  string(cfg.SessionKey),
+		UploadsDir: t.TempDir(),
+	})
+
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	dom.RegisterRoutes(mux)
+	dom.RegisterMCP()
+	handler := server.NewHandler(server.Options{Config: cfg, Mux: mux})
+
+	// 1. /auth/config advertises Turnstile + SSO and CSP permits challenges.cloudflare.com.
+	recCfg := httptest.NewRecorder()
+	handler.ServeHTTP(recCfg, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/config", nil))
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("GET /auth/config failed: %d %s", recCfg.Code, recCfg.Body.String())
+	}
+	csp := recCfg.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "https://challenges.cloudflare.com") {
+		t.Fatalf("expected Turnstile origin in CSP, got %q", csp)
+	}
+	if !strings.Contains(recCfg.Body.String(), `"turnstile_enabled":true`) || !strings.Contains(recCfg.Body.String(), `"turnstile_site_key":"ts-site-key-test"`) || !strings.Contains(recCfg.Body.String(), `"sso_enabled":true`) {
+		t.Fatalf("unexpected /auth/config payload: %s", recCfg.Body.String())
+	}
+
+	// 2. /auth/google/start rejects missing/invalid Turnstile token and allows valid token.
+	recStartFail := httptest.NewRecorder()
+	handler.ServeHTTP(recStartFail, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/google/start?next=/budget", nil))
+	if recStartFail.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without Turnstile token, got %d", recStartFail.Code)
+	}
+
+	startForm := url.Values{
+		"next":                  {"/budget"},
+		"cf-turnstile-response": {"valid-turnstile-token"},
+	}
+	reqStartOK := httptest.NewRequest(http.MethodPost, "https://budget.example.com/auth/google/start", strings.NewReader(startForm.Encode()))
+	reqStartOK.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqStartOK.Header.Set("Origin", "https://budget.example.com")
+	recStartOK := httptest.NewRecorder()
+	handler.ServeHTTP(recStartOK, reqStartOK)
+	if recStartOK.Code != http.StatusFound || !strings.HasPrefix(recStartOK.Header().Get("Location"), "https://accounts.google.com/") {
+		t.Fatalf("expected 302 to Google OIDC with valid Turnstile token, got %d loc=%q", recStartOK.Code, recStartOK.Header().Get("Location"))
+	}
+
+	// 3. Machine & MCP endpoints are strictly exempt from Turnstile.
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/jwks.json",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://budget.example.com"+path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s should be exempt from Turnstile, got %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	recReg := httptest.NewRecorder()
+	handler.ServeHTTP(recReg, httptest.NewRequest(http.MethodPost, "https://budget.example.com/register",
+		strings.NewReader(`{"client_name":"MCP Client","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`)))
+	if recReg.Code != http.StatusCreated {
+		t.Fatalf("POST /register should be exempt from Turnstile, got %d %s", recReg.Code, recReg.Body.String())
+	}
+
+	reqTok := httptest.NewRequest(http.MethodPost, "https://budget.example.com/token",
+		strings.NewReader(url.Values{"grant_type": {"authorization_code"}}.Encode()))
+	reqTok.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recTok := httptest.NewRecorder()
+	handler.ServeHTTP(recTok, reqTok)
+	if recTok.Code == http.StatusForbidden {
+		t.Fatalf("POST /token must not be blocked by Turnstile (got 403)")
+	}
+
+	reqMCP := httptest.NewRequest(http.MethodPost, "https://budget.example.com/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	reqMCP.Host = "budget.example.com"
+	recMCP := httptest.NewRecorder()
+	handler.ServeHTTP(recMCP, reqMCP)
+	if recMCP.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp should return 401 OAuth challenge (exempt from Turnstile), got %d", recMCP.Code)
+	}
+
+	// 4. Valid Ed25519 SSO handoff from trusted issuer establishes __Host-budget_session cookie.
+	validToken, err := hubSigner.MintHandoffToken("https://budget.example.com", "google-sub-admin", "admin@example.com", "Admin User", 45*time.Second)
+	if err != nil {
+		t.Fatalf("MintHandoffToken: %v", err)
+	}
+	handoffForm := url.Values{"token": {validToken}, "next": {"/budget"}}
+	reqHandoff := httptest.NewRequest(http.MethodPost, "https://budget.example.com/auth/sso/handoff", strings.NewReader(handoffForm.Encode()))
+	reqHandoff.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqHandoff.Header.Set("Origin", "https://hub.example.com")
+	recHandoff := httptest.NewRecorder()
+	handler.ServeHTTP(recHandoff, reqHandoff)
+	if recHandoff.Code != http.StatusSeeOther || recHandoff.Header().Get("Location") != "/budget" {
+		t.Fatalf("expected 303 -> /budget on valid SSO handoff, got %d loc=%q body=%s", recHandoff.Code, recHandoff.Header().Get("Location"), recHandoff.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range recHandoff.Result().Cookies() {
+		if c.Name == "__Host-budget_session" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatalf("expected __Host-budget_session cookie from SSO handoff")
+	}
+
+	// 5. Authenticated /api/me exposes sso_apps and /auth/sso/launch mints outbound handoff redirect.
+	reqMe := httptest.NewRequest(http.MethodGet, "https://budget.example.com/api/me", nil)
+	reqMe.AddCookie(sessionCookie)
+	recMe := httptest.NewRecorder()
+	handler.ServeHTTP(recMe, reqMe)
+	if recMe.Code != http.StatusOK || !strings.Contains(recMe.Body.String(), `"authenticated":true`) || !strings.Contains(recMe.Body.String(), `"slug":"hub"`) {
+		t.Fatalf("unexpected /api/me after SSO handoff: %d %s", recMe.Code, recMe.Body.String())
+	}
+
+	reqLaunch := httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/sso/launch?app=hub&next=/overview", nil)
+	reqLaunch.AddCookie(sessionCookie)
+	recLaunch := httptest.NewRecorder()
+	handler.ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusFound || !strings.HasPrefix(recLaunch.Header().Get("Location"), "https://hub.example.com/auth/sso/handoff?") {
+		t.Fatalf("expected 302 outbound SSO launch to hub, got %d loc=%q", recLaunch.Code, recLaunch.Header().Get("Location"))
+	}
+
+	// 6. Replaying the same SSO handoff token is rejected with 401.
+	reqReplay := httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/sso/handoff?token="+url.QueryEscape(validToken), nil)
+	recReplay := httptest.NewRecorder()
+	handler.ServeHTTP(recReplay, reqReplay)
+	if recReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed SSO handoff token, got %d", recReplay.Code)
+	}
+
+	// 7. Untrusted issuer is rejected with 401.
+	evilToken, err := evilSigner.MintHandoffToken("https://budget.example.com", "google-sub-admin", "admin@example.com", "Admin User", 45*time.Second)
+	if err != nil {
+		t.Fatalf("MintHandoffToken(evil): %v", err)
+	}
+	recEvilIss := httptest.NewRecorder()
+	handler.ServeHTTP(recEvilIss, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/sso/handoff?token="+url.QueryEscape(evilToken), nil))
+	if recEvilIss.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on untrusted issuer, got %d", recEvilIss.Code)
+	}
+
+	// 8. Non-allowlisted email from trusted issuer is rejected with 403.
+	deniedToken, err := hubSigner.MintHandoffToken("https://budget.example.com", "google-sub-outsider", "outsider@example.com", "Outsider", 45*time.Second)
+	if err != nil {
+		t.Fatalf("MintHandoffToken(denied): %v", err)
+	}
+	recDenied := httptest.NewRecorder()
+	handler.ServeHTTP(recDenied, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/sso/handoff?token="+url.QueryEscape(deniedToken), nil))
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-allowlisted email via SSO handoff, got %d", recDenied.Code)
 	}
 }
 

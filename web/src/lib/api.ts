@@ -18,11 +18,22 @@ export interface AuthUser {
 	role: 'admin' | 'member';
 }
 
+export interface SSOApp {
+	slug: string;
+	name: string;
+	origin: string;
+}
+
 export interface AuthMeResponse {
 	authenticated: boolean;
 	app_slug?: string;
 	app_name?: string;
 	dev_login?: boolean;
+	turnstile_enabled?: boolean;
+	turnstile_site_key?: string;
+	sso_enabled?: boolean;
+	sso_apps?: SSOApp[];
+	sso_targets?: string[];
 	user?: AuthUser | null;
 }
 

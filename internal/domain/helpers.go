@@ -1,5 +1,5 @@
 // Package domain implements the Budget household finance APIs, calculators, tax engine,
-// SimpleFIN/Gmail/Gemini integrations, and MCP tools on top of modular-web-app-platform.
+// SimpleFIN/Gmail/Gemini integrations, and MCP tools on top of homelab-ops/platform.
 package domain
 
 import (
@@ -27,12 +27,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/jobs"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/media"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/sse"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/media"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 )
 
 // Deps holds the platform dependencies injected into the Budget domain.

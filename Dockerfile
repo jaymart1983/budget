@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-stage single-binary build for Budget Management on modular-web-app-platform.
+# Multi-stage single-binary build for Budget Management on homelab-ops/platform.
 # Produces a ~25 MB distroless non-root image embedding the compiled SvelteKit 5 PWA.
 
 ARG NODE_IMAGE=node:22-alpine
@@ -9,6 +9,7 @@ ARG GO_IMAGE=golang:1.26-alpine
 FROM ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
+COPY web/vendor ./vendor
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 COPY web/ ./
 RUN npm run build

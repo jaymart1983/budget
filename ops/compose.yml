@@ -1,4 +1,4 @@
-# Budget Management stack for Unraid (aligned to jaymart1983/modular-web-app-platform & homelab-ops standards).
+# Budget Management stack for Unraid (aligned to jaymart1983/homelab-ops/platform & homelab-ops standards).
 # - Single host env file: /mnt/user/appdata/budget/env/budget.env (chmod 600) with BUDGET_* prefixed vars,
 #   mapped here to generic container env vars so this public repo stays portable.
 # - Zero published host ports: dedicated cloudflared sidecar connects outbound to Cloudflare Tunnel.
@@ -62,12 +62,21 @@ services:
       AUTH_ALLOWED_EMAILS: ${BUDGET_AUTH_ALLOWED_EMAILS:?}
       AUTH_ADMIN_EMAILS: ${BUDGET_AUTH_ADMIN_EMAILS:?}
       AUTH_SESSION_DAYS: ${BUDGET_AUTH_SESSION_DAYS:-60}
+      AUTH_START_RATE_LIMIT: ${BUDGET_AUTH_START_RATE_LIMIT:-20}
+      AUTH_SSO_TRUSTED_ISSUERS: ${BUDGET_AUTH_SSO_TRUSTED_ISSUERS:-}
+      AUTH_SSO_ALLOWED_TARGETS: ${BUDGET_AUTH_SSO_ALLOWED_TARGETS:-}
+      AUTH_SSO_APPS: ${BUDGET_AUTH_SSO_APPS:-}
+      AUTH_SSO_ISSUER_ENABLED: ${BUDGET_AUTH_SSO_ISSUER_ENABLED:-}
+      TURNSTILE_SITE_KEY: ${BUDGET_TURNSTILE_SITE_KEY:-}
+      TURNSTILE_SECRET_KEY: ${BUDGET_TURNSTILE_SECRET_KEY:-}
+      MCP_GATEWAY_ISSUER: ${BUDGET_MCP_GATEWAY_ISSUER:-}
+      MCP_GATEWAY_JWKS_URL: ${BUDGET_MCP_GATEWAY_JWKS_URL:-}
       DATABASE_URL: postgres://budget_app:${BUDGET_DB_APP_PASSWORD:?}@db:5432/${BUDGET_DB_NAME:-budget}?sslmode=disable
       DATABASE_READONLY_URL: postgres://budget_readonly:${BUDGET_DB_READONLY_PASSWORD:?}@db:5432/${BUDGET_DB_NAME:-budget}?sslmode=disable
       GEMINI_API_KEY: ${BUDGET_GEMINI_API_KEY:-}
       GEMINI_MODEL: ${BUDGET_GEMINI_MODEL:-gemini-3.8-flash}
       SIMPLEFIN_ACCESS_URL: ${BUDGET_SIMPLEFIN_ACCESS_URL:-}
-      BUDGET_SYNC_INTERVAL_MINUTES: ${BUDGET_SYNC_INTERVAL_MINUTES:-360}
+      SYNC_INTERVAL_MINUTES: ${BUDGET_SYNC_INTERVAL_MINUTES:-360}
       MEDIA_DIR: /data/media
       BUDGET_UPLOADS_DIR: /data/uploads
     volumes:

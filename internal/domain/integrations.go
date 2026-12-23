@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/jobs"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 )
 
 const (
@@ -157,8 +157,12 @@ func (d *Domain) RegisterJobs() {
 	}
 
 	syncIntervalMin := 360
-	if raw := strings.TrimSpace(os.Getenv("SYNC_INTERVAL_MINUTES")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+	rawSyncInterval := strings.TrimSpace(os.Getenv("SYNC_INTERVAL_MINUTES"))
+	if rawSyncInterval == "" {
+		rawSyncInterval = strings.TrimSpace(os.Getenv("BUDGET_SYNC_INTERVAL_MINUTES"))
+	}
+	if rawSyncInterval != "" {
+		if n, err := strconv.Atoi(rawSyncInterval); err == nil && n > 0 {
 			syncIntervalMin = n
 		}
 	}

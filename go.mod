@@ -1,4 +1,4 @@
-module github.com/jaymart1983/budget-management
+module github.com/jaymart1983/budget
 
 go 1.26.0
 

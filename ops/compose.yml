@@ -42,7 +42,7 @@ services:
     <<: *logging
 
   app:
-    image: ${BUDGET_APP_IMAGE:-ghcr.io/jaymart1983/budget-management:main}
+    image: ${BUDGET_APP_IMAGE:-ghcr.io/jaymart1983/budget:main}
     build:
       context: ..
       dockerfile: Dockerfile

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jaymart1983/budget-management/internal/domain"
-	webassets "github.com/jaymart1983/budget-management/web"
+	"github.com/jaymart1983/budget/internal/domain"
+	webassets "github.com/jaymart1983/budget/web"
 	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
 	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
 	"github.com/jaymart1983/modular-web-app-platform/pkg/db"

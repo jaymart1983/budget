@@ -26,7 +26,7 @@
 | `/settings` | Theme Picker, Connected AI & MCP Clients (1-click OAuth 2.1 + PATs), Internal Gemini AI (`gemini-3.8-flash`), SimpleFIN Sync, Dual Gmail Intake |
 
 ## 4. Google Cloud OAuth Checklist
-- Dedicated OAuth 2.0 Web Client ID for `budget`
+- Shared Homelab OAuth 2.0 Web Client ID (`HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET`)
 - Authorized Redirect URI (Prod): `https://budget.<domain>/auth/google/callback`
 - Authorized Redirect URI (Preview): `https://budget-preview.<domain>/auth/google/callback`
 - Household access enforced via `BUDGET_AUTH_ALLOWED_EMAILS` + immutable `google_sub` pinning
@@ -39,7 +39,7 @@
 ## 6. Host Environment Variables (`/mnt/user/appdata/budget/env/budget.env`, `chmod 600`)
 - `BUDGET_APP_URL`, `BUDGET_LISTEN_ADDR`
 - `BUDGET_SESSION_SECRET`, `BUDGET_SECRET_STORE_KEY`
-- `BUDGET_GOOGLE_CLIENT_ID`, `BUDGET_GOOGLE_CLIENT_SECRET`
+- `HOMELAB_GOOGLE_CLIENT_ID`, `HOMELAB_GOOGLE_CLIENT_SECRET`
 - `BUDGET_AUTH_ALLOWED_EMAILS`, `BUDGET_AUTH_ADMIN_EMAILS`, `BUDGET_AUTH_SESSION_DAYS`
 - `BUDGET_CLOUDFLARE_TUNNEL_TOKEN`
 - `BUDGET_DB_SUPERUSER_PASSWORD`, `BUDGET_DB_OWNER_PASSWORD`, `BUDGET_DB_APP_PASSWORD`, `BUDGET_DB_READONLY_PASSWORD`

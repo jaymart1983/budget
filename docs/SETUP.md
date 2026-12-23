@@ -3,11 +3,11 @@
 Budget Management runs as a single ~25 MB Go 1.26 distroless binary (embedding the SvelteKit 5 PWA and background worker jobs) alongside PostgreSQL 16 and a dedicated `cloudflared` sidecar on Unraid — zero published host ports.
 
 ## 1. Google Cloud OAuth 2.0 Client (Sign in with Google)
-1. In your Google Cloud Project, create a dedicated **Web application** OAuth 2.0 Client ID for Budget.
-2. Add Authorized Redirect URIs:
+1. In your Google Cloud Project, use the shared **Homelab** Web application OAuth 2.0 Client ID.
+2. Add Authorized Redirect URIs on that client:
    - Production: `https://budget.<your-domain>/auth/google/callback`
    - Optional Preview: `https://budget-preview.<your-domain>/auth/google/callback`
-3. Record the Client ID and Client Secret for `BUDGET_GOOGLE_CLIENT_ID` and `BUDGET_GOOGLE_CLIENT_SECRET`.
+3. Populate `HOMELAB_GOOGLE_CLIENT_ID` and `HOMELAB_GOOGLE_CLIENT_SECRET` in `/mnt/user/appdata/budget/env/budget.env`.
 
 ## 2. Cloudflare Tunnel
 1. Create a dedicated Cloudflare Tunnel for Budget and copy the tunnel token into `BUDGET_CLOUDFLARE_TUNNEL_TOKEN`.

@@ -25,7 +25,7 @@ github.com/jackc/pgx/v5/pgxpool
 ## explicit; go 1.19
 github.com/jackc/puddle/v2
 github.com/jackc/puddle/v2/internal/genstack
-# github.com/jaymart1983/homelab-ops/platform v0.8.0 => ../homelab-ops/platform
+# github.com/jaymart1983/homelab-ops/platform v0.8.2
 ## explicit; go 1.26.0
 github.com/jaymart1983/homelab-ops/platform/pkg/auth
 github.com/jaymart1983/homelab-ops/platform/pkg/config
@@ -55,4 +55,3 @@ golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
 golang.org/x/text/width
-# github.com/jaymart1983/homelab-ops/platform => ../homelab-ops/platform

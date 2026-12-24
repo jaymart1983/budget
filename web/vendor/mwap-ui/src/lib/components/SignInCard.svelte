@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { apiFetch, buildGoogleStartHref, type AuthConfigResponse } from '../api.js';
+	import { apiFetch, buildGoogleStartHref, resolveSignInNextPath, type AuthConfigResponse } from '../api.js';
 	import { themeStore } from '../theme.svelte.js';
 
 	interface TurnstileAPI {
@@ -54,7 +54,8 @@
 		turnstileSiteKey !== undefined ? turnstileSiteKey.trim() : fetchedSiteKey.trim()
 	);
 	const turnstileRequired = $derived(effectiveSiteKey.length > 0);
-	const startHref = $derived(buildGoogleStartHref(nextPath || '/'));
+	const resolvedNextPath = $derived(resolveSignInNextPath(nextPath));
+	const startHref = $derived(buildGoogleStartHref(resolvedNextPath));
 	const activeError = $derived(errorMsg || turnstileError || error);
 
 	function getTurnstile(): TurnstileAPI | undefined {
@@ -237,7 +238,7 @@
 		<div class="signin-actions">
 			{#if turnstileRequired}
 				<form method="POST" action="/auth/google/start" class="signin-form">
-					<input type="hidden" name="next" value={nextPath || '/'} />
+					<input type="hidden" name="next" value={resolvedNextPath} />
 					<input type="hidden" name="cf-turnstile-response" value={turnstileToken} />
 
 					<div class="turnstile-box">
@@ -365,6 +366,7 @@
 		font-size: var(--text-xs);
 	}
 	.signin-google {
+		box-sizing: border-box;
 		width: 100%;
 		text-decoration: none;
 	}
@@ -379,6 +381,7 @@
 		flex-shrink: 0;
 	}
 	.signin-dev {
+		box-sizing: border-box;
 		width: 100%;
 	}
 </style>

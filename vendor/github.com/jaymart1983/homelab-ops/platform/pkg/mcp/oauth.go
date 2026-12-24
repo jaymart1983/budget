@@ -200,7 +200,7 @@ func (s *Server) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 	user, err := s.authSvc.AuthenticateRequest(r)
 	if err != nil {
 		next := r.URL.RequestURI()
-		http.Redirect(w, r, "/auth/google/start?next="+url.QueryEscape(next), http.StatusFound)
+		http.Redirect(w, r, s.authSvc.SignInRedirectURL(next), http.StatusFound)
 		return
 	}
 

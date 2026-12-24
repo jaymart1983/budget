@@ -77,9 +77,38 @@ export interface MeResponse {
 	user?: SessionUser;
 }
 
+export function resolveSignInNextPath(nextPath?: string): string {
+	const extractInnerNext = (candidate: string): string | null => {
+		try {
+			const u = new URL(candidate, 'http://mwap.local');
+			if (u.pathname === '/' || u.pathname === '/login') {
+				const inner = u.searchParams.get('next')?.trim() || '';
+				if (inner.startsWith('/') && !inner.startsWith('//')) {
+					return inner;
+				}
+			}
+		} catch {
+			// ignore malformed path
+		}
+		return null;
+	};
+
+	const raw = (nextPath || '').trim();
+	if (raw) {
+		const unwrapped = extractInnerNext(raw);
+		if (unwrapped) return unwrapped;
+		if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
+	}
+	if (typeof window !== 'undefined') {
+		const fromWindow = extractInnerNext(window.location.pathname + window.location.search);
+		if (fromWindow) return fromWindow;
+	}
+	return '/';
+}
+
 export function buildGoogleStartHref(nextPath = '/', turnstileToken = ''): string {
 	const params = new URLSearchParams();
-	params.set('next', nextPath || '/');
+	params.set('next', resolveSignInNextPath(nextPath));
 	if (turnstileToken) {
 		params.set('cf_turnstile_response', turnstileToken);
 	}

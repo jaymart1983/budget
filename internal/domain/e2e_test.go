@@ -366,11 +366,34 @@ func TestSSOHandoffAndTurnstileExemptions(t *testing.T) {
 		t.Fatalf("unexpected /auth/config payload: %s", recCfg.Body.String())
 	}
 
-	// 2. /auth/google/start rejects missing/invalid Turnstile token and allows valid token.
-	recStartFail := httptest.NewRecorder()
-	handler.ServeHTTP(recStartFail, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/google/start?next=/budget", nil))
-	if recStartFail.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 without Turnstile token, got %d", recStartFail.Code)
+	// 2. Turnstile-safe /auth/google/start & /authorize routing (platform/v0.8.2):
+	// Interactive GET /auth/google/start without token redirects to /?next=... for SignInCard;
+	// unauthenticated GET /authorize redirects to /?next=/authorize...; POST without token or forged token fails closed (403).
+	recStartGet := httptest.NewRecorder()
+	handler.ServeHTTP(recStartGet, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/google/start?next=/budget", nil))
+	if recStartGet.Code != http.StatusFound || recStartGet.Header().Get("Location") != "/?next=%2Fbudget" {
+		t.Fatalf("expected 302 -> /?next=%%2Fbudget on GET /auth/google/start without Turnstile token, got %d loc=%q", recStartGet.Code, recStartGet.Header().Get("Location"))
+	}
+
+	recAuthzUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recAuthzUnauth, httptest.NewRequest(http.MethodGet, "https://budget.example.com/authorize?response_type=code&client_id=test-client", nil))
+	if recAuthzUnauth.Code != http.StatusFound || !strings.HasPrefix(recAuthzUnauth.Header().Get("Location"), "/?next=%2Fauthorize") {
+		t.Fatalf("expected 302 -> /?next=%%2Fauthorize... on unauthenticated /authorize with Turnstile enabled, got %d loc=%q", recAuthzUnauth.Code, recAuthzUnauth.Header().Get("Location"))
+	}
+
+	recStartForged := httptest.NewRecorder()
+	handler.ServeHTTP(recStartForged, httptest.NewRequest(http.MethodGet, "https://budget.example.com/auth/google/start?next=/budget&cf_turnstile_response=forged-token", nil))
+	if recStartForged.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on forged Turnstile token, got %d", recStartForged.Code)
+	}
+
+	reqStartMissingPost := httptest.NewRequest(http.MethodPost, "https://budget.example.com/auth/google/start", strings.NewReader(url.Values{"next": {"/budget"}}.Encode()))
+	reqStartMissingPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqStartMissingPost.Header.Set("Origin", "https://budget.example.com")
+	recStartMissingPost := httptest.NewRecorder()
+	handler.ServeHTTP(recStartMissingPost, reqStartMissingPost)
+	if recStartMissingPost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on POST /auth/google/start without Turnstile token, got %d", recStartMissingPost.Code)
 	}
 
 	startForm := url.Values{

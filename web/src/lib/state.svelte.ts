@@ -1,4 +1,4 @@
-import { currentMonthIso, type AuthUser, type SSOApp } from './api';
+import { currentMonthIso, type AuthUser } from './api';
 
 export interface ToastItem {
 	id: number;
@@ -73,7 +73,6 @@ class AppState {
 	devLoginEnabled = $state(false);
 	googleConfigured = $state(true);
 	ssoEnabled = $state(false);
-	ssoApps = $state<SSOApp[]>([]);
 	turnstileEnabled = $state(false);
 	turnstileSiteKey = $state('');
 	publicOrigin = $state('');

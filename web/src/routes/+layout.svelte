@@ -3,7 +3,6 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { AppSwitcher } from '@mwap/ui';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
@@ -94,11 +93,9 @@
 			appState.turnstileEnabled = Boolean(data.turnstile_enabled);
 			appState.turnstileSiteKey = data.turnstile_site_key ?? '';
 			appState.ssoEnabled = Boolean(data.sso_enabled);
-			appState.ssoApps = data.sso_apps ?? [];
 			appState.googleConfigured = true;
 		} catch {
 			appState.user = null;
-			appState.ssoApps = [];
 		} finally {
 			appState.authChecked = true;
 		}
@@ -258,7 +255,6 @@
 							</button>
 						</div>
 					{/if}
-					<AppSwitcher apps={appState.ssoApps} currentSlug="budget" label="Apps" align="right" />
 					<ThemePicker compact={true} />
 					<button
 						type="button"

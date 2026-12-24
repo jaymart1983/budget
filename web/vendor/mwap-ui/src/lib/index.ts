@@ -3,6 +3,7 @@ export {
 	ApiError,
 	buildGoogleStartHref,
 	buildSsoLaunchHref,
+	resolveSignInNextPath,
 	type AuthConfigResponse,
 	type MeResponse,
 	type SessionUser,

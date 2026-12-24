@@ -153,6 +153,32 @@ func (s *Service) RequireAdmin(next http.Handler) http.Handler {
 	}))
 }
 
+// SignInRedirectURL returns the browser sign-in entry URL preserving next.
+// When Cloudflare Turnstile is enabled, unauthenticated browsers are routed to
+// "/?next=..." so SignInCard renders the Turnstile widget before posting to
+// /auth/google/start; when Turnstile is disabled, it redirects straight to
+// "/auth/google/start?next=...".
+func (s *Service) SignInRedirectURL(next string) string {
+	safeNext := unwrapSignInNextPath(next)
+	if s.cfg.TurnstileEnabled() {
+		return "/?next=" + url.QueryEscape(safeNext)
+	}
+	return "/auth/google/start?next=" + url.QueryEscape(safeNext)
+}
+
+// unwrapSignInNextPath normalizes a post-login next path and safely unwraps a single
+// "/?next=..." or "/login?next=..." wrapper produced when an SPA forwards its own URL.
+func unwrapSignInNextPath(raw string) string {
+	safe := security.SafeNextPath(raw)
+	u, err := url.Parse(safe)
+	if err == nil && (u.Path == "/" || u.Path == "/login") {
+		if inner := strings.TrimSpace(u.Query().Get("next")); inner != "" {
+			return security.SafeNextPath(inner)
+		}
+	}
+	return safe
+}
+
 func (s *Service) HandleGoogleStart(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	clientIP := security.ClientIP(r)
@@ -187,15 +213,22 @@ func (s *Service) HandleGoogleStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	nextPath := unwrapSignInNextPath(nextRaw)
+
 	if s.cfg.TurnstileEnabled() {
+		// Interactive GET navigations without a Turnstile token (e.g., direct links or
+		// bookmarks) are sent back to SignInCard at /?next=... to solve Turnstile first,
+		// while POST submissions with a missing token or any invalid/forged token fail closed.
+		if r.Method == http.MethodGet && turnstileToken == "" {
+			http.Redirect(w, r, "/?next="+url.QueryEscape(nextPath), http.StatusFound)
+			return
+		}
 		if s.turnstile == nil || s.turnstile.Verify(r.Context(), turnstileToken, clientIP) != nil {
 			_ = s.store.RecordAudit(r.Context(), "auth.turnstile.failed", "", "", map[string]any{"path": "/auth/google/start"})
 			http.Error(w, "Human verification failed. Please complete the Turnstile check and try again.", http.StatusForbidden)
 			return
 		}
 	}
-
-	nextPath := security.SafeNextPath(nextRaw)
 
 	state, err := security.RandomToken("", 32)
 	if err != nil {
@@ -457,7 +490,7 @@ func (s *Service) HandleSSOLaunch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication_required"})
 			return
 		}
-		http.Redirect(w, r, "/auth/google/start?next="+url.QueryEscape(security.SafeNextPath(r.URL.RequestURI())), http.StatusFound)
+		http.Redirect(w, r, s.SignInRedirectURL(r.URL.RequestURI()), http.StatusFound)
 		return
 	}
 

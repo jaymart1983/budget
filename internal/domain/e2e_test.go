@@ -519,6 +519,111 @@ func TestSSOHandoffAndTurnstileExemptions(t *testing.T) {
 	}
 }
 
+var tinyTestPNG = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+	0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+	0x42, 0x60, 0x82,
+}
+
+// TestProfileAvatarAndDefaultRole verifies platform/v0.9.1 first-user admin bootstrap,
+// AUTH_DEFAULT_ROLE, toggleable AUTH_PROFILE_FIELDS (GET/PATCH /api/me/profile),
+// and standardized avatar upload/serve/delete endpoints.
+func TestProfileAvatarAndDefaultRole(t *testing.T) {
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":             "budget",
+			"APP_NAME":             "Budget",
+			"APP_PUBLIC_ORIGIN":    "http://127.0.0.1:8080",
+			"APP_SESSION_KEY":      strings.Repeat("b", 40),
+			"AUTH_DEV_LOGIN":       "1",
+			"AUTH_ALLOWED_EMAILS":  "first@example.com,second@example.com",
+			"AUTH_DEFAULT_ROLE":    "member",
+			"AUTH_PROFILE_FIELDS":  "about_me,phone,timezone",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+
+	// 1. First user receives admin bootstrap role; second user receives AUTH_DEFAULT_ROLE=member.
+	u1, err := authSvc.ResolveFederatedUser(context.Background(), "sub-first", "first@example.com", "First User")
+	if err != nil {
+		t.Fatalf("ResolveFederatedUser(first): %v", err)
+	}
+	if u1.Role != "admin" {
+		t.Fatalf("expected first user to bootstrap as admin, got %q", u1.Role)
+	}
+	u2, err := authSvc.ResolveFederatedUser(context.Background(), "sub-second", "second@example.com", "Second User")
+	if err != nil {
+		t.Fatalf("ResolveFederatedUser(second): %v", err)
+	}
+	if u2.Role != "member" {
+		t.Fatalf("expected second user to receive AUTH_DEFAULT_ROLE=member, got %q", u2.Role)
+	}
+
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	handler := server.NewHandler(server.Options{Config: cfg, Mux: mux})
+
+	// 2. Sign in via dev login and test GET/PATCH /api/me/profile + POST/GET/DELETE /api/me/avatar.
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/auth/dev/login", strings.NewReader(`{"email":"first@example.com"}`)))
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("dev login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	cookies := recLogin.Result().Cookies()
+
+	doAuth := func(method, path, ct string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, bytes.NewReader(body))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recProf := doAuth(http.MethodPatch, "/api/me/profile", "application/json",
+		[]byte(`{"display_name":"Household Admin","profile":{"about_me":"Zero-based budgeter","timezone":"America/Denver"}}`))
+	if recProf.Code != http.StatusOK || !strings.Contains(recProf.Body.String(), `"Household Admin"`) || !strings.Contains(recProf.Body.String(), `"America/Denver"`) {
+		t.Fatalf("PATCH /api/me/profile failed: %d %s", recProf.Code, recProf.Body.String())
+	}
+
+	recUp := doAuth(http.MethodPost, "/api/me/avatar", "image/png", tinyTestPNG)
+	if recUp.Code != http.StatusOK || !strings.Contains(recUp.Body.String(), `/api/users/`) {
+		t.Fatalf("POST /api/me/avatar failed: %d %s", recUp.Code, recUp.Body.String())
+	}
+	var upResp struct {
+		AvatarURL string `json:"avatar_url"`
+	}
+	_ = json.NewDecoder(recUp.Body).Decode(&upResp)
+
+	recImg := doAuth(http.MethodGet, upResp.AvatarURL, "", nil)
+	if recImg.Code != http.StatusOK || recImg.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("GET %s failed: %d ct=%q", upResp.AvatarURL, recImg.Code, recImg.Header().Get("Content-Type"))
+	}
+
+	recDel := doAuth(http.MethodDelete, "/api/me/avatar", "", nil)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/me/avatar failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+}
+
 // TestPostgresE2E runs full PostgreSQL 16 integration tests against migrated 0001..0016 schemas
 // when TEST_DATABASE_URL is configured (automatically enabled in GitHub Actions CI).
 func TestPostgresE2E(t *testing.T) {
@@ -627,9 +732,10 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("upsert debt PITI profile failed: %d %s", recProf.Code, recProf.Body.String())
 	}
 
-	// 4. Verify Dashboard, Main Budget, Monthly Budget, Income Summary, Tax Estimate, and Settings Status all return 200.
+	// 4. Verify Dashboard, Main Budget, Monthly Budget, Income Summary, Tax Estimate, Profile, and Settings Status all return 200.
 	for _, ep := range []string{
 		"/api/me",
+		"/api/me/profile",
 		"/api/dashboard/summary",
 		"/api/accounts",
 		"/api/transactions",
@@ -648,6 +754,26 @@ func TestPostgresE2E(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d %s", ep, rec.Code, rec.Body.String())
 		}
+	}
+
+	// 4b. Verify Postgres 16 0017_user_profile.sql profile update + avatar upload/delete roundtrip.
+	recPgProf := doReq(http.MethodPatch, "/api/me/profile", `{"display_name":"Budget Admin"}`)
+	if recPgProf.Code != http.StatusOK || !strings.Contains(recPgProf.Body.String(), `"Budget Admin"`) {
+		t.Fatalf("Postgres PATCH /api/me/profile failed: %d %s", recPgProf.Code, recPgProf.Body.String())
+	}
+	reqPgAvatar := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/me/avatar", bytes.NewReader(tinyTestPNG))
+	reqPgAvatar.Header.Set("Content-Type", "image/png")
+	reqPgAvatar.Header.Set("Origin", "http://127.0.0.1:8080")
+	for _, c := range cookies {
+		reqPgAvatar.AddCookie(c)
+	}
+	recPgAvatar := httptest.NewRecorder()
+	handler.ServeHTTP(recPgAvatar, reqPgAvatar)
+	if recPgAvatar.Code != http.StatusOK || !strings.Contains(recPgAvatar.Body.String(), `/api/users/`) {
+		t.Fatalf("Postgres POST /api/me/avatar failed: %d %s", recPgAvatar.Code, recPgAvatar.Body.String())
+	}
+	if recPgDel := doReq(http.MethodDelete, "/api/me/avatar", ""); recPgDel.Code != http.StatusOK {
+		t.Fatalf("Postgres DELETE /api/me/avatar failed: %d %s", recPgDel.Code, recPgDel.Body.String())
 	}
 
 	// 5. Mint a PAT via /api/settings/mcp/pats and call MCP query_ledger_sql + get_financial_overview.

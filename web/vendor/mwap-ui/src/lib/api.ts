@@ -41,12 +41,43 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 	return data as T;
 }
 
+export interface UserProfile {
+	phone?: string;
+	address?: string;
+	about_me?: string;
+	timezone?: string;
+}
+
+export interface ProfileFields {
+	phone: boolean;
+	address: boolean;
+	about_me: boolean;
+	timezone: boolean;
+}
+
 export interface SessionUser {
 	id: string;
 	email: string;
 	display_name: string;
 	avatar_url: string;
 	role: 'admin' | 'member';
+	profile?: UserProfile;
+}
+
+export interface ProfileResponse {
+	ok?: boolean;
+	user: SessionUser;
+	email: string;
+	display_name: string;
+	avatar_url: string;
+	profile: UserProfile;
+	profile_fields: ProfileFields;
+}
+
+export interface AvatarResponse {
+	ok: boolean;
+	avatar_url: string;
+	user: SessionUser;
 }
 
 export interface SSOApp {
@@ -74,7 +105,22 @@ export interface MeResponse {
 	sso_enabled?: boolean;
 	sso_apps?: SSOApp[];
 	sso_targets?: string[];
+	profile_fields?: ProfileFields;
 	user?: SessionUser;
+}
+
+export async function performLogout(redirectTo = '/'): Promise<void> {
+	try {
+		await apiFetch('/auth/logout', { method: 'POST' });
+	} finally {
+		if (typeof window !== 'undefined') {
+			if (redirectTo && window.location.pathname !== redirectTo) {
+				window.location.assign(redirectTo);
+			} else {
+				window.location.reload();
+			}
+		}
+	}
 }
 
 export function resolveSignInNextPath(nextPath?: string): string {

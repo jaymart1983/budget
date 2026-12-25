@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
+	import { ProfileMenu, PwaInstallBanner } from '@mwap/ui';
 	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
@@ -93,6 +94,9 @@
 			appState.turnstileEnabled = Boolean(data.turnstile_enabled);
 			appState.turnstileSiteKey = data.turnstile_site_key ?? '';
 			appState.ssoEnabled = Boolean(data.sso_enabled);
+			if (data.profile_fields) {
+				appState.profileFields = data.profile_fields;
+			}
 			appState.googleConfigured = true;
 		} catch {
 			appState.user = null;
@@ -207,13 +211,26 @@
 			</nav>
 
 			<div class="sidebar-footer">
-				<div class="user-chip">
-					<div class="user-avatar">{userInitials()}</div>
+				<a class="user-chip" href="/settings#profile" style="text-decoration: none; color: inherit;">
+					<div class="user-avatar">
+						{#if appState.user.avatar_url}
+							<img
+								src={appState.user.avatar_url}
+								alt=""
+								width="32"
+								height="32"
+								referrerpolicy="no-referrer"
+								style="width: 100%; height: 100%; border-radius: 999px; object-fit: cover;"
+							/>
+						{:else}
+							{userInitials()}
+						{/if}
+					</div>
 					<div class="user-meta">
 						<div class="user-name">{appState.user.display_name || appState.user.email}</div>
 						<div class="user-email">{appState.user.email}</div>
 					</div>
-				</div>
+				</a>
 				<button
 					type="button"
 					class="btn btn-ghost btn-xs"
@@ -263,8 +280,17 @@
 					>
 						+ Scan
 					</button>
+					<ProfileMenu
+						user={appState.user}
+						profileHref="/settings#profile"
+						accountHref="/settings#account"
+						notificationsHref="/settings#notifications"
+						onLogout={handleLogout}
+					/>
 				</div>
 			</header>
+
+			<PwaInstallBanner appName="Household Budget" logoSrc="/icons/icon-192.png" />
 
 			<main class="content">
 				{@render children()}

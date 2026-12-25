@@ -3,18 +3,36 @@ export {
 	ApiError,
 	buildGoogleStartHref,
 	buildSsoLaunchHref,
+	performLogout,
 	resolveSignInNextPath,
 	type AuthConfigResponse,
+	type AvatarResponse,
 	type MeResponse,
+	type ProfileFields,
+	type ProfileResponse,
 	type SessionUser,
-	type SSOApp
+	type SSOApp,
+	type UserProfile
 } from './api.js';
 export { themeStore, createThemeStore, ACCENT_PRESETS, type AccentPreset, type SchemePref } from './theme.svelte.js';
 export { createStreamHub, type StreamHub, type StreamMessage } from './stream.js';
 export { parseMarkdownBlocks, type MarkdownBlock } from './markdown.js';
+export {
+	AVATAR_PRESET_ICONS,
+	AVATAR_ICON_CATEGORIES,
+	AVATAR_BG_SWATCHES,
+	renderPresetAvatarToCanvas,
+	type AvatarPresetIcon,
+	type AvatarIconCategory,
+	type AvatarBgSwatch,
+	type SvgShape
+} from './avatar-presets.js';
 
 export { default as AppShell, type NavItem } from './components/AppShell.svelte';
-export { default as AppSwitcher } from './components/AppSwitcher.svelte';
+export { default as ProfileMenu, type ProfileMenuItem } from './components/ProfileMenu.svelte';
+export { default as AvatarCropModal } from './components/AvatarCropModal.svelte';
+export { default as ProfileSettingsPanel } from './components/ProfileSettingsPanel.svelte';
+export { default as PwaInstallBanner } from './components/PwaInstallBanner.svelte';
 export { default as Dialog } from './components/Dialog.svelte';
 export { default as ThemePicker } from './components/ThemePicker.svelte';
 export { default as SignInCard } from './components/SignInCard.svelte';

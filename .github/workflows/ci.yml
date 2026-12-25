@@ -48,7 +48,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Bootstrap 5 roles and apply SQL migrations (0001..0016)
+      - name: Bootstrap 5 roles and apply SQL migrations (0001..0017)
         run: |
           export PGPASSWORD=ci_postgres_password
           psql -h 127.0.0.1 -U postgres -d budget_test -v ON_ERROR_STOP=1 -f db/migrations/0001_roles_and_extensions.sql

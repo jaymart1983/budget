@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
@@ -25,6 +26,7 @@ type Service struct {
 	disableJWKSRoute bool
 	turnstile        TurnstileVerifier
 	startLimiter     *security.IPRateLimiter
+	bootstrapMu      sync.Mutex
 }
 
 // NewService constructs an auth Service. If verifier is nil, GoogleOIDCVerifier is used.
@@ -101,6 +103,11 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/logout", s.HandleLogout)
 	mux.HandleFunc("POST /auth/logout-all", s.RequireAuth(http.HandlerFunc(s.HandleLogoutAll)).ServeHTTP)
 	mux.HandleFunc("GET /api/me", s.HandleMe)
+	mux.HandleFunc("GET /api/me/profile", s.RequireAuth(http.HandlerFunc(s.HandleGetProfile)).ServeHTTP)
+	mux.HandleFunc("PATCH /api/me/profile", s.RequireAuth(http.HandlerFunc(s.HandlePatchProfile)).ServeHTTP)
+	mux.HandleFunc("POST /api/me/avatar", s.RequireAuth(http.HandlerFunc(s.HandleUploadAvatar)).ServeHTTP)
+	mux.HandleFunc("DELETE /api/me/avatar", s.RequireAuth(http.HandlerFunc(s.HandleDeleteAvatar)).ServeHTTP)
+	mux.HandleFunc("GET /api/users/{id}/avatar", s.RequireAuth(http.HandlerFunc(s.HandleGetUserAvatar)).ServeHTTP)
 
 	if s.ssoSigner != nil && !s.disableJWKSRoute {
 		mux.HandleFunc("GET /.well-known/jwks.json", s.ssoSigner.HandleJWKS)
@@ -361,20 +368,25 @@ func (s *Service) ResolveFederatedUser(ctx context.Context, sub, email, displayN
 }
 
 func (s *Service) resolveOrBindUser(ctx context.Context, claims *OIDCClaims) (*User, error) {
+	defaultRole := s.cfg.EffectiveDefaultUserRole()
+	isAdmin := s.cfg.IsAdminEmail(claims.Email)
+
 	// 1. Lookup by immutable Google sub first.
 	if u, err := s.store.GetUserBySub(ctx, claims.Sub); err == nil {
 		if !u.Active {
 			return nil, ErrUserInactive
 		}
 		u.Email = claims.Email
-		if claims.Name != "" {
+		if claims.Name != "" && u.DisplayName == "" {
 			u.DisplayName = claims.Name
 		}
 		if claims.Picture != "" {
 			u.AvatarURL = claims.Picture
 		}
-		if s.cfg.IsAdminEmail(claims.Email) {
+		if isAdmin {
 			u.Role = "admin"
+		} else if strings.TrimSpace(u.Role) == "" {
+			u.Role = defaultRole
 		}
 		return s.store.UpsertUser(ctx, u)
 	}
@@ -384,34 +396,51 @@ func (s *Service) resolveOrBindUser(ctx context.Context, claims *OIDCClaims) (*U
 		return nil, ErrEmailDenied
 	}
 
-	role := "member"
-	if s.cfg.IsAdminEmail(claims.Email) {
-		role = "admin"
-	}
-
+	// 3. Link an existing pre-provisioned user row by email, preserving any admin-assigned role.
 	if existing, err := s.store.GetUserByEmail(ctx, claims.Email); err == nil {
 		if !existing.Active {
 			return nil, ErrUserInactive
 		}
 		existing.GoogleSub = claims.Sub
-		if claims.Name != "" {
+		if claims.Name != "" && existing.DisplayName == "" {
 			existing.DisplayName = claims.Name
 		}
 		if claims.Picture != "" {
 			existing.AvatarURL = claims.Picture
 		}
-		existing.Role = role
+		if isAdmin {
+			existing.Role = "admin"
+		} else if strings.TrimSpace(existing.Role) == "" {
+			existing.Role = defaultRole
+		}
 		return s.store.UpsertUser(ctx, existing)
 	}
 
-	return s.store.UpsertUser(ctx, &User{
+	// 4. Brand-new user: atomically bootstrap first user as admin (if store is empty),
+	//    otherwise strictly assign DefaultUserRole unless explicitly listed in AUTH_ADMIN_EMAILS.
+	candidate := &User{
 		GoogleSub:   claims.Sub,
 		Email:       claims.Email,
 		DisplayName: claims.Name,
 		AvatarURL:   claims.Picture,
-		Role:        role,
 		Active:      true,
-	})
+	}
+
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
+
+	if bs, ok := s.store.(userBootstrapStore); ok {
+		return bs.CreateUserWithBootstrapRole(ctx, candidate, isAdmin, defaultRole)
+	}
+
+	role := defaultRole
+	if isAdmin {
+		role = "admin"
+	} else if count, err := s.store.CountUsers(ctx); err == nil && count == 0 {
+		role = "admin"
+	}
+	candidate.Role = role
+	return s.store.UpsertUser(ctx, candidate)
 }
 
 func (s *Service) issueSessionCookie(w http.ResponseWriter, r *http.Request, u *User) error {
@@ -679,7 +708,8 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 		"sso_enabled":        s.ssoSigner != nil,
 		"sso_apps":           s.cfg.SSOApps,
 		"sso_targets":        s.cfg.SSOAllowedTargets,
-		"user":               u,
+		"profile_fields":     s.cfg.ProfileFields,
+		"user":               filterUserProfile(u, s.cfg.ProfileFields),
 	})
 }
 

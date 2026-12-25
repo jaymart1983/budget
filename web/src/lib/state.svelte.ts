@@ -1,4 +1,4 @@
-import { currentMonthIso, type AuthUser } from './api';
+import { currentMonthIso, type AuthUser, type ProfileFields } from './api';
 
 export interface ToastItem {
 	id: number;
@@ -75,6 +75,12 @@ class AppState {
 	ssoEnabled = $state(false);
 	turnstileEnabled = $state(false);
 	turnstileSiteKey = $state('');
+	profileFields = $state<ProfileFields>({
+		phone: false,
+		address: false,
+		about_me: false,
+		timezone: false
+	});
 	publicOrigin = $state('');
 	month = $state(currentMonthIso());
 	toasts = $state<ToastItem[]>([]);

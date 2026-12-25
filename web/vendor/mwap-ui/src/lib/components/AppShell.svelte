@@ -1,8 +1,9 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import type { SessionUser, SSOApp } from '../api.js';
+	import type { SessionUser } from '../api.js';
 	import { themeStore, type SchemePref } from '../theme.svelte.js';
-	import AppSwitcher from './AppSwitcher.svelte';
+	import ProfileMenu, { type ProfileMenuItem } from './ProfileMenu.svelte';
+	import PwaInstallBanner from './PwaInstallBanner.svelte';
 
 	export interface NavItem {
 		href: string;
@@ -16,13 +17,16 @@
 		currentPath: string;
 		navItems: NavItem[];
 		user?: SessionUser | null;
-		ssoApps?: SSOApp[];
-		apps?: SSOApp[];
-		currentSlug?: string;
 		settingsHref?: string;
+		profileHref?: string;
+		accountHref?: string;
+		notificationsHref?: string;
+		unreadNotifications?: number;
+		extraUserItems?: ProfileMenuItem[] | Snippet;
 		showThemeToggle?: boolean;
+		showInstallPrompt?: boolean;
 		headerActions?: Snippet;
-		onLogout?: () => void;
+		onLogout?: () => void | Promise<void>;
 		children: Snippet;
 	}
 
@@ -32,17 +36,18 @@
 		currentPath,
 		navItems,
 		user = null,
-		ssoApps,
-		apps,
-		currentSlug = '',
 		settingsHref = '/settings',
+		profileHref = '/settings#profile',
+		accountHref = '/settings#account',
+		notificationsHref = '/settings#notifications',
+		unreadNotifications = 0,
+		extraUserItems,
 		showThemeToggle = true,
+		showInstallPrompt = true,
 		headerActions,
 		onLogout,
 		children
 	}: Props = $props();
-
-	const federatedApps = $derived(ssoApps ?? apps ?? []);
 
 	function isActive(href: string): boolean {
 		if (href === '/') return currentPath === '/';
@@ -55,13 +60,6 @@
 		themeStore.setScheme(next);
 	}
 
-	function userInitials(u: SessionUser): string {
-		const src = (u.display_name || u.email || '?').trim();
-		const parts = src.split(/\s+/).filter(Boolean);
-		if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-		return src.slice(0, 2).toUpperCase();
-	}
-
 	const schemeLabel = $derived(
 		themeStore.scheme === 'system'
 			? `Theme: Auto (${themeStore.systemResolved})`
@@ -71,6 +69,7 @@
 	);
 
 	const hasSettingsInNav = $derived(navItems.some((i) => i.href === settingsHref));
+	const hasDesktopTopbar = $derived(Boolean(headerActions) || Boolean(user));
 </script>
 
 <a class="mwap-skip" href="#main-content">Skip to content</a>
@@ -117,30 +116,11 @@
 					<span>Settings</span>
 				</a>
 			{/if}
-
-			{#if user}
-				<div class="user-box">
-					<div class="user-row">
-						{#if user.avatar_url}
-							<img src={user.avatar_url} alt="" width="32" height="32" class="avatar" referrerpolicy="no-referrer" />
-						{:else}
-							<span class="avatar avatar-fallback" aria-hidden="true">{userInitials(user)}</span>
-						{/if}
-						<div class="user-meta">
-							<strong>{user.display_name || user.email}</strong>
-							<small>{user.email}</small>
-						</div>
-					</div>
-					{#if onLogout}
-						<button type="button" class="mwap-btn foot-btn" onclick={onLogout}>Sign out</button>
-					{/if}
-				</div>
-			{/if}
 		</div>
 	</aside>
 
 	<div class="shell-body">
-		<header class="shell-topbar" class:has-desktop-actions={Boolean(headerActions) || federatedApps.length > 0}>
+		<header class="shell-topbar" class:has-desktop-actions={hasDesktopTopbar}>
 			<a href="/" class="brand mob-brand">
 				{#if logoSrc}
 					<img src={logoSrc} alt="" width="24" height="24" class="brand-logo" />
@@ -149,17 +129,26 @@
 			</a>
 
 			<div class="topbar-actions">
-				{#if federatedApps.length > 0}
-					<AppSwitcher apps={federatedApps} {currentSlug} align="right" />
-				{/if}
 				{#if headerActions}
 					{@render headerActions()}
 				{/if}
-				{#if onLogout}
-					<button type="button" class="mwap-btn mob-signout" onclick={onLogout}>Sign out</button>
+				{#if user}
+					<ProfileMenu
+						{user}
+						{profileHref}
+						{accountHref}
+						{notificationsHref}
+						{unreadNotifications}
+						{extraUserItems}
+						{onLogout}
+					/>
 				{/if}
 			</div>
 		</header>
+
+		{#if showInstallPrompt}
+			<PwaInstallBanner {appName} logoSrc="/icon-192.png" />
+		{/if}
 
 		<main id="main-content" class="mwap-main">
 			{@render children()}
@@ -241,49 +230,6 @@
 		width: 100%;
 		font-size: var(--text-sm);
 	}
-	.user-box {
-		display: grid;
-		gap: var(--sp-2);
-		padding-top: var(--sp-2);
-	}
-	.user-row {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-		min-width: 0;
-	}
-	.avatar {
-		width: 32px;
-		height: 32px;
-		border-radius: var(--r-pill);
-		object-fit: cover;
-		flex-shrink: 0;
-	}
-	.avatar-fallback {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		background: var(--accent-soft);
-		color: var(--accent);
-		font-size: var(--text-xs);
-		font-weight: 700;
-	}
-	.user-meta {
-		display: grid;
-		min-width: 0;
-		font-size: var(--text-xs);
-		color: var(--text-muted);
-	}
-	.user-meta strong,
-	.user-meta small {
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.user-meta strong {
-		color: var(--text);
-		font-size: var(--text-sm);
-	}
 	.shell-body {
 		min-width: 0;
 		display: flex;
@@ -302,8 +248,7 @@
 		display: flex;
 		justify-content: flex-end;
 	}
-	.mob-brand,
-	.mob-signout {
+	.mob-brand {
 		display: none;
 	}
 	.topbar-actions {
@@ -342,11 +287,6 @@
 		}
 		.mob-brand {
 			display: flex;
-		}
-		.mob-signout {
-			display: inline-flex;
-			padding-inline: var(--sp-3);
-			font-size: var(--text-xs);
 		}
 	}
 </style>

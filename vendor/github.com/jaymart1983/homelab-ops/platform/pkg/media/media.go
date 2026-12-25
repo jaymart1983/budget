@@ -3,6 +3,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -21,6 +23,47 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
 )
+
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// detectMediaContentType sniffs real magic bytes for common image, video, and audio
+// formats (including WebP, WebM, and MP4 which http.DetectContentType misses) and falls
+// back to http.DetectContentType. hintMime is only used to disambiguate audio vs video
+// containers (WebM / MP4) after magic-byte verification.
+func detectMediaContentType(data []byte, hintMime string) string {
+	hint := strings.ToLower(strings.TrimSpace(hintMime))
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	if len(data) >= 8 && bytes.Equal(data[0:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return "image/png"
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "image/jpeg"
+	}
+	if len(data) >= 6 && (string(data[0:6]) == "GIF87a" || string(data[0:6]) == "GIF89a") {
+		return "image/gif"
+	}
+	// EBML header (WebM / Matroska)
+	if len(data) >= 4 && bytes.Equal(data[0:4], []byte{0x1A, 0x45, 0xDF, 0xA3}) {
+		if strings.HasPrefix(hint, "audio/webm") {
+			return "audio/webm"
+		}
+		return "video/webm"
+	}
+	// ISO Base Media File Format (MP4 / M4A)
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		brand := string(data[8:12])
+		if brand == "M4A " || strings.HasPrefix(hint, "audio/") {
+			return "audio/mp4"
+		}
+		return "video/mp4"
+	}
+	return http.DetectContentType(data)
+}
 
 // Asset describes a stored media object.
 type Asset struct {
@@ -116,6 +159,10 @@ func (s *Store) Save(userID string, r io.Reader) (*Asset, error) {
 
 // SaveContext stores r under a server-generated UUID key using ctx.
 func (s *Store) SaveContext(ctx context.Context, userID string, r io.Reader) (*Asset, error) {
+	return s.saveWithHint(ctx, userID, r, "")
+}
+
+func (s *Store) saveWithHint(ctx context.Context, userID string, r io.Reader, hintMime string) (*Asset, error) {
 	data, err := io.ReadAll(io.LimitReader(r, s.maxBytes+1))
 	if err != nil {
 		return nil, err
@@ -130,7 +177,7 @@ func (s *Store) SaveContext(ctx context.Context, userID string, r io.Reader) (*A
 	}
 	id := hex.EncodeToString(idBytes)
 	key := path.Join(id[:2], id)
-	contentType := http.DetectContentType(data)
+	contentType := detectMediaContentType(data, hintMime)
 	sum := sha256.Sum256(data)
 
 	if err := s.backend.Put(ctx, key, contentType, data); err != nil {
@@ -154,7 +201,8 @@ func (s *Store) SaveContext(ctx context.Context, userID string, r io.Reader) (*A
 
 // Open validates id is a 32-hex server ID and opens a stream from the configured Backend.
 // If the asset is not in the in-memory index (for example after a container restart), it falls back
-// to fetching the deterministic sharded key (<id[:2]>/<id>) directly from the Backend.
+// to fetching the deterministic sharded key (<id[:2]>/<id>) directly from the Backend and sniffs
+// the real magic-byte Content-Type from the leading bytes.
 func (s *Store) Open(ctx context.Context, id string) (*Asset, io.ReadCloser, error) {
 	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
 		return nil, nil, errors.New("invalid asset id")
@@ -170,15 +218,32 @@ func (s *Store) Open(ctx context.Context, id string) (*Asset, io.ReadCloser, err
 	if err != nil {
 		return nil, nil, err
 	}
-	if !ok {
-		asset = &Asset{
-			ID:          id,
-			StorageKey:  key,
-			ContentType: "application/octet-stream",
+	if !ok || asset.ContentType == "" || asset.ContentType == "application/octet-stream" {
+		head := make([]byte, 512)
+		n, readErr := io.ReadFull(rc, head)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			_ = rc.Close()
+			return nil, nil, readErr
+		}
+		sniffed := detectMediaContentType(head[:n], "")
+		if !ok {
+			asset = &Asset{
+				ID:          id,
+				StorageKey:  key,
+				ContentType: sniffed,
+			}
+		} else {
+			cp := *asset
+			cp.ContentType = sniffed
+			asset = &cp
 		}
 		s.mu.Lock()
 		s.assets[id] = asset
 		s.mu.Unlock()
+		rc = prefixedReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(head[:n]), rc),
+			Closer: rc,
+		}
 	}
 	return asset, rc, nil
 }
@@ -218,7 +283,7 @@ func (s *Store) ResolvePath(id string) (*Asset, string, error) {
 	recovered := &Asset{
 		ID:          id,
 		StorageKey:  rel,
-		ContentType: http.DetectContentType(head[:n]),
+		ContentType: detectMediaContentType(head[:n], ""),
 		ByteSize:    fi.Size(),
 		CreatedAt:   fi.ModTime().UTC(),
 	}
@@ -286,7 +351,43 @@ func (s *Store) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 			userID = u.ID
 		}
 
-		asset, err := s.SaveContext(r.Context(), userID, r.Body)
+		var (
+			asset *Asset
+			err   error
+		)
+		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if strings.EqualFold(mediaType, "multipart/form-data") {
+			mr, mErr := r.MultipartReader()
+			if mErr != nil {
+				http.Error(w, "invalid multipart upload", http.StatusBadRequest)
+				return
+			}
+			var found bool
+			for {
+				part, pErr := mr.NextPart()
+				if errors.Is(pErr, io.EOF) {
+					break
+				}
+				if pErr != nil {
+					http.Error(w, "invalid multipart part", http.StatusBadRequest)
+					return
+				}
+				if part.FormName() == "file" || part.FileName() != "" {
+					hint := part.Header.Get("Content-Type")
+					asset, err = s.saveWithHint(r.Context(), userID, part, hint)
+					_ = part.Close()
+					found = true
+					break
+				}
+				_ = part.Close()
+			}
+			if !found {
+				http.Error(w, "missing multipart file part", http.StatusBadRequest)
+				return
+			}
+		} else {
+			asset, err = s.saveWithHint(r.Context(), userID, r.Body, r.Header.Get("Content-Type"))
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

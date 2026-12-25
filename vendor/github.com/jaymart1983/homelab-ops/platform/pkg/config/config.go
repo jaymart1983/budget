@@ -14,13 +14,31 @@ import (
 	"time"
 )
 
-var slugPattern = regexp.MustCompile(`^[a-z][a-z0-9]{1,15}$`)
+var (
+	slugPattern = regexp.MustCompile(`^[a-z][a-z0-9]{1,15}$`)
+	rolePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+)
 
 // SSOAppConfig describes a federated peer app available in the App Switcher and /auth/sso/launch?app=<slug>.
 type SSOAppConfig struct {
 	Slug   string `json:"slug"`
 	Name   string `json:"name"`
 	Origin string `json:"origin"`
+}
+
+// ProfileFields controls which optional user profile fields are enabled for an app.
+// display_name is always editable; optional fields are opted in via AUTH_PROFILE_FIELDS
+// or configured directly in Go code.
+type ProfileFields struct {
+	Phone    bool `json:"phone"`
+	Address  bool `json:"address"`
+	AboutMe  bool `json:"about_me"`
+	Timezone bool `json:"timezone"`
+}
+
+// AnyOptional reports whether at least one optional profile field is enabled.
+func (p ProfileFields) AnyOptional() bool {
+	return p.Phone || p.Address || p.AboutMe || p.Timezone
 }
 
 // Config holds the canonical generic container configuration for any mwap app.
@@ -35,6 +53,7 @@ type Config struct {
 	GoogleClientSecret  string
 	AllowedEmails       map[string]struct{}
 	AdminEmails         map[string]struct{}
+	DefaultUserRole     string
 	SessionDays         int
 	DevLogin            bool
 	DatabaseURL         string
@@ -70,6 +89,9 @@ type Config struct {
 
 	// Per-IP rate limit (requests/min) on /auth/google/start and /auth/sso/handoff (default 20).
 	AuthStartRateLimit int
+
+	// Toggleable optional user profile fields (AUTH_PROFILE_FIELDS=phone,address,about_me,timezone).
+	ProfileFields ProfileFields
 
 	// Optional AI, Web Push, Comms, and WebRTC integrations.
 	GeminiAPIKey        string
@@ -170,6 +192,10 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	profileFields, err := parseProfileFields(get("AUTH_PROFILE_FIELDS", ""))
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		AppSlug:                    strings.ToLower(get("APP_SLUG", "")),
@@ -181,6 +207,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		GoogleClientSecret:         get("GOOGLE_CLIENT_SECRET", ""),
 		AllowedEmails:              parseEmailSet(get("AUTH_ALLOWED_EMAILS", "")),
 		AdminEmails:                parseEmailSet(get("AUTH_ADMIN_EMAILS", "")),
+		DefaultUserRole:            strings.ToLower(get("AUTH_DEFAULT_ROLE", "member")),
 		SessionDays:                sessionDays,
 		DevLogin:                   devLogin,
 		DatabaseURL:                get("DATABASE_URL", ""),
@@ -205,6 +232,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		TurnstileSecretKey:         get("TURNSTILE_SECRET_KEY", ""),
 		TurnstileVerifyURL:         get("TURNSTILE_VERIFY_URL", "https://challenges.cloudflare.com/turnstile/v0/siteverify"),
 		AuthStartRateLimit:         authStartRateLimit,
+		ProfileFields:              profileFields,
 		GeminiAPIKey:               get("GEMINI_API_KEY", ""),
 		GeminiModel:                get("GEMINI_MODEL", "gemini-2.5-flash"),
 		VAPIDPublicKey:             get("VAPID_PUBLIC_KEY", ""),
@@ -280,6 +308,14 @@ func (c *Config) Validate() error {
 
 	if len(c.SessionKey) < 32 {
 		return errors.New("APP_SESSION_KEY must be at least 32 bytes")
+	}
+
+	c.DefaultUserRole = strings.ToLower(strings.TrimSpace(c.DefaultUserRole))
+	if c.DefaultUserRole == "" {
+		c.DefaultUserRole = "member"
+	}
+	if !IsValidRole(c.DefaultUserRole) {
+		return fmt.Errorf("AUTH_DEFAULT_ROLE %q must match ^[a-z][a-z0-9_-]{0,31}$", c.DefaultUserRole)
 	}
 
 	if c.MediaBackend != "" && c.MediaBackend != "local" && c.MediaBackend != "s3" {
@@ -413,6 +449,20 @@ func (c *Config) EffectiveMCPGatewayJWKSURL() string {
 // IsValidSlug validates a canonical lowercase app slug.
 func IsValidSlug(slug string) bool {
 	return slugPattern.MatchString(slug)
+}
+
+// IsValidRole validates a lowercase user role identifier (e.g. "member", "client", "trainer", "admin").
+func IsValidRole(role string) bool {
+	return rolePattern.MatchString(role)
+}
+
+// EffectiveDefaultUserRole returns the configured DefaultUserRole, falling back to "member".
+func (c *Config) EffectiveDefaultUserRole() string {
+	role := strings.ToLower(strings.TrimSpace(c.DefaultUserRole))
+	if role == "" {
+		return "member"
+	}
+	return role
 }
 
 // IsLocalOrigin reports whether u points to localhost or 127.0.0.1.
@@ -561,6 +611,33 @@ func parseSSOApps(raw string) ([]SSOAppConfig, error) {
 		out = append(out, SSOAppConfig{Slug: slug, Name: name, Origin: origin})
 	}
 	return out, nil
+}
+
+// parseProfileFields parses AUTH_PROFILE_FIELDS (comma-separated: phone,address,about_me,timezone).
+func parseProfileFields(raw string) (ProfileFields, error) {
+	var pf ProfileFields
+	if strings.TrimSpace(raw) == "" {
+		return pf, nil
+	}
+	for _, part := range strings.Split(raw, ",") {
+		field := strings.ToLower(strings.TrimSpace(part))
+		if field == "" {
+			continue
+		}
+		switch field {
+		case "phone":
+			pf.Phone = true
+		case "address":
+			pf.Address = true
+		case "about_me":
+			pf.AboutMe = true
+		case "timezone":
+			pf.Timezone = true
+		default:
+			return ProfileFields{}, fmt.Errorf("AUTH_PROFILE_FIELDS contains unknown field %q (allowed: phone, address, about_me, timezone)", field)
+		}
+	}
+	return pf, nil
 }
 
 func parseBool(raw string) bool {

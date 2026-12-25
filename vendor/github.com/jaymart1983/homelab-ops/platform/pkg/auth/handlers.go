@@ -290,31 +290,7 @@ func (s *Service) HandleGoogleStart(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, s.authEndpoint+"?"+q.Encode(), http.StatusFound)
 }
 
-func (s *Service) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if errParam := r.URL.Query().Get("error"); errParam != "" {
-		http.Error(w, "Sign-in cancelled or denied", http.StatusForbidden)
-		return
-	}
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
-	if state == "" || code == "" {
-		http.Error(w, "Missing state or code", http.StatusBadRequest)
-		return
-	}
-
-	tx, err := s.store.ConsumeOIDCTransaction(r.Context(), security.HashToken(s.cfg.SessionKey, state))
-	if err != nil {
-		http.Error(w, "Invalid or expired sign-in state", http.StatusBadRequest)
-		return
-	}
-
-	nonceCookie, err := r.Cookie(s.cfg.AppSlug + "_oidc_n")
-	if err != nil || !security.EqualHash(security.HashToken(s.cfg.SessionKey, nonceCookie.Value), tx.NonceHash) {
-		http.Error(w, "Sign-in nonce verification failed", http.StatusBadRequest)
-		return
-	}
-	// Clear temporary nonce cookie.
+func (s *Service) clearOIDCNonceCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.cfg.AppSlug + "_oidc_n",
 		Value:    "",
@@ -323,11 +299,66 @@ func (s *Service) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		Secure:   s.cfg.IsHTTPS(),
 		MaxAge:   -1,
 	})
+}
+
+func (s *Service) redirectAuthError(w http.ResponseWriter, r *http.Request, code string) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/?auth_error="+code, http.StatusSeeOther)
+}
+
+func (s *Service) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if errParam := r.URL.Query().Get("error"); errParam != "" {
+		s.clearOIDCNonceCookie(w)
+		if _, authErr := s.AuthenticateRequest(r); authErr == nil {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.redirectAuthError(w, r, "cancelled")
+		return
+	}
+	state := r.URL.Query().Get("state")
+	code := r.URL.Query().Get("code")
+	if state == "" || code == "" {
+		s.clearOIDCNonceCookie(w)
+		if _, authErr := s.AuthenticateRequest(r); authErr == nil {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.redirectAuthError(w, r, "state_expired")
+		return
+	}
+
+	tx, err := s.store.ConsumeOIDCTransaction(r.Context(), security.HashToken(s.cfg.SessionKey, state))
+	if err != nil {
+		s.clearOIDCNonceCookie(w)
+		if _, authErr := s.AuthenticateRequest(r); authErr == nil {
+			// Duplicate callback (e.g. mobile PWA Custom Tab -> standalone handoff) after
+			// Request #1 already established a valid session cookie.
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.redirectAuthError(w, r, "state_expired")
+		return
+	}
+
+	nonceCookie, err := r.Cookie(s.cfg.AppSlug + "_oidc_n")
+	if err != nil || !security.EqualHash(security.HashToken(s.cfg.SessionKey, nonceCookie.Value), tx.NonceHash) {
+		s.clearOIDCNonceCookie(w)
+		if _, authErr := s.AuthenticateRequest(r); authErr == nil {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.redirectAuthError(w, r, "nonce_failed")
+		return
+	}
+	// Clear temporary nonce cookie.
+	s.clearOIDCNonceCookie(w)
 
 	claims, err := s.verifier.ExchangeAndVerify(r.Context(), code, tx.CodeVerifier, s.cfg.CallbackURL(), nonceCookie.Value)
 	if err != nil {
 		_ = s.store.RecordAudit(r.Context(), "auth.google.failed", "", "", map[string]any{"reason": "oidc_verify_failed"})
-		http.Error(w, "Google authentication verification failed", http.StatusUnauthorized)
+		s.redirectAuthError(w, r, "verify_failed")
 		return
 	}
 
@@ -335,15 +366,15 @@ func (s *Service) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrEmailDenied) || errors.Is(err, ErrUserInactive) {
 			_ = s.store.RecordAudit(r.Context(), "auth.google.denied", "", "", map[string]any{"email": claims.Email})
-			http.Error(w, "Access denied: this Google account is not allowlisted for this app.", http.StatusForbidden)
+			s.redirectAuthError(w, r, "denied")
 			return
 		}
-		http.Error(w, "Failed to sign in user", http.StatusInternalServerError)
+		s.redirectAuthError(w, r, "verify_failed")
 		return
 	}
 
 	if err := s.issueSessionCookie(w, r, user); err != nil {
-		http.Error(w, "Failed to create session", http.StatusInternalServerError)
+		s.redirectAuthError(w, r, "verify_failed")
 		return
 	}
 	_ = s.store.RecordAudit(r.Context(), "auth.google.success", user.ID, "", map[string]any{"role": user.Role})

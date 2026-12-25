@@ -622,6 +622,19 @@ func TestProfileAvatarAndDefaultRole(t *testing.T) {
 	if recDel.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/me/avatar failed: %d %s", recDel.Code, recDel.Body.String())
 	}
+
+	// 3. Mobile PWA OAuth callback recovery (platform/v0.9.2):
+	// Unauthenticated expired/duplicate callback -> 303 /?auth_error=state_expired;
+	// Already-authenticated duplicate callback -> 303 / (never traps standalone PWA on raw 400).
+	recCbUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recCbUnauth, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/auth/google/callback?state=expired&code=abc", nil))
+	if recCbUnauth.Code != http.StatusSeeOther || recCbUnauth.Header().Get("Location") != "/?auth_error=state_expired" {
+		t.Fatalf("expected 303 /?auth_error=state_expired on expired unauth callback, got %d loc=%q", recCbUnauth.Code, recCbUnauth.Header().Get("Location"))
+	}
+	recCbAuth := doAuth(http.MethodGet, "/auth/google/callback?state=expired&code=abc", "", nil)
+	if recCbAuth.Code != http.StatusSeeOther || recCbAuth.Header().Get("Location") != "/" {
+		t.Fatalf("expected 303 / on duplicate callback while authenticated, got %d loc=%q", recCbAuth.Code, recCbAuth.Header().Get("Location"))
+	}
 }
 
 // TestPostgresE2E runs full PostgreSQL 16 integration tests against migrated 0001..0016 schemas

@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
+	import { ProfileSettingsPanel } from '@mwap/ui';
 	import {
 		apiFetch,
 		ApiError,
@@ -82,7 +83,7 @@
 	// -------------------------------------------------------------------------
 	// Tab & Core State
 	// -------------------------------------------------------------------------
-	let activeTab = $state<'connections' | 'ai' | 'household'>('connections');
+	let activeTab = $state<'profile' | 'connections' | 'ai' | 'household'>('connections');
 	let loading = $state(true);
 
 	// SimpleFIN & Integrations
@@ -600,6 +601,17 @@
 		}
 	}
 
+	async function handleSignOutCurrent() {
+		try {
+			await apiFetch('/auth/logout', { method: 'POST', skipAuthRedirect: true });
+		} catch {
+			// Ignore logout error and redirect to login
+		} finally {
+			appState.user = null;
+			await goto('/login', { replaceState: true });
+		}
+	}
+
 	async function signOutAllDevices() {
 		signingOutAll = true;
 		try {
@@ -620,8 +632,24 @@
 
 	$effect(() => {
 		const tabParam = $page.url.searchParams.get('tab');
-		if (tabParam === 'connections' || tabParam === 'ai' || tabParam === 'household') {
+		const hash = $page.url.hash;
+		if (
+			tabParam === 'profile' ||
+			tabParam === 'connections' ||
+			tabParam === 'ai' ||
+			tabParam === 'household'
+		) {
 			activeTab = tabParam;
+		} else if (hash === '#profile' || hash === '#account' || hash === '#notifications') {
+			activeTab = 'profile';
+		}
+		if (hash === '#profile' || hash === '#account' || hash === '#notifications') {
+			const targetId = hash.slice(1);
+			void tick().then(() => {
+				if (typeof document !== 'undefined') {
+					document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+				}
+			});
 		}
 	});
 
@@ -641,8 +669,18 @@
 	<button type="button" class="btn btn-sm" onclick={loadSettings}>Refresh</button>
 </div>
 
-<!-- 3-Tab Switcher -->
+<!-- 4-Tab Switcher -->
 <div class="tabs" role="tablist" aria-label="Settings Sections">
+	<button
+		type="button"
+		role="tab"
+		aria-selected={activeTab === 'profile'}
+		class="tab-btn"
+		class:active={activeTab === 'profile'}
+		onclick={() => (activeTab = 'profile')}
+	>
+		Profile &amp; Account
+	</button>
 	<button
 		type="button"
 		role="tab"
@@ -679,7 +717,38 @@
 	<div class="card"><p class="muted" style="margin: 0;">Loading settings…</p></div>
 {/if}
 
-{#if activeTab === 'connections'}
+{#if activeTab === 'profile'}
+	<!-- ===================================================================== -->
+	<!-- TAB 0: PROFILE, AVATAR & ACCOUNT (platform/v0.9.1)                    -->
+	<!-- ===================================================================== -->
+	<ProfileSettingsPanel
+		user={appState.user}
+		enabledFields={appState.profileFields}
+		onUpdated={(updated) => {
+			appState.user = updated;
+			appState.notify('Profile updated');
+		}}
+		onLogout={handleSignOutCurrent}
+		onLogoutAll={signOutAllDevices}
+	/>
+
+	<section id="notifications" class="card stack">
+		<div>
+			<h3 class="card-title">Notifications</h3>
+			<p class="card-subtitle">
+				Bill drift alerts, SimpleFIN sync updates, and AI financial insights appear in your Dashboard and live activity stream.
+			</p>
+		</div>
+		<div class="banner">
+			<div class="stack" style="gap: 3px; font-size: 12.5px;">
+				<strong>Live Household Updates Active</strong>
+				<span class="muted">
+					Signed in as {appState.user?.email} · Real-time SSE updates and in-app insights are enabled automatically for your session.
+				</span>
+			</div>
+		</div>
+	</section>
+{:else if activeTab === 'connections'}
 	<!-- ===================================================================== -->
 	<!-- TAB 1: CONNECTIONS (SIMPLEFIN + DUAL GMAIL)                           -->
 	<!-- ===================================================================== -->

@@ -116,6 +116,9 @@ func spaFileServer(webFS fs.FS) http.Handler {
 			if statErr == nil && !stat.IsDir() {
 				if strings.HasPrefix(clean, "_app/immutable/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else if clean == "sw.js" {
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Service-Worker-Allowed", "/")
 				}
 				fileSrv.ServeHTTP(w, r)
 				return

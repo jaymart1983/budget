@@ -33,6 +33,9 @@
 			appState.turnstileSiteKey = data.turnstile_site_key ?? '';
 			turnstileSiteKey = data.turnstile_enabled ? (data.turnstile_site_key ?? '') : '';
 			appState.ssoEnabled = Boolean(data.sso_enabled);
+			if (data.profile_fields) {
+				appState.profileFields = data.profile_fields;
+			}
 			if (data.authenticated && data.user) {
 				appState.user = data.user;
 				appState.authChecked = true;
@@ -53,6 +56,9 @@
 			if (me.authenticated && me.user) {
 				appState.user = me.user;
 				appState.ssoEnabled = Boolean(me.sso_enabled);
+				if (me.profile_fields) {
+					appState.profileFields = me.profile_fields;
+				}
 				appState.authChecked = true;
 				await goto(nextPath, { replaceState: true });
 				return;

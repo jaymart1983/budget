@@ -10,12 +10,27 @@ export class ApiError extends Error {
 	}
 }
 
+export interface UserProfile {
+	phone?: string;
+	address?: string;
+	about_me?: string;
+	timezone?: string;
+}
+
+export interface ProfileFields {
+	phone: boolean;
+	address: boolean;
+	about_me: boolean;
+	timezone: boolean;
+}
+
 export interface AuthUser {
-	id: string | number;
+	id: string;
 	email: string;
 	display_name: string;
-	avatar_url?: string;
+	avatar_url: string;
 	role: 'admin' | 'member';
+	profile?: UserProfile;
 }
 
 export interface AuthMeResponse {
@@ -26,6 +41,7 @@ export interface AuthMeResponse {
 	turnstile_enabled?: boolean;
 	turnstile_site_key?: string;
 	sso_enabled?: boolean;
+	profile_fields?: ProfileFields;
 	user?: AuthUser | null;
 }
 

@@ -28,7 +28,7 @@ Self-hosted household financial & budget management **PWA + MCP server** for Unr
 | `cmd/budget/main.go` | Single-binary entrypoint wiring `homelab-ops/platform/pkg/*`, embedded PWA (`web/embed.go`), in-process `pkg/jobs` scheduler, and `-healthcheck` probe. |
 | `internal/domain/` | Budget domain logic: accounts/ledger/reimbursements (`accounts_ledger.go`), master/monthly/alternate budgets (`budget.go`), calculators & Federal/ID/UT tax engine (`calculators.go`, `income_taxes.go`), assets/debts/PITI amortization/retirement (`wealth_retirement.go`), SimpleFIN/reconciler/Gmail/Gemini AI intake (`integrations.go`), MCP tools & `ui://` apps (`mcp_tools.go`). |
 | `vendor/` | Vendored Go dependencies (including `homelab-ops/platform`) for offline-safe CI and Docker builds (`-mod=vendor`). |
-| `db/migrations/` | Append-only `dbmate` SQL migrations (`0001`–`0016`) with least-privilege Postgres roles. |
+| `db/migrations/` | Append-only `dbmate` SQL migrations (`0001`–`0017`) with least-privilege Postgres roles. |
 | `web/` | SvelteKit 5 static PWA (`adapter-static`, TypeScript, CSS `@layer` tokens + WCAG 2.1 AA contrast gate, ESLint no-`{@html}` guard). |
 | `ops/` | Unraid `compose.yml`, `compose.local.yml`, `dc.sh`, `deploy.sh`, `backup.sh`, `env/budget.env.example`. |
 | `docs/` | `SETUP.md`, `DRIVE_ACCESS_GUIDE.md`, and `GEMINI-TASKS.md`. |

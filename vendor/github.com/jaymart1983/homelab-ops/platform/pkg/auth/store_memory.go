@@ -48,6 +48,14 @@ func cloneUser(u *User) *User {
 		return nil
 	}
 	cp := *u
+	if len(u.AvatarData) > 0 {
+		cp.AvatarData = make([]byte, len(u.AvatarData))
+		copy(cp.AvatarData, u.AvatarData)
+	}
+	if u.AvatarUpdatedAt != nil {
+		t := *u.AvatarUpdatedAt
+		cp.AvatarUpdatedAt = &t
+	}
 	return &cp
 }
 
@@ -82,6 +90,61 @@ func (m *MemoryStore) GetUserByEmail(_ context.Context, email string) (*User, er
 		}
 	}
 	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) CountUsers(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.users), nil
+}
+
+func (m *MemoryStore) CreateUserWithBootstrapRole(_ context.Context, u *User, forceAdmin bool, defaultRole string) (*User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	email := strings.ToLower(strings.TrimSpace(u.Email))
+	if defaultRole == "" {
+		defaultRole = "member"
+	}
+
+	// Preserve existing user & role if a concurrent login already created this email.
+	for _, existing := range m.users {
+		if strings.ToLower(existing.Email) == email {
+			cp := cloneUser(existing)
+			if u.GoogleSub != "" && cp.GoogleSub == "" {
+				cp.GoogleSub = u.GoogleSub
+			}
+			if u.DisplayName != "" && cp.DisplayName == "" {
+				cp.DisplayName = u.DisplayName
+			}
+			if u.AvatarURL != "" {
+				cp.AvatarURL = u.AvatarURL
+			}
+			if forceAdmin {
+				cp.Role = "admin"
+			} else if strings.TrimSpace(cp.Role) == "" {
+				cp.Role = defaultRole
+			}
+			cp.UpdatedAt = now
+			m.users[cp.ID] = cp
+			return cloneUser(cp), nil
+		}
+	}
+
+	cp := cloneUser(u)
+	cp.Email = email
+	if forceAdmin || len(m.users) == 0 {
+		cp.Role = "admin"
+	} else {
+		cp.Role = defaultRole
+	}
+	if cp.ID == "" {
+		cp.ID = newUUIDLike()
+		cp.CreatedAt = now
+	}
+	cp.UpdatedAt = now
+	m.users[cp.ID] = cp
+	return cloneUser(cp), nil
 }
 
 func (m *MemoryStore) UpsertUser(_ context.Context, u *User) (*User, error) {

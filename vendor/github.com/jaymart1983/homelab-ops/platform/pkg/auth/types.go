@@ -5,6 +5,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -20,17 +21,45 @@ var (
 	ErrSessionNeeded   = errors.New("authentication required")
 )
 
+// UserProfile holds optional toggleable per-app user profile fields stored in auth.users.profile JSONB.
+type UserProfile struct {
+	Phone    string `json:"phone,omitempty"`
+	Address  string `json:"address,omitempty"`
+	AboutMe  string `json:"about_me,omitempty"`
+	Timezone string `json:"timezone,omitempty"`
+}
+
 // User represents an authenticated allowlisted user.
 type User struct {
-	ID          string    `json:"id"`
-	GoogleSub   string    `json:"-"`
-	Email       string    `json:"email"`
-	DisplayName string    `json:"display_name"`
-	AvatarURL   string    `json:"avatar_url"`
-	Role        string    `json:"role"`
-	Active      bool      `json:"active"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID              string      `json:"id"`
+	GoogleSub       string      `json:"-"`
+	Email           string      `json:"email"`
+	DisplayName     string      `json:"display_name"`
+	AvatarURL       string      `json:"avatar_url"`
+	AvatarData      []byte      `json:"-"`
+	AvatarMime      string      `json:"-"`
+	AvatarUpdatedAt *time.Time  `json:"-"`
+	Role            string      `json:"role"`
+	Active          bool        `json:"active"`
+	Profile         UserProfile `json:"profile"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+}
+
+// EffectiveAvatarURL returns the cache-busted custom avatar endpoint URL when custom
+// AvatarData is stored, or falls back to the Google OIDC AvatarURL (or empty string).
+func (u *User) EffectiveAvatarURL() string {
+	if u == nil {
+		return ""
+	}
+	if len(u.AvatarData) > 0 && u.AvatarMime != "" && u.ID != "" {
+		ts := u.UpdatedAt.Unix()
+		if u.AvatarUpdatedAt != nil && !u.AvatarUpdatedAt.IsZero() {
+			ts = u.AvatarUpdatedAt.Unix()
+		}
+		return fmt.Sprintf("/api/users/%s/avatar?v=%d", u.ID, ts)
+	}
+	return u.AvatarURL
 }
 
 // Session represents a persisted hashed browser session.
@@ -59,6 +88,7 @@ type Store interface {
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetUserBySub(ctx context.Context, sub string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
+	CountUsers(ctx context.Context) (int, error)
 	UpsertUser(ctx context.Context, u *User) (*User, error)
 
 	CreateSession(ctx context.Context, s *Session) error
@@ -71,6 +101,12 @@ type Store interface {
 	ConsumeOIDCTransaction(ctx context.Context, stateHash string) (*OIDCTransaction, error)
 
 	RecordAudit(ctx context.Context, eventType string, userID string, clientID string, detail map[string]any) error
+}
+
+// userBootstrapStore is an optional Store capability implemented by MemoryStore and PostgresStore
+// to atomically assign "admin" to the very first user on a fresh deployment and defaultRole thereafter.
+type userBootstrapStore interface {
+	CreateUserWithBootstrapRole(ctx context.Context, u *User, forceAdmin bool, defaultRole string) (*User, error)
 }
 
 type ctxKey struct{}

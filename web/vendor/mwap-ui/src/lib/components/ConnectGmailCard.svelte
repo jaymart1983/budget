@@ -71,7 +71,7 @@
 		<div>
 			<h3>Connect Personal or Work Gmail</h3>
 			<p class="muted">
-				Link a Gmail account (for example <code>example@gmail.com</code>) to send reminders and
+				Link a Gmail account (for example <code>user@example.com</code>) to send reminders and
 				replies directly from your own inbox, or leave disconnected to use the app's built-in email address.
 			</p>
 		</div>

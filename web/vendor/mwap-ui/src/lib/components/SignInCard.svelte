@@ -41,8 +41,25 @@
 		onDevSignedIn
 	}: Props = $props();
 
+	const AUTH_ERROR_MESSAGES: Record<string, string> = {
+		state_expired: 'Your sign-in session expired or was already completed. Please sign in again.',
+		nonce_failed: 'Sign-in verification could not be confirmed. Please try signing in again.',
+		cancelled: 'Google sign-in was cancelled. You can try again below.',
+		denied: 'Access denied: this Google account is not allowlisted for this app.',
+		verify_failed: 'Google authentication could not be verified. Please try signing in again.'
+	};
+
+	function mapAllowlistedAuthError(code: string): string {
+		const norm = code.trim().toLowerCase();
+		return Object.prototype.hasOwnProperty.call(AUTH_ERROR_MESSAGES, norm)
+			? AUTH_ERROR_MESSAGES[norm]
+			: '';
+	}
+
 	let busy = $state(false);
 	let errorMsg = $state('');
+	let rawUrlAuthError = $state('');
+	let urlAuthError = $state('');
 	let fetchedSiteKey = $state('');
 	let turnstileToken = $state('');
 	let turnstileError = $state('');
@@ -50,13 +67,29 @@
 	let turnstileEl: HTMLDivElement | undefined = $state();
 	let widgetId = $state<string | null>(null);
 
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const rawCode = (new URLSearchParams(window.location.search).get('auth_error') || '').trim();
+		rawUrlAuthError = rawCode;
+		urlAuthError = mapAllowlistedAuthError(rawCode);
+	});
+
 	const effectiveSiteKey = $derived(
 		turnstileSiteKey !== undefined ? turnstileSiteKey.trim() : fetchedSiteKey.trim()
 	);
 	const turnstileRequired = $derived(effectiveSiteKey.length > 0);
 	const resolvedNextPath = $derived(resolveSignInNextPath(nextPath));
 	const startHref = $derived(buildGoogleStartHref(resolvedNextPath));
-	const activeError = $derived(errorMsg || turnstileError || error);
+	const propError = $derived.by(() => {
+		const trimmed = error.trim();
+		if (!trimmed) return '';
+		const mapped = mapAllowlistedAuthError(trimmed);
+		if (mapped) return mapped;
+		// Never reflect untrusted raw ?auth_error= query text forwarded by a host layout.
+		if (rawUrlAuthError && trimmed === rawUrlAuthError) return '';
+		return trimmed;
+	});
+	const activeError = $derived(errorMsg || turnstileError || urlAuthError || propError);
 
 	function getTurnstile(): TurnstileAPI | undefined {
 		if (typeof window === 'undefined') return undefined;

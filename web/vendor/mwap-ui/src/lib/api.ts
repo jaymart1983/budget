@@ -132,6 +132,9 @@ export function resolveSignInNextPath(nextPath?: string): string {
 				if (inner.startsWith('/') && !inner.startsWith('//')) {
 					return inner;
 				}
+				if (u.searchParams.has('auth_error')) {
+					return '/';
+				}
 			}
 		} catch {
 			// ignore malformed path

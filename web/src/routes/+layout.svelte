@@ -105,8 +105,21 @@
 		}
 
 		if (!appState.user && !window.location.pathname.startsWith('/login')) {
-			const next = encodeURIComponent(window.location.pathname + window.location.search);
-			await goto(`/login?next=${next}`, { replaceState: true });
+			const curParams = new URLSearchParams(window.location.search);
+			const authError = (curParams.get('auth_error') ?? '').trim();
+			const loginParams = new URLSearchParams();
+			if (authError) {
+				loginParams.set('auth_error', authError);
+				curParams.delete('auth_error');
+			}
+			const remainingSearch = curParams.toString();
+			const nextTarget =
+				window.location.pathname + (remainingSearch ? `?${remainingSearch}` : '');
+			if (nextTarget && nextTarget !== '/') {
+				loginParams.set('next', nextTarget);
+			}
+			const qs = loginParams.toString();
+			await goto(qs ? `/login?${qs}` : '/login', { replaceState: true });
 			return;
 		}
 

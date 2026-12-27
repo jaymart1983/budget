@@ -53,6 +53,8 @@ type Config struct {
 	GoogleClientSecret  string
 	AllowedEmails       map[string]struct{}
 	AdminEmails         map[string]struct{}
+	AllowPublicSignup   bool
+	PasswordAuthEnabled bool
 	DefaultUserRole     string
 	SessionDays         int
 	DevLogin            bool
@@ -207,6 +209,8 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		GoogleClientSecret:         get("GOOGLE_CLIENT_SECRET", ""),
 		AllowedEmails:              parseEmailSet(get("AUTH_ALLOWED_EMAILS", "")),
 		AdminEmails:                parseEmailSet(get("AUTH_ADMIN_EMAILS", "")),
+		AllowPublicSignup:          parseBool(get("AUTH_ALLOW_PUBLIC_SIGNUP", "")),
+		PasswordAuthEnabled:        parseBool(get("AUTH_PASSWORD_ENABLED", "")),
 		DefaultUserRole:            strings.ToLower(get("AUTH_DEFAULT_ROLE", "member")),
 		SessionDays:                sessionDays,
 		DevLogin:                   devLogin,
@@ -339,8 +343,18 @@ func (c *Config) Validate() error {
 		if c.GoogleClientSecret == "" {
 			return errors.New("GOOGLE_CLIENT_SECRET is required in production")
 		}
-		if len(c.AllowedEmails) == 0 {
+		if c.AllowPublicSignup {
+			if c.TurnstileSiteKey == "" || c.TurnstileSecretKey == "" {
+				return errors.New("AUTH_ALLOW_PUBLIC_SIGNUP=true requires both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY in production")
+			}
+			if len(c.AllowedEmails) == 0 && len(c.AdminEmails) == 0 {
+				return errors.New("AUTH_ALLOW_PUBLIC_SIGNUP=true requires AUTH_ADMIN_EMAILS (or AUTH_ALLOWED_EMAILS) to contain at least one email in production")
+			}
+		} else if len(c.AllowedEmails) == 0 {
 			return errors.New("AUTH_ALLOWED_EMAILS must contain at least one email in production")
+		}
+		if c.PasswordAuthEnabled && (c.TurnstileSiteKey == "" || c.TurnstileSecretKey == "") {
+			return errors.New("AUTH_PASSWORD_ENABLED=true requires both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY in production")
 		}
 	}
 

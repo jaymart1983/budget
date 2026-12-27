@@ -93,6 +93,8 @@ export interface AuthConfigResponse {
 	turnstile_enabled: boolean;
 	turnstile_site_key: string;
 	sso_enabled: boolean;
+	public_signup_enabled?: boolean;
+	password_auth_enabled?: boolean;
 }
 
 export interface MeResponse {
@@ -103,6 +105,8 @@ export interface MeResponse {
 	turnstile_enabled?: boolean;
 	turnstile_site_key?: string;
 	sso_enabled?: boolean;
+	public_signup_enabled?: boolean;
+	password_auth_enabled?: boolean;
 	sso_apps?: SSOApp[];
 	sso_targets?: string[];
 	profile_fields?: ProfileFields;
@@ -132,7 +136,7 @@ export function resolveSignInNextPath(nextPath?: string): string {
 				if (inner.startsWith('/') && !inner.startsWith('//')) {
 					return inner;
 				}
-				if (u.searchParams.has('auth_error')) {
+				if (u.searchParams.has('auth_error') || u.searchParams.has('auth_action')) {
 					return '/';
 				}
 			}

@@ -176,6 +176,9 @@
 
 @layer components {
   .mwap-card {
+    box-sizing: border-box;
+    min-width: 0;
+    max-width: 100%;
     background: var(--surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--r-lg);
@@ -222,7 +225,10 @@
   }
 
   .mwap-input {
+    box-sizing: border-box;
     width: 100%;
+    min-width: 0;
+    max-width: 100%;
     min-height: var(--touch);
     padding-inline: var(--sp-3);
     padding-block: var(--sp-2);

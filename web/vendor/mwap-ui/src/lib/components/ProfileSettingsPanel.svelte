@@ -8,6 +8,11 @@
 		type ProfileResponse,
 		type SessionUser
 	} from '../api.js';
+	import {
+		COMMON_US_TIMEZONES,
+		getSupportedTimezones,
+		inferTimezoneFromAddress
+	} from '../timezone.js';
 	import AvatarCropModal from './AvatarCropModal.svelte';
 
 	interface Props {
@@ -20,20 +25,7 @@
 		onLogoutAll?: () => void | Promise<void>;
 	}
 
-	const COMMON_TIMEZONES = [
-		'America/New_York',
-		'America/Chicago',
-		'America/Denver',
-		'America/Los_Angeles',
-		'America/Phoenix',
-		'America/Anchorage',
-		'Pacific/Honolulu',
-		'UTC',
-		'Europe/London',
-		'Europe/Berlin',
-		'Asia/Tokyo',
-		'Australia/Sydney'
-	];
+	const COMMON_US_SET = new Set(COMMON_US_TIMEZONES.map((z) => z.value));
 
 	let {
 		user = null,
@@ -58,6 +50,8 @@
 	let address = $state('');
 	let aboutMe = $state('');
 	let timezone = $state('');
+	let timezoneManuallySet = $state(false);
+	let timezoneHint = $state('');
 
 	let saving = $state(false);
 	let removingAvatar = $state(false);
@@ -71,6 +65,13 @@
 	let cropOpen = $state(false);
 	let cropInitialTab = $state<'upload' | 'icon'>('upload');
 	let selectedFile = $state<File | null>(null);
+
+	const allOtherTimezones = $derived.by(() =>
+		getSupportedTimezones().filter((z) => !COMMON_US_SET.has(z))
+	);
+	const hasUnlistedTimezone = $derived(
+		Boolean(timezone) && !COMMON_US_SET.has(timezone) && !allOtherTimezones.includes(timezone)
+	);
 
 	const activeUser = $derived(currentUser ?? user ?? me?.user ?? null);
 
@@ -92,6 +93,15 @@
 		address = u.profile?.address || '';
 		aboutMe = u.profile?.about_me || '';
 		timezone = u.profile?.timezone || '';
+		timezoneManuallySet = Boolean(u.profile?.timezone);
+		timezoneHint = '';
+		if (!timezone && address) {
+			const inferred = inferTimezoneFromAddress(address);
+			if (inferred) {
+				timezone = inferred;
+				timezoneHint = 'Auto-detected from address';
+			}
+		}
 	}
 
 	function userInitials(u: SessionUser): string {
@@ -135,6 +145,45 @@
 			cancelled = true;
 		};
 	});
+
+	function handleAddressInput() {
+		if (!activeFields.timezone) return;
+		if (timezoneManuallySet && timezone) return;
+		const inferred = inferTimezoneFromAddress(address);
+		if (inferred && inferred !== timezone) {
+			timezone = inferred;
+			timezoneHint = 'Auto-detected from address';
+		}
+	}
+
+	function handleManualTimezoneChange() {
+		timezoneManuallySet = Boolean(timezone);
+		timezoneHint = '';
+	}
+
+	function detectTimezoneFromAddress() {
+		const inferred = inferTimezoneFromAddress(address);
+		if (inferred) {
+			timezone = inferred;
+			timezoneManuallySet = false;
+			timezoneHint = 'Auto-detected from address';
+		} else {
+			timezoneHint = 'Could not match a US ZIP or state in your address.';
+		}
+	}
+
+	function detectBrowserTimezone() {
+		try {
+			const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+			if (tz) {
+				timezone = tz;
+				timezoneManuallySet = true;
+				timezoneHint = 'Using device timezone';
+			}
+		} catch {
+			// Ignore if Intl API is unavailable.
+		}
+	}
 
 	function handleFileChange(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -230,15 +279,6 @@
 		}
 	}
 
-	function detectBrowserTimezone() {
-		try {
-			const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-			if (tz) timezone = tz;
-		} catch {
-			// Ignore if Intl API is unavailable.
-		}
-	}
-
 	async function handleLogout() {
 		if (loggingOut) return;
 		loggingOut = true;
@@ -275,8 +315,8 @@
 	}
 </script>
 
-<div class="profile-settings-stack">
-	<section id="profile" class="mwap-card" aria-labelledby="mwap-profile-heading">
+<div class="profile-settings-stack profile-panel">
+	<section id="profile" class="mwap-card profile-card" aria-labelledby="mwap-profile-heading">
 		<h2 id="mwap-profile-heading" class="section-title">Profile</h2>
 
 		{#if statusMsg}
@@ -314,14 +354,14 @@
 				/>
 				<button
 					type="button"
-					class="mwap-btn"
+					class="mwap-btn action-btn"
 					onclick={() => fileInputEl?.click()}
 				>
 					Change Photo
 				</button>
 				<button
 					type="button"
-					class="mwap-btn"
+					class="mwap-btn action-btn"
 					onclick={openIconPicker}
 				>
 					Pick an Icon
@@ -329,7 +369,7 @@
 				{#if hasCustomAvatar}
 					<button
 						type="button"
-						class="mwap-btn"
+						class="mwap-btn action-btn"
 						disabled={removingAvatar}
 						onclick={handleRemoveAvatar}
 					>
@@ -387,6 +427,7 @@
 						rows="2"
 						maxlength="300"
 						bind:value={address}
+						oninput={handleAddressInput}
 						autocomplete="street-address"
 					></textarea>
 				</div>
@@ -408,25 +449,51 @@
 			{#if activeFields.timezone}
 				<div class="field">
 					<label for="mwap-profile-tz">Timezone</label>
-					<div class="tz-row">
-						<input
+					<div class="timezone-row">
+						<select
 							id="mwap-profile-tz"
-							type="text"
-							class="mwap-input"
-							maxlength="64"
-							list="mwap-timezone-list"
-							placeholder="America/New_York"
+							class="mwap-input tz-select"
 							bind:value={timezone}
-						/>
-						<button type="button" class="mwap-btn" onclick={detectBrowserTimezone}>
-							Use browser
-						</button>
+							onchange={handleManualTimezoneChange}
+						>
+							<option value="">Select timezone…</option>
+							{#if hasUnlistedTimezone}
+								<option value={timezone}>{timezone}</option>
+							{/if}
+							<optgroup label="US &amp; North America">
+								{#each COMMON_US_TIMEZONES as tz (tz.value)}
+									<option value={tz.value}>{tz.label}</option>
+								{/each}
+							</optgroup>
+							<optgroup label="All Timezones (IANA)">
+								{#each allOtherTimezones as tz (tz)}
+									<option value={tz}>{tz}</option>
+								{/each}
+							</optgroup>
+						</select>
+						<div class="tz-actions">
+							{#if activeFields.address}
+								<button
+									type="button"
+									class="mwap-btn action-btn"
+									disabled={!address.trim()}
+									onclick={detectTimezoneFromAddress}
+								>
+									Detect from address
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="mwap-btn action-btn"
+								onclick={detectBrowserTimezone}
+							>
+								Use device timezone
+							</button>
+						</div>
 					</div>
-					<datalist id="mwap-timezone-list">
-						{#each COMMON_TIMEZONES as tz (tz)}
-							<option value={tz}></option>
-						{/each}
-					</datalist>
+					{#if timezoneHint}
+						<p class="tz-hint" role="status">{timezoneHint}</p>
+					{/if}
 				</div>
 			{/if}
 
@@ -438,21 +505,22 @@
 		</form>
 	</section>
 
-	<section id="account" class="mwap-card" aria-labelledby="mwap-account-heading">
+	<section id="account" class="mwap-card profile-card" aria-labelledby="mwap-account-heading">
 		<h2 id="mwap-account-heading" class="section-title">Account &amp; Sessions</h2>
 		<p class="account-summary">
-			Signed in as <strong>{activeUser?.email || 'current user'}</strong>
+			<span>Signed in as</span>
+			<strong class="account-email">{activeUser?.email || 'current user'}</strong>
 			{#if activeUser?.role}
 				<span class="mwap-pill">{activeUser.role}</span>
 			{/if}
 		</p>
 		<div class="account-actions">
-			<button type="button" class="mwap-btn" disabled={loggingOut} onclick={handleLogout}>
+			<button type="button" class="mwap-btn action-btn" disabled={loggingOut} onclick={handleLogout}>
 				{loggingOut ? 'Logging out…' : 'Logout'}
 			</button>
 			<button
 				type="button"
-				class="mwap-btn mwap-btn-danger"
+				class="mwap-btn mwap-btn-danger action-btn"
 				disabled={loggingOutAll}
 				onclick={handleLogoutAll}
 			>
@@ -473,9 +541,21 @@
 />
 
 <style>
-	.profile-settings-stack {
+	.profile-settings-stack,
+	.profile-panel {
+		box-sizing: border-box;
 		display: grid;
 		gap: var(--sp-4);
+		min-width: 0;
+		max-width: 100%;
+		width: 100%;
+	}
+	.profile-card {
+		box-sizing: border-box;
+		min-width: 0;
+		max-width: 100%;
+		width: 100%;
+		overflow-x: clip;
 	}
 	.section-title {
 		margin-block-start: 0;
@@ -483,11 +563,14 @@
 		font-size: var(--text-lg);
 	}
 	.feedback {
+		box-sizing: border-box;
+		max-width: 100%;
 		padding: var(--sp-3);
 		border-radius: var(--r-md);
 		font-size: var(--text-sm);
 		font-weight: 600;
 		margin-bottom: var(--sp-4);
+		overflow-wrap: anywhere;
 	}
 	.feedback.ok {
 		background: var(--ok-bg);
@@ -500,11 +583,14 @@
 		border: 1px solid var(--danger);
 	}
 	.avatar-row {
+		box-sizing: border-box;
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: var(--sp-4);
+		gap: var(--sp-3);
 		margin-bottom: var(--sp-4);
+		min-width: 0;
+		max-width: 100%;
 	}
 	.avatar-preview {
 		width: 72px;
@@ -524,9 +610,19 @@
 		font-weight: 700;
 	}
 	.avatar-actions {
+		box-sizing: border-box;
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--sp-2);
+		flex: 1 1 180px;
+		min-width: 0;
+		max-width: 100%;
+	}
+	.action-btn {
+		box-sizing: border-box;
+		max-width: 100%;
+		padding-inline: var(--sp-3);
+		font-size: var(--text-sm);
 	}
 	.sr-input {
 		position: absolute;
@@ -540,12 +636,18 @@
 		border: 0;
 	}
 	.profile-form {
+		box-sizing: border-box;
 		display: grid;
 		gap: var(--sp-3);
+		min-width: 0;
+		max-width: 100%;
 	}
 	.field {
+		box-sizing: border-box;
 		display: grid;
 		gap: var(--sp-1);
+		min-width: 0;
+		max-width: 100%;
 	}
 	.field label {
 		font-size: var(--text-sm);
@@ -556,16 +658,38 @@
 		background: var(--surface-subtle);
 		color: var(--text-muted);
 	}
-	.tz-row {
+	.timezone-row {
+		box-sizing: border-box;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--sp-2);
+		min-width: 0;
+		max-width: 100%;
+	}
+	.tz-select {
+		box-sizing: border-box;
+		flex: 1 1 220px;
+		min-width: 0;
+		max-width: 100%;
+		text-overflow: ellipsis;
+	}
+	.tz-actions {
+		box-sizing: border-box;
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--sp-2);
+		min-width: 0;
+		max-width: 100%;
 	}
-	.tz-row .mwap-input {
-		flex: 1 1 200px;
+	.tz-hint {
+		margin: 0;
+		font-size: var(--text-xs);
+		color: var(--text-muted);
 	}
 	.form-actions {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: flex-start;
 		padding-top: var(--sp-2);
 	}
@@ -577,13 +701,20 @@
 		gap: var(--sp-2);
 		font-size: var(--text-sm);
 		color: var(--text-muted);
+		min-width: 0;
+		max-width: 100%;
 	}
-	.account-summary strong {
+	.account-email {
 		color: var(--text);
+		overflow-wrap: anywhere;
+		min-width: 0;
 	}
 	.account-actions {
+		box-sizing: border-box;
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--sp-2);
+		min-width: 0;
+		max-width: 100%;
 	}
 </style>

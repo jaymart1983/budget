@@ -15,6 +15,7 @@ var (
 	ErrUserInactive    = errors.New("user account is inactive")
 	ErrInvalidToken    = errors.New("invalid or expired token")
 	ErrTokenReplayed   = errors.New("token already consumed")
+	ErrTokenLocked     = errors.New("verification code locked after too many attempts")
 	ErrUntrustedIssuer = errors.New("untrusted sso issuer")
 	ErrTurnstileFailed = errors.New("turnstile verification failed")
 	ErrRateLimited     = errors.New("rate limit exceeded")
@@ -39,6 +40,8 @@ type User struct {
 	AvatarData      []byte      `json:"-"`
 	AvatarMime      string      `json:"-"`
 	AvatarUpdatedAt *time.Time  `json:"-"`
+	PasswordHash    string      `json:"-"`
+	EmailVerifiedAt *time.Time  `json:"email_verified_at,omitempty"`
 	Role            string      `json:"role"`
 	Active          bool        `json:"active"`
 	Profile         UserProfile `json:"profile"`
@@ -83,6 +86,20 @@ type OIDCTransaction struct {
 	ExpiresAt    time.Time
 }
 
+// EmailVerificationToken stores a single-use hashed verification link token and 6-digit code
+// for opt-in email/password registration ("register") or password reset ("reset").
+type EmailVerificationToken struct {
+	TokenHash   string
+	CodeHash    string
+	Email       string
+	DisplayName string
+	Purpose     string
+	ExpiresAt   time.Time
+	ConsumedAt  *time.Time
+	Attempts    int
+	CreatedAt   time.Time
+}
+
 // Store abstracts user, session, OIDC transaction, and audit persistence.
 type Store interface {
 	GetUserByID(ctx context.Context, id string) (*User, error)
@@ -107,6 +124,14 @@ type Store interface {
 // to atomically assign "admin" to the very first user on a fresh deployment and defaultRole thereafter.
 type userBootstrapStore interface {
 	CreateUserWithBootstrapRole(ctx context.Context, u *User, forceAdmin bool, defaultRole string) (*User, error)
+}
+
+// passwordAuthStore is an optional Store capability implemented by MemoryStore and PostgresStore
+// for storing and atomically consuming email verification tokens and 6-digit codes.
+type passwordAuthStore interface {
+	PutEmailVerificationToken(ctx context.Context, tok *EmailVerificationToken) error
+	ConsumeEmailVerificationByToken(ctx context.Context, tokenHash, purpose string, maxAttempts int) (*EmailVerificationToken, error)
+	ConsumeEmailVerificationByCode(ctx context.Context, email, codeHash, purpose string, maxAttempts int) (*EmailVerificationToken, error)
 }
 
 type ctxKey struct{}

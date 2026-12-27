@@ -12,10 +12,11 @@ import (
 // MemoryStore is an in-memory Store implementation for unit tests and local dev without Postgres.
 type MemoryStore struct {
 	mu       sync.RWMutex
-	users    map[string]*User
-	sessions map[string]*Session
-	txs      map[string]*OIDCTransaction
-	Audits   []AuditEntry
+	users      map[string]*User
+	sessions   map[string]*Session
+	txs        map[string]*OIDCTransaction
+	verifToks  map[string]*EmailVerificationToken
+	Audits     []AuditEntry
 }
 
 // AuditEntry captures an audit event in MemoryStore.
@@ -30,9 +31,10 @@ type AuditEntry struct {
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		users:    make(map[string]*User),
-		sessions: make(map[string]*Session),
-		txs:      make(map[string]*OIDCTransaction),
+		users:     make(map[string]*User),
+		sessions:  make(map[string]*Session),
+		txs:       make(map[string]*OIDCTransaction),
+		verifToks: make(map[string]*EmailVerificationToken),
 	}
 }
 
@@ -55,6 +57,10 @@ func cloneUser(u *User) *User {
 	if u.AvatarUpdatedAt != nil {
 		t := *u.AvatarUpdatedAt
 		cp.AvatarUpdatedAt = &t
+	}
+	if u.EmailVerifiedAt != nil {
+		t := *u.EmailVerifiedAt
+		cp.EmailVerifiedAt = &t
 	}
 	return &cp
 }
@@ -262,4 +268,86 @@ func (m *MemoryStore) RecordAudit(_ context.Context, eventType, userID, clientID
 		At:        time.Now().UTC(),
 	})
 	return nil
+}
+
+func cloneVerifToken(tok *EmailVerificationToken) *EmailVerificationToken {
+	if tok == nil {
+		return nil
+	}
+	cp := *tok
+	if tok.ConsumedAt != nil {
+		t := *tok.ConsumedAt
+		cp.ConsumedAt = &t
+	}
+	return &cp
+}
+
+func (m *MemoryStore) PutEmailVerificationToken(_ context.Context, tok *EmailVerificationToken) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.verifToks == nil {
+		m.verifToks = make(map[string]*EmailVerificationToken)
+	}
+	now := time.Now().UTC()
+	cp := cloneVerifToken(tok)
+	cp.Email = strings.ToLower(strings.TrimSpace(cp.Email))
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = now
+	}
+	m.verifToks[cp.TokenHash] = cp
+	return nil
+}
+
+func (m *MemoryStore) ConsumeEmailVerificationByToken(_ context.Context, tokenHash, purpose string, maxAttempts int) (*EmailVerificationToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tok, ok := m.verifToks[tokenHash]
+	if !ok || tok.Purpose != purpose {
+		return nil, ErrInvalidToken
+	}
+	now := time.Now().UTC()
+	if tok.ConsumedAt != nil || now.After(tok.ExpiresAt) {
+		return nil, ErrInvalidToken
+	}
+	if maxAttempts > 0 && tok.Attempts >= maxAttempts {
+		return nil, ErrTokenLocked
+	}
+	tok.ConsumedAt = &now
+	return cloneVerifToken(tok), nil
+}
+
+func (m *MemoryStore) ConsumeEmailVerificationByCode(_ context.Context, email, codeHash, purpose string, maxAttempts int) (*EmailVerificationToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	targetEmail := strings.ToLower(strings.TrimSpace(email))
+	now := time.Now().UTC()
+
+	// Find the most recently created unconsumed, unexpired token for (email, purpose).
+	var latest *EmailVerificationToken
+	for _, tok := range m.verifToks {
+		if tok.Purpose != purpose || strings.ToLower(tok.Email) != targetEmail {
+			continue
+		}
+		if tok.ConsumedAt != nil || now.After(tok.ExpiresAt) {
+			continue
+		}
+		if latest == nil || tok.CreatedAt.After(latest.CreatedAt) {
+			latest = tok
+		}
+	}
+	if latest == nil {
+		return nil, ErrInvalidToken
+	}
+	if maxAttempts > 0 && latest.Attempts >= maxAttempts {
+		return nil, ErrTokenLocked
+	}
+	if latest.CodeHash != codeHash {
+		latest.Attempts++
+		if maxAttempts > 0 && latest.Attempts >= maxAttempts {
+			return nil, ErrTokenLocked
+		}
+		return nil, ErrInvalidToken
+	}
+	latest.ConsumedAt = &now
+	return cloneVerifToken(latest), nil
 }

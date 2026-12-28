@@ -20,6 +20,7 @@
 	}: Props = $props();
 
 	let deferredPrompt = $state<BeforeInstallPromptEvent | null>(null);
+	let isMobileViewport = $state(false);
 	let iosSafariEligible = $state(false);
 	let iosStepsOpen = $state(false);
 	let dismissed = $state(false);
@@ -100,9 +101,17 @@
 			return;
 		}
 
+		const mq = window.matchMedia?.('(max-width: 768px)');
+		isMobileViewport = mq?.matches === true;
+		const onMediaChange = (event: MediaQueryListEvent) => {
+			isMobileViewport = event.matches;
+		};
+		mq?.addEventListener?.('change', onMediaChange);
+
 		iosSafariEligible = isIosSafari();
 
 		const onBeforeInstall = (event: Event) => {
+			if (!mq?.matches) return;
 			event.preventDefault();
 			deferredPrompt = event as BeforeInstallPromptEvent;
 		};
@@ -114,17 +123,18 @@
 		window.addEventListener('beforeinstallprompt', onBeforeInstall);
 		window.addEventListener('appinstalled', onInstalled);
 		return () => {
+			mq?.removeEventListener?.('change', onMediaChange);
 			window.removeEventListener('beforeinstallprompt', onBeforeInstall);
 			window.removeEventListener('appinstalled', onInstalled);
 		};
 	});
 
-	const showAndroidBanner = $derived(!installed && !dismissed && Boolean(deferredPrompt));
-	const showIosBanner = $derived(!installed && !dismissed && !deferredPrompt && iosSafariEligible);
+	const showAndroidBanner = $derived(isMobileViewport && !installed && !dismissed && Boolean(deferredPrompt));
+	const showIosBanner = $derived(isMobileViewport && !installed && !dismissed && !deferredPrompt && iosSafariEligible);
 </script>
 
 {#if showAndroidBanner}
-	<aside class="pwa-banner" aria-label={`Install ${appName}`}>
+	<aside class="pwa-banner" data-pwa-install-banner aria-label={`Install ${appName}`}>
 		<div class="pwa-row">
 			{#if logoSrc}
 				<img src={logoSrc} alt="" width="40" height="40" class="pwa-icon" />
@@ -154,7 +164,7 @@
 		</div>
 	</aside>
 {:else if showIosBanner}
-	<aside class="pwa-banner" aria-label={`Install ${appName} on iOS`}>
+	<aside class="pwa-banner" data-pwa-install-banner aria-label={`Install ${appName} on iOS`}>
 		<div class="pwa-row">
 			{#if logoSrc}
 				<img src={logoSrc} alt="" width="40" height="40" class="pwa-icon" />
@@ -269,5 +279,11 @@
 		border-radius: var(--r-sm);
 		background: var(--accent-soft);
 		color: var(--accent);
+	}
+	@media (min-width: 769px) {
+		.pwa-banner,
+		[data-pwa-install-banner] {
+			display: none !important;
+		}
 	}
 </style>

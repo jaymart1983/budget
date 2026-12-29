@@ -1089,11 +1089,27 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("expected ai_statement balance snapshot, got %+v", snap)
 	}
 
-	// Verify budget_readonly can read new fin.asset_account_links table under 5-role grants.
+	// Verify budget_readonly can read new fin.asset_account_links table under 5-role grants,
+	// and has ZERO privileges on 0019 passkey/OTP/TOTP auth tables.
 	if roDSN != dsn {
 		if _, err := db.QueryReadOnly(ctx, roPool, "SELECT count(*) FROM fin.asset_account_links", 10, 0); err != nil {
 			t.Fatalf("expected budget_readonly to read fin.asset_account_links, got err: %v", err)
 		}
+		for _, tbl := range []string{"auth.webauthn_credentials", "auth.webauthn_challenges", "auth.otp_challenges", "auth.totp_factors", "auth.totp_recovery_codes"} {
+			if _, err := db.QueryReadOnly(ctx, roPool, "SELECT * FROM "+tbl, 5, 0); err == nil {
+				t.Fatalf("SECURITY VIOLATION: budget_readonly was able to read %s", tbl)
+			}
+		}
+	}
+
+	// 7. Verify platform/v0.11.0 passkey/OTP/TOTP config & /api/me/security endpoints.
+	recAuthCfg := doReq(http.MethodGet, "/auth/config", "")
+	if recAuthCfg.Code != http.StatusOK || !strings.Contains(recAuthCfg.Body.String(), `"passkey_enabled"`) || !strings.Contains(recAuthCfg.Body.String(), `"totp_enabled"`) {
+		t.Fatalf("GET /auth/config missing v0.11.0 flags: %d %s", recAuthCfg.Code, recAuthCfg.Body.String())
+	}
+	recSec := doReq(http.MethodGet, "/api/me/security", "")
+	if recSec.Code != http.StatusOK || !strings.Contains(recSec.Body.String(), `"passkeys"`) {
+		t.Fatalf("GET /api/me/security failed: %d %s", recSec.Code, recSec.Body.String())
 	}
 }
 

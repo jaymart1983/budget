@@ -10,25 +10,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
 )
 
+// SMSSender delivers transactional SMS verification codes for opt-in SMS OTP auth.
+type SMSSender func(ctx context.Context, to, body string) error
+
 // Service orchestrates Google OIDC sign-in, allowlist + sub pinning, browser sessions,
-// cross-app Ed25519 SSO handoff, Cloudflare Turnstile verification, and auth rate limiting.
+// cross-app Ed25519 SSO handoff, discoverable WebAuthn passkeys, Cloudflare Turnstile
+// verification, and auth rate limiting.
 type Service struct {
-	cfg              *config.Config
-	store            Store
-	verifier         OIDCVerifier
-	authEndpoint     string
-	ssoSigner        *SSOSigner
-	ssoVerifier      *SSOVerifier
-	disableJWKSRoute bool
+	cfg                  *config.Config
+	store                Store
+	verifier             OIDCVerifier
+	authEndpoint         string
+	ssoSigner            *SSOSigner
+	ssoVerifier          *SSOVerifier
+	disableJWKSRoute     bool
 	turnstile            TurnstileVerifier
 	startLimiter         *security.IPRateLimiter
 	passwordIPLimiter    *security.IPRateLimiter
 	passwordEmailLimiter *security.IPRateLimiter
+	smsIPLimiter         *security.IPRateLimiter
+	smsTargetLimiter     *security.IPRateLimiter
 	emailSender          EmailSender
+	smsSender            SMSSender
+	webauthn             *webauthn.WebAuthn
 	bootstrapMu          sync.Mutex
 }
 
@@ -58,8 +67,44 @@ func NewService(cfg *config.Config, store Store, verifier OIDCVerifier) *Service
 		svc.startLimiter = security.NewIPRateLimiter(cfg.AuthStartRateLimit, time.Minute)
 		svc.passwordIPLimiter = security.NewIPRateLimiter(cfg.AuthStartRateLimit, time.Minute)
 		svc.passwordEmailLimiter = security.NewIPRateLimiter(10, time.Minute)
+		smsIPLimit := cfg.AuthStartRateLimit
+		if smsIPLimit > 10 {
+			smsIPLimit = 10
+		}
+		svc.smsIPLimiter = security.NewIPRateLimiter(smsIPLimit, time.Minute)
+		svc.smsTargetLimiter = security.NewIPRateLimiter(5, time.Minute)
+	}
+	if cfg.PasskeyEnabled && cfg.PublicOriginURL != nil && cfg.PublicOrigin != "" {
+		if wa, err := newWebAuthnRP(cfg); err == nil {
+			svc.webauthn = wa
+		}
 	}
 	return svc
+}
+
+// SetSMSSender configures the transactional SMS sender used for opt-in SMS OTP authentication.
+func (s *Service) SetSMSSender(fn SMSSender) {
+	s.smsSender = fn
+}
+
+// PasskeyEnabled reports whether discoverable WebAuthn passkey authentication is active.
+func (s *Service) PasskeyEnabled() bool {
+	return s.cfg.PasskeyEnabled && s.webauthn != nil
+}
+
+// EmailOTPEnabled reports whether passwordless email OTP authentication is active.
+func (s *Service) EmailOTPEnabled() bool {
+	return s.cfg.EmailOTPEnabled && s.emailSender != nil
+}
+
+// SMSOTPEnabled reports whether passwordless SMS OTP authentication is active.
+func (s *Service) SMSOTPEnabled() bool {
+	return s.cfg.SMSOTPEnabled && s.smsSender != nil
+}
+
+// TOTPEnabled reports whether optional RFC 6238 TOTP authenticator app MFA is enabled.
+func (s *Service) TOTPEnabled() bool {
+	return s.cfg.TOTPEnabled
 }
 
 // SSOSigner returns the active Ed25519 SSO handoff signer (or nil if outbound SSO is not enabled).
@@ -110,6 +155,14 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/password/login", s.HandlePasswordLogin)
 	mux.HandleFunc("POST /auth/password/forgot", s.HandlePasswordForgot)
 	mux.HandleFunc("POST /auth/password/reset", s.HandlePasswordReset)
+	mux.HandleFunc("POST /auth/passkey/login/begin", s.HandlePasskeyLoginBegin)
+	mux.HandleFunc("POST /auth/passkey/login/finish", s.HandlePasskeyLoginFinish)
+	mux.HandleFunc("POST /auth/otp/email/start", s.HandleEmailOTPStart)
+	mux.HandleFunc("GET /auth/otp/email/verify", s.HandleEmailOTPVerify)
+	mux.HandleFunc("POST /auth/otp/email/verify", s.HandleEmailOTPVerify)
+	mux.HandleFunc("POST /auth/otp/sms/start", s.HandleSMSOTPStart)
+	mux.HandleFunc("POST /auth/otp/sms/verify", s.HandleSMSOTPVerify)
+	mux.HandleFunc("POST /auth/totp/login", s.HandleTOTPLogin)
 	mux.HandleFunc("POST /auth/logout", s.HandleLogout)
 	mux.HandleFunc("POST /auth/logout-all", s.RequireAuth(http.HandlerFunc(s.HandleLogoutAll)).ServeHTTP)
 	mux.HandleFunc("GET /api/me", s.HandleMe)
@@ -117,6 +170,15 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/me/profile", s.RequireAuth(http.HandlerFunc(s.HandlePatchProfile)).ServeHTTP)
 	mux.HandleFunc("POST /api/me/avatar", s.RequireAuth(http.HandlerFunc(s.HandleUploadAvatar)).ServeHTTP)
 	mux.HandleFunc("DELETE /api/me/avatar", s.RequireAuth(http.HandlerFunc(s.HandleDeleteAvatar)).ServeHTTP)
+	mux.HandleFunc("GET /api/me/passkeys", s.RequireAuth(http.HandlerFunc(s.HandleListPasskeys)).ServeHTTP)
+	mux.HandleFunc("POST /api/me/passkeys/begin", s.RequireAuth(http.HandlerFunc(s.HandlePasskeyRegisterBegin)).ServeHTTP)
+	mux.HandleFunc("POST /api/me/passkeys/finish", s.RequireAuth(http.HandlerFunc(s.HandlePasskeyRegisterFinish)).ServeHTTP)
+	mux.HandleFunc("DELETE /api/me/passkeys/{id}", s.RequireAuth(http.HandlerFunc(s.HandleDeletePasskey)).ServeHTTP)
+	mux.HandleFunc("POST /api/me/totp/begin", s.RequireAuth(http.HandlerFunc(s.HandleTOTPBegin)).ServeHTTP)
+	mux.HandleFunc("POST /api/me/totp/confirm", s.RequireAuth(http.HandlerFunc(s.HandleTOTPConfirm)).ServeHTTP)
+	mux.HandleFunc("DELETE /api/me/totp", s.RequireAuth(http.HandlerFunc(s.HandleTOTPDisable)).ServeHTTP)
+	mux.HandleFunc("GET /api/me/security", s.RequireAuth(http.HandlerFunc(s.HandleMeSecurity)).ServeHTTP)
+	mux.HandleFunc("POST /api/auth/invite", s.RequireAdmin(http.HandlerFunc(s.HandleAdminInvite)).ServeHTTP)
 	mux.HandleFunc("GET /api/users/{id}/avatar", s.RequireAuth(http.HandlerFunc(s.HandleGetUserAvatar)).ServeHTTP)
 
 	if s.ssoSigner != nil && !s.disableJWKSRoute {
@@ -727,6 +789,10 @@ func (s *Service) HandleAuthConfig(w http.ResponseWriter, _ *http.Request) {
 		"sso_enabled":           s.ssoSigner != nil,
 		"public_signup_enabled": s.cfg.AllowPublicSignup,
 		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"passkey_enabled":       s.PasskeyEnabled(),
+		"email_otp_enabled":     s.EmailOTPEnabled(),
+		"sms_otp_enabled":       s.SMSOTPEnabled(),
+		"totp_enabled":          s.TOTPEnabled(),
 		"version":               bi.Version,
 		"app_commit":            bi.AppCommit,
 		"app_version":           bi.AppVersion,
@@ -749,6 +815,10 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 			"sso_enabled":           s.ssoSigner != nil,
 			"public_signup_enabled": s.cfg.AllowPublicSignup,
 			"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+			"passkey_enabled":       s.PasskeyEnabled(),
+			"email_otp_enabled":     s.EmailOTPEnabled(),
+			"sms_otp_enabled":       s.SMSOTPEnabled(),
+			"totp_enabled":          s.TOTPEnabled(),
 			"version":               bi.Version,
 			"app_commit":            bi.AppCommit,
 			"app_version":           bi.AppVersion,
@@ -766,6 +836,10 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 		"sso_enabled":           s.ssoSigner != nil,
 		"public_signup_enabled": s.cfg.AllowPublicSignup,
 		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"passkey_enabled":       s.PasskeyEnabled(),
+		"email_otp_enabled":     s.EmailOTPEnabled(),
+		"sms_otp_enabled":       s.SMSOTPEnabled(),
+		"totp_enabled":          s.TOTPEnabled(),
 		"version":               bi.Version,
 		"app_commit":            bi.AppCommit,
 		"app_version":           bi.AppVersion,

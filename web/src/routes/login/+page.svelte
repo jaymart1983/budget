@@ -85,6 +85,7 @@
 		devLogin={devLoginEnabled}
 		{turnstileSiteKey}
 		onDevSignedIn={handleDevSignedIn}
+		onSignedIn={handleDevSignedIn}
 	/>
 {/if}
 

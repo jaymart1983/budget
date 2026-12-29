@@ -1009,11 +1009,18 @@ func (d *Domain) handleListWealthAssets(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	availableLoans, err := d.enrichPhysicalAssetsWithLinks(ctx, assetAccounts)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("Failed to load linked loans: %v", err))
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":           assetAccounts,
-		"assets":          assetAccounts,
-		"holdings":        holdingsRows,
-		"hidden_accounts": hiddenAccounts,
+		"items":                   assetAccounts,
+		"assets":                  assetAccounts,
+		"holdings":                holdingsRows,
+		"hidden_accounts":         hiddenAccounts,
+		"available_loan_accounts": availableLoans,
 		"net_worth_summary": map[string]any{
 			"total_assets":      round2(totalAssets),
 			"total_liabilities": round2(totalLiabilities),
@@ -1430,8 +1437,24 @@ func (d *Domain) handleListWealthDebts(w http.ResponseWriter, r *http.Request) {
 		recsByAcct[aid] = append(recsByAcct[aid], rec)
 	}
 
+	// Load physical asset links for debt cards
+	debtLinks, _ := queryRowsMaps(ctx, d.db, `
+		SELECT l.loan_account_id, l.asset_account_id, l.relationship,
+		       pa.code AS asset_code, pa.name AS asset_name, pa.account_type AS asset_type,
+		       pa.current_balance AS asset_balance
+		FROM fin.asset_account_links l
+		JOIN fin.accounts pa ON pa.id = l.asset_account_id
+		WHERE pa.is_active = TRUE
+	`)
+	linkByLoan := make(map[int64]map[string]any, len(debtLinks))
+	for _, dl := range debtLinks {
+		linkByLoan[toInt64(dl["loan_account_id"])] = dl
+	}
+
 	totalDebt := 0.0
 	monthlyInterestEst := 0.0
+	monthlyPrincipalEst := 0.0
+	monthlyEscrowEst := 0.0
 	weightedAPRNum := 0.0
 
 	for _, acct := range debtAccounts {
@@ -1470,6 +1493,28 @@ func (d *Domain) handleListWealthDebts(w http.ResponseWriter, r *http.Request) {
 		acct["effective_apr_pct"] = round2(aprPct)
 		acct["monthly_interest_est"] = estMoInt
 
+		est := buildLoanEstimateFromRows(acct, prof)
+		acct["loan_estimate"] = est
+		if est != nil && est.Enabled && est.HasSufficientTerms {
+			monthlyPrincipalEst = round2(monthlyPrincipalEst + est.NextPaymentPrincipal)
+			monthlyEscrowEst = round2(monthlyEscrowEst + est.NextPaymentEscrow)
+		}
+
+		if dl, ok := linkByLoan[aid]; ok {
+			assetVal := round2(toFloat(dl["asset_balance"]))
+			acct["linked_asset"] = map[string]any{
+				"id":              toInt64(dl["asset_account_id"]),
+				"code":            dl["asset_code"],
+				"name":            dl["asset_name"],
+				"account_type":    dl["asset_type"],
+				"current_balance": assetVal,
+				"net_equity":      round2(assetVal - bal),
+				"relationship":    dl["relationship"],
+			}
+		} else {
+			acct["linked_asset"] = nil
+		}
+
 		totalDebt += bal
 		monthlyInterestEst += estMoInt
 		weightedAPRNum += bal * aprPct
@@ -1484,31 +1529,47 @@ func (d *Domain) handleListWealthDebts(w http.ResponseWriter, r *http.Request) {
 		"items": debtAccounts,
 		"debts": debtAccounts,
 		"summary": map[string]any{
-			"total_debt":           round2(totalDebt),
-			"monthly_interest_est": round2(monthlyInterestEst),
-			"weighted_apr":         weightedAPR,
-			"debt_count":           len(debtAccounts),
+			"total_debt":                  round2(totalDebt),
+			"monthly_interest_est":        round2(monthlyInterestEst),
+			"estimated_monthly_principal": round2(monthlyPrincipalEst),
+			"estimated_monthly_interest":  round2(monthlyInterestEst),
+			"estimated_monthly_escrow":    round2(monthlyEscrowEst),
+			"weighted_apr":                weightedAPR,
+			"debt_count":                  len(debtAccounts),
 		},
 	})
 }
 
 type wrDebtProfileUpsert struct {
-	APR                 *float64 `json:"apr"`
-	InterestRate        *float64 `json:"interest_rate"`
-	ScheduledPayment    *float64 `json:"scheduled_payment"`
-	MinimumPayment      *float64 `json:"minimum_payment"`
-	OriginalPrincipal   *float64 `json:"original_principal"`
-	EscrowMonthly       float64  `json:"escrow_monthly"`
-	PMIMonthly          float64  `json:"pmi_monthly"`
-	EscrowBalance       *float64 `json:"escrow_balance"`
-	PropertyTaxMonthly  float64  `json:"property_tax_monthly"`
-	InsuranceMonthly    float64  `json:"insurance_monthly"`
-	PayoffDate          *string  `json:"payoff_date"`
-	PayoffTargetDate    *string  `json:"payoff_target_date"`
-	PaymentMatchPattern string   `json:"payment_match_pattern"`
-	AutoAmortize        bool     `json:"auto_amortize"`
-	TaxInterestCategory string   `json:"tax_interest_category"`
-	Notes               string   `json:"notes"`
+	APR                   *float64 `json:"apr"`
+	APRPct                *float64 `json:"apr_pct"`
+	InterestRate          *float64 `json:"interest_rate"`
+	ScheduledPayment      *float64 `json:"scheduled_payment"`
+	MonthlyPayment        *float64 `json:"monthly_payment"`
+	MinimumPayment        *float64 `json:"minimum_payment"`
+	LoanType              string   `json:"loan_type"`
+	OriginalPrincipal     *float64 `json:"original_principal"`
+	TermMonths            *int     `json:"term_months"`
+	OriginationDate       *string  `json:"origination_date"`
+	NextDueDate           *string  `json:"next_due_date"`
+	EscrowMonthly         float64  `json:"escrow_monthly"`
+	PMIMonthly            float64  `json:"pmi_monthly"`
+	EscrowBalance         *float64 `json:"escrow_balance"`
+	PropertyTaxMonthly    float64  `json:"property_tax_monthly"`
+	InsuranceMonthly      float64  `json:"insurance_monthly"`
+	ExtraPrincipalMonthly float64  `json:"extra_principal_monthly"`
+	EstimatePIEnabled     *bool    `json:"estimate_pi_enabled"`
+	LastStatementDate     *string  `json:"last_statement_date"`
+	LastPrincipalAmount   *float64 `json:"last_principal_amount"`
+	LastInterestAmount    *float64 `json:"last_interest_amount"`
+	PayoffDate            *string  `json:"payoff_date"`
+	PayoffTargetDate      *string  `json:"payoff_target_date"`
+	PaymentMatchPattern   string   `json:"payment_match_pattern"`
+	AutoAmortize          bool     `json:"auto_amortize"`
+	TaxInterestCategory   string   `json:"tax_interest_category"`
+	LinkedAssetID         *int64   `json:"linked_asset_id"`
+	HasLinkedAsset        bool     `json:"has_linked_asset"`
+	Notes                 string   `json:"notes"`
 }
 
 func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request) {
@@ -1533,8 +1594,19 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	loanType := strings.ToLower(strings.TrimSpace(body.LoanType))
+	if loanType == "" {
+		loanType = "other"
+	}
+	if !validLoanTypes[loanType] {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("Invalid loan_type: %s", loanType))
+		return
+	}
+
 	aprVal := 0.0
-	if body.APR != nil {
+	if body.APRPct != nil {
+		aprVal = *body.APRPct
+	} else if body.APR != nil {
 		aprVal = *body.APR
 	} else if body.InterestRate != nil {
 		aprVal = *body.InterestRate
@@ -1548,7 +1620,9 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 	aprVal = round4(aprVal)
 
 	schedPayment := 0.0
-	if body.ScheduledPayment != nil {
+	if body.MonthlyPayment != nil {
+		schedPayment = *body.MonthlyPayment
+	} else if body.ScheduledPayment != nil {
 		schedPayment = *body.ScheduledPayment
 	} else if body.MinimumPayment != nil {
 		schedPayment = *body.MinimumPayment
@@ -1559,10 +1633,29 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 		payoffRaw = body.PayoffTargetDate
 	}
 	payoffDate := parseDatePtr(payoffRaw)
+	origDate := parseDatePtr(body.OriginationDate)
+	nextDue := parseDatePtr(body.NextDueDate)
+	lastStmtDate := parseDatePtr(body.LastStatementDate)
 
 	var escrowBal any
 	if body.EscrowBalance != nil {
 		escrowBal = round2(*body.EscrowBalance)
+	}
+	var origPrincipal any
+	if body.OriginalPrincipal != nil && *body.OriginalPrincipal > 0 {
+		origPrincipal = round2(*body.OriginalPrincipal)
+	}
+	var termMonths any
+	if body.TermMonths != nil && *body.TermMonths > 0 {
+		termMonths = *body.TermMonths
+	}
+	var lastPrin any
+	if body.LastPrincipalAmount != nil {
+		lastPrin = round2(math.Abs(*body.LastPrincipalAmount))
+	}
+	var lastInt any
+	if body.LastInterestAmount != nil {
+		lastInt = round2(math.Abs(*body.LastInterestAmount))
 	}
 
 	ctx := r.Context()
@@ -1573,8 +1666,8 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var existsID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM fin.accounts WHERE id = $1`, accountID).Scan(&existsID); err != nil {
+	acctRow, err := wrTxQueryRowMap(ctx, tx, `SELECT * FROM fin.accounts WHERE id = $1`, accountID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "Account not found")
 			return
@@ -1583,23 +1676,41 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	estPIEnabled := body.AutoAmortize
+	if body.EstimatePIEnabled != nil {
+		estPIEnabled = *body.EstimatePIEnabled
+	}
+
 	profile, err := wrTxQueryRowMap(ctx, tx, `
 		INSERT INTO fin.debt_profiles (
-			account_id, apr, scheduled_payment,
+			account_id, loan_type, apr, scheduled_payment,
+			original_principal, term_months, origination_date, next_due_date,
 			escrow_monthly, pmi_monthly, escrow_balance,
 			property_tax_monthly, insurance_monthly,
+			extra_principal_monthly, estimate_pi_enabled,
+			last_statement_date, last_principal_amount, last_interest_amount,
 			payoff_date, payment_match_pattern, auto_amortize,
 			tax_interest_category, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 		ON CONFLICT (account_id) DO UPDATE SET
+			loan_type = EXCLUDED.loan_type,
 			apr = EXCLUDED.apr,
 			scheduled_payment = EXCLUDED.scheduled_payment,
+			original_principal = COALESCE(EXCLUDED.original_principal, fin.debt_profiles.original_principal),
+			term_months = COALESCE(EXCLUDED.term_months, fin.debt_profiles.term_months),
+			origination_date = COALESCE(EXCLUDED.origination_date, fin.debt_profiles.origination_date),
+			next_due_date = COALESCE(EXCLUDED.next_due_date, fin.debt_profiles.next_due_date),
 			escrow_monthly = EXCLUDED.escrow_monthly,
 			pmi_monthly = EXCLUDED.pmi_monthly,
 			escrow_balance = EXCLUDED.escrow_balance,
 			property_tax_monthly = EXCLUDED.property_tax_monthly,
 			insurance_monthly = EXCLUDED.insurance_monthly,
+			extra_principal_monthly = EXCLUDED.extra_principal_monthly,
+			estimate_pi_enabled = EXCLUDED.estimate_pi_enabled,
+			last_statement_date = COALESCE(EXCLUDED.last_statement_date, fin.debt_profiles.last_statement_date),
+			last_principal_amount = COALESCE(EXCLUDED.last_principal_amount, fin.debt_profiles.last_principal_amount),
+			last_interest_amount = COALESCE(EXCLUDED.last_interest_amount, fin.debt_profiles.last_interest_amount),
 			payoff_date = EXCLUDED.payoff_date,
 			payment_match_pattern = EXCLUDED.payment_match_pattern,
 			auto_amortize = EXCLUDED.auto_amortize,
@@ -1609,13 +1720,23 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 		RETURNING *
 	`,
 		accountID,
+		loanType,
 		aprVal,
 		round2(schedPayment),
+		origPrincipal,
+		termMonths,
+		origDate,
+		nextDue,
 		round2(math.Max(0, body.EscrowMonthly)),
 		round2(math.Max(0, body.PMIMonthly)),
 		escrowBal,
 		round2(math.Max(0, body.PropertyTaxMonthly)),
 		round2(math.Max(0, body.InsuranceMonthly)),
+		round2(math.Max(0, body.ExtraPrincipalMonthly)),
+		estPIEnabled,
+		lastStmtDate,
+		lastPrin,
+		lastInt,
 		payoffDate,
 		strings.TrimSpace(body.PaymentMatchPattern),
 		body.AutoAmortize,
@@ -1636,12 +1757,20 @@ func (d *Domain) handleUpsertDebtProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if body.HasLinkedAsset || body.LinkedAssetID != nil {
+		if err := syncAccountAssetLinkTx(ctx, tx, accountID, body.LinkedAssetID, defaultRelationshipForLoan(toString(acctRow["account_type"]), loanType), ""); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("Commit failed: %v", err))
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"profile": profile})
+	est := buildLoanEstimateFromRows(acctRow, profile)
+	writeJSON(w, http.StatusOK, map[string]any{"profile": profile, "loan_estimate": est})
 }
 
 func (d *Domain) handleReconcileDebt(w http.ResponseWriter, r *http.Request) {

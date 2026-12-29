@@ -64,6 +64,8 @@ type Domain struct {
 	secretKey  string
 	uploadsDir string
 	httpClient *http.Client
+	// Optional test seam for mocking multi-file Gemini parsing without network calls.
+	geminiMultiFunc func(ctx context.Context, systemPrompt string, parts []map[string]any) (map[string]any, string, error)
 }
 
 // New creates a new Budget Domain instance.
@@ -100,6 +102,7 @@ func New(d Deps) *Domain {
 // RegisterRoutes mounts all Budget domain routes onto mux.
 func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
 	d.registerAccountAndLedgerRoutes(mux)
+	d.registerAccountLoanAIRoutes(mux)
 	d.registerBudgetRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)
 	d.registerIncomeAndTaxRoutes(mux)
@@ -285,8 +288,10 @@ func (d *Domain) resolveGeminiConfig(ctx context.Context) (apiKey, model string)
 	if apiKey == "" {
 		if d.cfg != nil && strings.TrimSpace(d.cfg.GeminiAPIKey) != "" {
 			apiKey = strings.TrimSpace(d.cfg.GeminiAPIKey)
+		} else if envK := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); envK != "" {
+			apiKey = envK
 		} else {
-			apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+			apiKey = strings.TrimSpace(os.Getenv("BUDGET_GEMINI_API_KEY"))
 		}
 	}
 	if v, ok := d.getKVSetting(ctx, "gemini_model"); ok && strings.TrimSpace(v) != "" {
@@ -295,6 +300,8 @@ func (d *Domain) resolveGeminiConfig(ctx context.Context) (apiKey, model string)
 	if model == "" {
 		if envM := strings.TrimSpace(os.Getenv("GEMINI_MODEL")); envM != "" {
 			model = envM
+		} else if envBM := strings.TrimSpace(os.Getenv("BUDGET_GEMINI_MODEL")); envBM != "" {
+			model = envBM
 		} else {
 			model = "gemini-3.8-flash"
 		}

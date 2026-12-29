@@ -38,6 +38,13 @@
 			matchPrefixes: ['/ledger', '/transactions', '/receipts']
 		},
 		{
+			href: '/accounts',
+			label: 'Accounts',
+			shortLabel: 'Accounts',
+			icon: 'accounts',
+			matchPrefixes: ['/accounts']
+		},
+		{
 			href: '/income-taxes',
 			label: 'Income & Taxes',
 			shortLabel: 'Income',
@@ -49,7 +56,7 @@
 			label: 'Assets & Debts',
 			shortLabel: 'Net Worth',
 			icon: 'bank',
-			matchPrefixes: ['/net-worth', '/accounts', '/scenarios']
+			matchPrefixes: ['/net-worth', '/scenarios']
 		},
 		{
 			href: '/retirement',
@@ -210,6 +217,8 @@
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
 						{:else if item.icon === 'list'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
+						{:else if item.icon === 'accounts'}
+							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20M6 15h4" /></svg>
 						{:else if item.icon === 'tax'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M9 15h6M9 11h3" /></svg>
 						{:else if item.icon === 'bank'}

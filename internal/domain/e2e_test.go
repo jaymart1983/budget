@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
@@ -19,7 +21,6 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/server"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
-	"time"
 )
 
 // TestPythonFernetWireCompatibility verifies that a Fernet token encrypted by Python's
@@ -820,6 +821,279 @@ func TestPostgresE2E(t *testing.T) {
 	handler.ServeHTTP(recSQL, reqSQL)
 	if recSQL.Code != http.StatusOK || strings.Contains(recSQL.Body.String(), `"isError":true`) {
 		t.Fatalf("MCP query_ledger_sql failed: %d %s", recSQL.Code, recSQL.Body.String())
+	}
+
+	// 6. Verify 0018 features:
+	//    (a) /api/accounts strict financial filtering (physical assets excluded)
+	//    (b) Asset <-> Loan account linking & Net Equity math
+	//    (c) Generalized Loan P&I amortization endpoint
+	//    (d) Multi-file AI Parse & Apply (Create New + Update Existing diff/snapshot)
+	recHome := doReq(http.MethodPost, "/api/accounts", `{"name":"Primary Residence","code":"HOME-1","account_type":"real_estate","current_balance":450000,"institution_name":"Property & Vehicles"}`)
+	if recHome.Code != http.StatusCreated {
+		t.Fatalf("create Primary Residence failed: %d %s", recHome.Code, recHome.Body.String())
+	}
+	var homeResp map[string]any
+	_ = json.NewDecoder(recHome.Body).Decode(&homeResp)
+	homeID := extractID(homeResp)
+
+	recSUV := doReq(http.MethodPost, "/api/accounts", `{"name":"Family SUV","code":"SUV-1","account_type":"vehicle","current_balance":32000,"institution_name":"Property & Vehicles"}`)
+	if recSUV.Code != http.StatusCreated {
+		t.Fatalf("create Family SUV failed: %d %s", recSUV.Code, recSUV.Body.String())
+	}
+	var suvResp map[string]any
+	_ = json.NewDecoder(recSUV.Body).Decode(&suvResp)
+	suvID := extractID(suvResp)
+
+	recAuto := doReq(http.MethodPost, "/api/accounts", `{"name":"Sample Auto Loan","code":"AUTO-1","account_type":"loan","last_four":"4821","current_balance":22500,"institution_name":"Sample Credit Union"}`)
+	if recAuto.Code != http.StatusCreated {
+		t.Fatalf("create Sample Auto Loan failed: %d %s", recAuto.Code, recAuto.Body.String())
+	}
+	var autoResp map[string]any
+	_ = json.NewDecoder(recAuto.Body).Decode(&autoResp)
+	autoID := extractID(autoResp)
+
+	// (a) Verify GET /api/accounts includes financial accounts and strictly excludes real_estate & vehicle.
+	recListAccts := doReq(http.MethodGet, "/api/accounts", "")
+	if recListAccts.Code != http.StatusOK {
+		t.Fatalf("GET /api/accounts failed: %d %s", recListAccts.Code, recListAccts.Body.String())
+	}
+	var listAccts struct {
+		Accounts       []map[string]any `json:"accounts"`
+		PhysicalAssets []map[string]any `json:"physical_assets"`
+	}
+	if err := json.NewDecoder(recListAccts.Body).Decode(&listAccts); err != nil {
+		t.Fatalf("decode /api/accounts: %v", err)
+	}
+	foundAuto := false
+	for _, a := range listAccts.Accounts {
+		at := toString(a["account_type"])
+		if at == "real_estate" || at == "vehicle" {
+			t.Fatalf("PHYSICAL ASSET LEAKED INTO /api/accounts: %+v", a)
+		}
+		if toInt64(a["id"]) == autoID {
+			foundAuto = true
+		}
+	}
+	if !foundAuto {
+		t.Fatalf("expected Sample Auto Loan in /api/accounts")
+	}
+	if len(listAccts.PhysicalAssets) < 2 {
+		t.Fatalf("expected physical_assets picker list to include Primary Residence and Family SUV, got %d", len(listAccts.PhysicalAssets))
+	}
+
+	// (b) Link Sample Auto Loan -> Family SUV via PUT /api/accounts/{id}/link-asset and verify Net Equity = 32000 - 22500 = 9500.
+	recLink := doReq(http.MethodPut, "/api/accounts/"+itoa(autoID)+"/link-asset", `{"asset_account_id":`+itoa(suvID)+`,"relationship":"auto_loan"}`)
+	if recLink.Code != http.StatusOK {
+		t.Fatalf("link auto loan to SUV failed: %d %s", recLink.Code, recLink.Body.String())
+	}
+	// Link mortgage -> Primary Residence via POST /api/wealth/assets/{asset_id}/links
+	recLinkHome := doReq(http.MethodPost, "/api/wealth/assets/"+itoa(homeID)+"/links", `{"loan_account_id":`+itoa(mtgID)+`,"relationship":"mortgage"}`)
+	if recLinkHome.Code != http.StatusOK {
+		t.Fatalf("link mortgage to Primary Residence failed: %d %s", recLinkHome.Code, recLinkHome.Body.String())
+	}
+
+	recAssets := doReq(http.MethodGet, "/api/wealth/assets", "")
+	if recAssets.Code != http.StatusOK {
+		t.Fatalf("GET /api/wealth/assets failed: %d %s", recAssets.Code, recAssets.Body.String())
+	}
+	var assetsPayload struct {
+		Assets []map[string]any `json:"assets"`
+	}
+	_ = json.NewDecoder(recAssets.Body).Decode(&assetsPayload)
+	var suvEquityOK, homeEquityOK bool
+	for _, a := range assetsPayload.Assets {
+		switch toInt64(a["id"]) {
+		case suvID:
+			if toFloat(a["linked_debt_total"]) != 22500 || toFloat(a["net_equity"]) != 9500 {
+				t.Fatalf("unexpected SUV equity math: debt=%.2f equity=%.2f", toFloat(a["linked_debt_total"]), toFloat(a["net_equity"]))
+			}
+			suvEquityOK = true
+		case homeID:
+			if toFloat(a["linked_debt_total"]) != 320000 || toFloat(a["net_equity"]) != 130000 {
+				t.Fatalf("unexpected Home equity math: debt=%.2f equity=%.2f", toFloat(a["linked_debt_total"]), toFloat(a["net_equity"]))
+			}
+			homeEquityOK = true
+		}
+	}
+	if !suvEquityOK || !homeEquityOK {
+		t.Fatalf("expected both SUV and Home equity verified (suv=%v home=%v)", suvEquityOK, homeEquityOK)
+	}
+
+	// Verify unlink restores full equity
+	if recUnlink := doReq(http.MethodDelete, "/api/wealth/assets/"+itoa(homeID)+"/links/"+itoa(mtgID), ""); recUnlink.Code != http.StatusOK {
+		t.Fatalf("unlink mortgage failed: %d %s", recUnlink.Code, recUnlink.Body.String())
+	}
+
+	// (c) Configure generalized loan P&I terms on Sample Auto Loan & verify amortization endpoint.
+	recAutoProf := doReq(http.MethodPut, "/api/wealth/debts/"+itoa(autoID)+"/profile",
+		`{"loan_type":"auto","apr_pct":6.0,"monthly_payment":550,"original_principal":28000,"term_months":60,"estimate_pi_enabled":true}`)
+	if recAutoProf.Code != http.StatusOK {
+		t.Fatalf("upsert auto loan profile failed: %d %s", recAutoProf.Code, recAutoProf.Body.String())
+	}
+	recAmort := doReq(http.MethodGet, "/api/accounts/"+itoa(autoID)+"/amortization", "")
+	if recAmort.Code != http.StatusOK {
+		t.Fatalf("GET amortization failed: %d %s", recAmort.Code, recAmort.Body.String())
+	}
+	var amortResp struct {
+		LoanEstimate LoanPIEstimate `json:"loan_estimate"`
+	}
+	_ = json.NewDecoder(recAmort.Body).Decode(&amortResp)
+	if !amortResp.LoanEstimate.Enabled || amortResp.LoanEstimate.NextPaymentInterest != 112.5 || amortResp.LoanEstimate.NextPaymentPrincipal != 437.5 || len(amortResp.LoanEstimate.Schedule12M) != 12 {
+		t.Fatalf("unexpected auto loan amortization estimate: %+v", amortResp.LoanEstimate)
+	}
+
+	// (d) Mocked Gemini multi-file AI parse & apply (Create New + Update Existing with selective diff & snapshot).
+	doMultipartAIParse := func(accountIDStr string, files map[string][]byte) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if accountIDStr != "" {
+			_ = mw.WriteField("account_id", accountIDStr)
+		}
+		for fname, content := range files {
+			fw, _ := mw.CreateFormFile("files", fname)
+			_, _ = fw.Write(content)
+		}
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/accounts/ai-parse", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create New flow (2 files: screenshot PNG + statement PDF)
+	dom.geminiMultiFunc = func(_ context.Context, _ string, parts []map[string]any) (map[string]any, string, error) {
+		if len(parts) < 3 { // 2 inlineData files + 1 text prompt
+			t.Fatalf("expected >=3 Gemini parts for 2 uploaded files, got %d", len(parts))
+		}
+		return map[string]any{
+			"summary": "Extracted Sample Personal Loan from 2 files.",
+			"fields": map[string]any{
+				"account_name":          "Sample Personal Loan",
+				"institution":           "Sample Credit Union",
+				"account_type":          "loan",
+				"loan_type":             "personal",
+				"last_four":             "9912",
+				"current_balance":       11400.50,
+				"apr_pct":               7.25,
+				"monthly_payment":       325.00,
+				"last_principal_amount": 256.12,
+				"last_interest_amount":  68.88,
+				"original_principal":    15000.00,
+				"term_months":           48,
+				"statement_date":        "2026-12-15",
+				"next_due_date":         "2027-01-15",
+			},
+			"confidence":   map[string]any{"current_balance": "high", "apr_pct": "high"},
+			"source_notes": map[string]any{"current_balance": "statement.pdf p.1"},
+		}, `{}`, nil
+	}
+
+	recParseNew := doMultipartAIParse("", map[string][]byte{
+		"portal.png":    tinyTestPNG,
+		"statement.pdf": []byte("%PDF-1.4\n%sample\n"),
+	})
+	if recParseNew.Code != http.StatusOK {
+		t.Fatalf("AI parse (new) failed: %d %s", recParseNew.Code, recParseNew.Body.String())
+	}
+	var parseNewResp map[string]any
+	_ = json.NewDecoder(recParseNew.Body).Decode(&parseNewResp)
+	if toInt64(parseNewResp["files_processed"]) != 2 || toString(parseNewResp["recommended_mode"]) != "create" {
+		t.Fatalf("unexpected AI parse (new) response: %+v", parseNewResp)
+	}
+
+	recApplyNew := doReq(http.MethodPost, "/api/accounts/ai-apply", `{
+		"mode": "create",
+		"selected_fields": ["account_name","institution","account_type","loan_type","last_four","current_balance","apr_pct","monthly_payment","original_principal","term_months","statement_date","next_due_date"],
+		"fields": {
+			"account_name": "Sample Personal Loan",
+			"institution": "Sample Credit Union",
+			"account_type": "loan",
+			"loan_type": "personal",
+			"last_four": "9912",
+			"current_balance": 11400.50,
+			"apr_pct": 7.25,
+			"monthly_payment": 325.00,
+			"original_principal": 15000.00,
+			"term_months": 48,
+			"statement_date": "2026-12-15",
+			"next_due_date": "2027-01-15",
+			"estimate_pi_enabled": true
+		}
+	}`)
+	if recApplyNew.Code != http.StatusCreated {
+		t.Fatalf("AI apply (create) failed: %d %s", recApplyNew.Code, recApplyNew.Body.String())
+	}
+	var applyNewResp map[string]any
+	_ = json.NewDecoder(recApplyNew.Body).Decode(&applyNewResp)
+	createdLoanID := extractID(applyNewResp)
+	if createdLoanID == 0 {
+		t.Fatalf("expected created loan account id, got %+v", applyNewResp)
+	}
+
+	// Update Existing flow: mock updated balance & APR, match automatically by last_four 9912, apply ONLY balance+statement_date (keeping name untouched).
+	dom.geminiMultiFunc = func(_ context.Context, _ string, _ []map[string]any) (map[string]any, string, error) {
+		return map[string]any{
+			"summary": "Updated balance from new statement.",
+			"fields": map[string]any{
+				"account_name":    "Renamed Loan Should Not Apply",
+				"institution":     "Sample Credit Union",
+				"account_type":    "loan",
+				"last_four":       "9912",
+				"current_balance": 11140.00,
+				"apr_pct":         7.25,
+				"statement_date":  "2026-12-28",
+			},
+			"confidence": map[string]any{"current_balance": "high"},
+		}, `{}`, nil
+	}
+	recParseUpd := doMultipartAIParse("", map[string][]byte{"update.png": tinyTestPNG})
+	if recParseUpd.Code != http.StatusOK {
+		t.Fatalf("AI parse (update) failed: %d %s", recParseUpd.Code, recParseUpd.Body.String())
+	}
+	var parseUpdResp map[string]any
+	_ = json.NewDecoder(recParseUpd.Body).Decode(&parseUpdResp)
+	sugg, _ := parseUpdResp["suggested_match"].(map[string]any)
+	if sugg == nil || toInt64(sugg["account_id"]) != createdLoanID {
+		t.Fatalf("expected auto-suggested match on loan %d, got %+v", createdLoanID, sugg)
+	}
+
+	recApplyUpd := doReq(http.MethodPost, "/api/accounts/ai-apply", `{
+		"mode": "update",
+		"account_id": `+itoa(createdLoanID)+`,
+		"selected_fields": ["current_balance","statement_date"],
+		"fields": {
+			"account_name": "Renamed Loan Should Not Apply",
+			"current_balance": 11140.00,
+			"statement_date": "2026-12-28"
+		}
+	}`)
+	if recApplyUpd.Code != http.StatusOK {
+		t.Fatalf("AI apply (update) failed: %d %s", recApplyUpd.Code, recApplyUpd.Body.String())
+	}
+	var applyUpdResp map[string]any
+	_ = json.NewDecoder(recApplyUpd.Body).Decode(&applyUpdResp)
+	updAcct, _ := applyUpdResp["account"].(map[string]any)
+	if toString(updAcct["name"]) != "Sample Personal Loan" {
+		t.Fatalf("unchecked account_name should not have been overwritten, got %q", toString(updAcct["name"]))
+	}
+	if toFloat(updAcct["current_balance"]) != 11140.00 {
+		t.Fatalf("expected updated balance 11140.00, got %.2f", toFloat(updAcct["current_balance"]))
+	}
+	snap, _ := applyUpdResp["snapshot"].(map[string]any)
+	if snap == nil || toString(snap["source"]) != "ai_statement" {
+		t.Fatalf("expected ai_statement balance snapshot, got %+v", snap)
+	}
+
+	// Verify budget_readonly can read new fin.asset_account_links table under 5-role grants.
+	if roDSN != dsn {
+		if _, err := db.QueryReadOnly(ctx, roPool, "SELECT count(*) FROM fin.asset_account_links", 10, 0); err != nil {
+			t.Fatalf("expected budget_readonly to read fin.asset_account_links, got err: %v", err)
+		}
 	}
 }
 

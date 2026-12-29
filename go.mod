@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/jaymart1983/homelab-ops/platform v0.10.3
+	github.com/jaymart1983/homelab-ops/platform v0.10.4
 )
 
 require (

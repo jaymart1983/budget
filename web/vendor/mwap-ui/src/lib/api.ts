@@ -86,6 +86,8 @@ export interface SSOApp {
 	origin: string;
 }
 
+export const PLATFORM_VERSION = 'v0.10.4';
+
 export interface AuthConfigResponse {
 	app_slug: string;
 	app_name: string;
@@ -95,6 +97,10 @@ export interface AuthConfigResponse {
 	sso_enabled: boolean;
 	public_signup_enabled?: boolean;
 	password_auth_enabled?: boolean;
+	version?: string;
+	app_commit?: string;
+	app_version?: string;
+	platform_version?: string;
 }
 
 export interface MeResponse {
@@ -107,6 +113,10 @@ export interface MeResponse {
 	sso_enabled?: boolean;
 	public_signup_enabled?: boolean;
 	password_auth_enabled?: boolean;
+	version?: string;
+	app_commit?: string;
+	app_version?: string;
+	platform_version?: string;
 	sso_apps?: SSOApp[];
 	sso_targets?: string[];
 	profile_fields?: ProfileFields;

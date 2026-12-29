@@ -73,6 +73,7 @@ class AppState {
 	devLoginEnabled = $state(false);
 	googleConfigured = $state(true);
 	ssoEnabled = $state(false);
+	version = $state('');
 	turnstileEnabled = $state(false);
 	turnstileSiteKey = $state('');
 	profileFields = $state<ProfileFields>({

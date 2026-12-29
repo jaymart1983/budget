@@ -41,6 +41,10 @@ export interface AuthMeResponse {
 	turnstile_enabled?: boolean;
 	turnstile_site_key?: string;
 	sso_enabled?: boolean;
+	version?: string;
+	app_commit?: string;
+	app_version?: string;
+	platform_version?: string;
 	profile_fields?: ProfileFields;
 	user?: AuthUser | null;
 }

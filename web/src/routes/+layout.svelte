@@ -94,6 +94,7 @@
 			appState.turnstileEnabled = Boolean(data.turnstile_enabled);
 			appState.turnstileSiteKey = data.turnstile_site_key ?? '';
 			appState.ssoEnabled = Boolean(data.sso_enabled);
+			appState.version = (data.version || data.platform_version || '').trim();
 			if (data.profile_fields) {
 				appState.profileFields = data.profile_fields;
 			}
@@ -298,6 +299,7 @@
 						profileHref="/settings#profile"
 						accountHref="/settings#account"
 						notificationsHref="/settings#notifications"
+						version={appState.version || undefined}
 						onLogout={handleLogout}
 					/>
 				</div>

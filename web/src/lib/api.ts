@@ -49,12 +49,103 @@ export interface AuthMeResponse {
 	user?: AuthUser | null;
 }
 
+export interface LoanScheduleRow {
+	month_index: number;
+	payment_date: string;
+	starting_balance: number;
+	payment: number;
+	principal: number;
+	interest: number;
+	escrow: number;
+	ending_balance: number;
+}
+
+export interface LoanPIEstimate {
+	estimate_pi_enabled: boolean;
+	has_sufficient_terms: boolean;
+	negative_amortization: boolean;
+	current_balance: number;
+	apr_pct: number;
+	monthly_payment: number;
+	escrow_monthly: number;
+	extra_principal_monthly: number;
+	next_payment_date: string;
+	next_payment_principal: number;
+	next_payment_interest: number;
+	next_payment_escrow: number;
+	next_payment_total: number;
+	remaining_months: number;
+	estimated_payoff_date: string;
+	total_remaining_interest: number;
+	total_remaining_payments: number;
+	schedule_12m: LoanScheduleRow[];
+}
+
+export interface LinkedAssetSummary {
+	id: number;
+	code: string;
+	name: string;
+	account_type: string;
+	asset_class?: string;
+	current_balance: number;
+	linked_debt_total?: number;
+	net_equity: number;
+	relationship?: string;
+}
+
+export interface LinkedLoanSummary {
+	id: number;
+	loan_account_id: number;
+	code: string;
+	name: string;
+	account_type: string;
+	institution_name: string;
+	last_four?: string;
+	current_balance: number;
+	balance_abs: number;
+	apr_pct: number;
+	monthly_payment: number;
+	escrow_monthly: number;
+	estimate_pi_enabled: boolean;
+	relationship: string;
+}
+
+export interface AccountDebtProfile {
+	id?: number;
+	account_id: number;
+	loan_type?: 'mortgage' | 'auto' | 'personal' | 'student' | 'heloc' | 'credit_card' | 'other';
+	apr: number;
+	scheduled_payment: number;
+	original_principal?: number | null;
+	term_months?: number | null;
+	origination_date?: string | null;
+	next_due_date?: string | null;
+	escrow_monthly?: number;
+	pmi_monthly?: number;
+	escrow_balance?: number | null;
+	property_tax_monthly?: number;
+	insurance_monthly?: number;
+	extra_principal_monthly?: number;
+	estimate_pi_enabled?: boolean;
+	last_statement_date?: string | null;
+	last_principal_amount?: number | null;
+	last_interest_amount?: number | null;
+	payoff_date?: string | null;
+	payment_match_pattern?: string;
+	auto_amortize?: boolean;
+	last_reconciled_at?: string | null;
+	tax_interest_category?: 'none' | 'mortgage_1098' | 'student_loan_1098e' | 'heloc';
+	notes?: string;
+}
+
 export interface Account {
 	id: number;
 	institution_id?: number | null;
 	institution_name?: string;
+	institution_provider?: string;
 	code: string;
 	name: string;
+	last_four?: string;
 	account_type:
 		| 'checking'
 		| 'savings'
@@ -69,14 +160,22 @@ export interface Account {
 		| 'other';
 	currency: string;
 	current_balance: number;
+	balance_abs?: number;
 	available_balance?: number | null;
 	credit_limit?: number | null;
 	interest_rate?: number | null;
 	is_asset: boolean;
+	is_synced?: boolean;
 	include_in_net_worth: boolean;
 	is_active: boolean;
+	is_hidden?: boolean;
 	external_id?: string | null;
 	last_synced_at?: string | null;
+	linked_asset_id?: number | null;
+	linked_asset?: LinkedAssetSummary | null;
+	debt_profile?: AccountDebtProfile | null;
+	loan_estimate?: LoanPIEstimate | null;
+	module_badges?: string[];
 	notes?: string;
 	holdings?: Holding[];
 }

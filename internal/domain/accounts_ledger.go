@@ -259,12 +259,22 @@ func alDecodeRawMap(r *http.Request) (map[string]json.RawMessage, error) {
 
 func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	includePhysical := queryBool(r, "include_physical")
+
+	physFilter := ""
+	if !includePhysical {
+		physFilter = `
+		  AND a.account_type NOT IN ('real_estate', 'vehicle')
+		  AND NOT EXISTS (SELECT 1 FROM fin.asset_profiles ap WHERE ap.account_id = a.id)`
+	}
 
 	accounts, err := queryRowsMaps(ctx, d.db, `
-		SELECT a.*, COALESCE(i.name, 'Manual') AS institution_name
+		SELECT a.*,
+		       COALESCE(i.name, 'Manual') AS institution_name,
+		       COALESCE(i.provider, 'manual') AS institution_provider
 		FROM fin.accounts a
 		LEFT JOIN fin.institutions i ON i.id = a.institution_id
-		WHERE a.is_active = TRUE
+		WHERE a.is_active = TRUE`+physFilter+`
 		ORDER BY a.is_asset DESC, a.account_type, a.name
 	`)
 	if err != nil {
@@ -276,7 +286,7 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		SELECT h.*, a.name AS account_name, a.code AS account_code
 		FROM fin.holdings h
 		JOIN fin.accounts a ON a.id = h.account_id
-		WHERE a.is_active = TRUE
+		WHERE a.is_active = TRUE`+physFilter+`
 		ORDER BY h.market_value DESC
 	`)
 	if err != nil {
@@ -285,10 +295,12 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hiddenAccounts, err := queryRowsMaps(ctx, d.db, `
-		SELECT a.*, COALESCE(i.name, 'Manual') AS institution_name
+		SELECT a.*,
+		       COALESCE(i.name, 'Manual') AS institution_name,
+		       COALESCE(i.provider, 'manual') AS institution_provider
 		FROM fin.accounts a
 		LEFT JOIN fin.institutions i ON i.id = a.institution_id
-		WHERE a.is_active = FALSE
+		WHERE a.is_active = FALSE`+physFilter+`
 		ORDER BY COALESCE(i.name, 'Manual'), a.name
 	`)
 	if err != nil {
@@ -330,6 +342,14 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, a := range hiddenAccounts {
 		a["is_hidden"] = !toBool(a["is_active"])
+		a["balance_abs"] = round2(math.Abs(toFloat(a["current_balance"])))
+		a["is_synced"] = strings.TrimSpace(toString(a["external_id"])) != "" || toString(a["institution_provider"]) == "simplefin"
+	}
+
+	summary, physAssets, err := d.enrichFinancialAccounts(ctx, accounts)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -338,6 +358,8 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		"hidden_accounts":   hiddenAccounts,
 		"holdings":          holdings,
 		"net_worth_history": history,
+		"summary":           summary,
+		"physical_assets":   physAssets,
 	})
 }
 
@@ -430,6 +452,12 @@ func (d *Domain) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	notes, _, _ := alParseFlexString(raw["notes"])
 	notes = strings.TrimSpace(notes)
+	lastFourRaw, _, _ := alParseFlexString(raw["last_four"])
+	lastFour := sanitizeLastFour(lastFourRaw)
+	var linkedAssetID *int64
+	if lid, ok, err := alParseFlexInt64(raw["linked_asset_id"]); err == nil && ok && lid > 0 {
+		linkedAssetID = &lid
+	}
 
 	ctx := r.Context()
 	tx, err := d.db.Begin(ctx)
@@ -453,13 +481,13 @@ func (d *Domain) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 
 	acct, err := alTxQueryRowMap(ctx, tx, `
 		INSERT INTO fin.accounts (
-			institution_id, code, name, account_type, current_balance,
+			institution_id, code, name, account_type, last_four, current_balance,
 			available_balance, credit_limit, interest_rate,
 			is_asset, include_in_net_worth, is_active, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING *
-	`, instID, code, name, acctType, round2(curBal), availBal, creditLimit, interestRate, isAsset, includeNW, isActive, notes)
+	`, instID, code, name, acctType, lastFour, round2(curBal), availBal, creditLimit, interestRate, isAsset, includeNW, isActive, notes)
 	if err != nil {
 		if alIsUniqueViolation(err) {
 			writeErr(w, http.StatusConflict, fmt.Sprintf("Account short code '%s' is already in use.", code))
@@ -470,6 +498,13 @@ func (d *Domain) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acctID := toInt64(acct["id"])
+	if linkedAssetID != nil {
+		if err := syncAccountAssetLinkTx(ctx, tx, acctID, linkedAssetID, "", ""); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		acct["linked_asset_id"] = *linkedAssetID
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO fin.account_balance_snapshots (account_id, snapshot_date, balance, available_balance, source)
 		VALUES ($1, CURRENT_DATE, $2, $3, 'manual')
@@ -577,13 +612,29 @@ func (d *Domain) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	if v, ok, err := alParseFlexString(raw["notes"]); err == nil && ok {
 		addSet("notes", v)
 	}
+	if v, ok, err := alParseFlexString(raw["last_four"]); err == nil && ok {
+		addSet("last_four", sanitizeLastFour(v))
+	}
 
-	if len(sets) == 0 {
+	var updatedInstName string
+	var hasInstUpdate bool
+	if v, ok, err := alParseFlexString(raw["institution_name"]); err == nil && ok && strings.TrimSpace(v) != "" {
+		updatedInstName = strings.TrimSpace(v)
+		hasInstUpdate = true
+	}
+
+	_, hasLinkedAssetKey := raw["linked_asset_id"]
+	var linkedAssetID *int64
+	if hasLinkedAssetKey {
+		if lid, ok, err := alParseFlexInt64(raw["linked_asset_id"]); err == nil && ok && lid > 0 {
+			linkedAssetID = &lid
+		}
+	}
+
+	if len(sets) == 0 && !hasInstUpdate && !hasLinkedAssetKey {
 		writeErr(w, http.StatusBadRequest, "No fields to update")
 		return
 	}
-	sets = append(sets, "updated_at = NOW()")
-	args = append(args, accountID)
 
 	ctx := r.Context()
 	tx, err := d.db.Begin(ctx)
@@ -593,8 +644,29 @@ func (d *Domain) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	query := fmt.Sprintf("UPDATE fin.accounts SET %s WHERE id = $%d RETURNING *", strings.Join(sets, ", "), len(args))
-	acct, err := alTxQueryRowMap(ctx, tx, query, args...)
+	if hasInstUpdate {
+		var instID int64
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO fin.institutions (name, provider)
+			VALUES ($1, 'manual')
+			ON CONFLICT (name) DO UPDATE SET updated_at = NOW()
+			RETURNING id
+		`, updatedInstName).Scan(&instID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		addSet("institution_id", instID)
+	}
+
+	var acct map[string]any
+	if len(sets) > 0 {
+		sets = append(sets, "updated_at = NOW()")
+		args = append(args, accountID)
+		query := fmt.Sprintf("UPDATE fin.accounts SET %s WHERE id = $%d RETURNING *", strings.Join(sets, ", "), len(args))
+		acct, err = alTxQueryRowMap(ctx, tx, query, args...)
+	} else {
+		acct, err = alTxQueryRowMap(ctx, tx, `SELECT * FROM fin.accounts WHERE id = $1`, accountID)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "Account not found")
@@ -606,6 +678,18 @@ func (d *Domain) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if hasLinkedAssetKey {
+		if err := syncAccountAssetLinkTx(ctx, tx, accountID, linkedAssetID, "", ""); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if linkedAssetID != nil {
+			acct["linked_asset_id"] = *linkedAssetID
+		} else {
+			acct["linked_asset_id"] = nil
+		}
 	}
 
 	if hasUpdatedCode {

@@ -9,7 +9,10 @@
 		fmtMoney,
 		fmtPct,
 		type Account,
-		type Holding
+		type Holding,
+		type LinkedAssetSummary,
+		type LinkedLoanSummary,
+		type LoanPIEstimate
 	} from '$lib/api';
 	import MoneyInput from '$lib/components/MoneyInput.svelte';
 	import { appState } from '$lib/state.svelte';
@@ -61,6 +64,19 @@
 	interface WealthAssetAccount extends Account {
 		asset_profile?: AssetProfile | null;
 		asset_valuations?: AssetValuation[];
+		linked_loans?: LinkedLoanSummary[];
+		linked_debt_total?: number;
+		net_equity?: number;
+	}
+
+	interface AvailableLoanOption {
+		id: number;
+		code: string;
+		name: string;
+		account_type: string;
+		institution_name: string;
+		balance_abs: number;
+		linked_asset_id?: number | null;
 	}
 
 	interface NetWorthSummary {
@@ -114,6 +130,8 @@
 		balance_abs: number;
 		effective_apr_pct: number;
 		monthly_interest_est: number;
+		linked_asset?: LinkedAssetSummary | null;
+		loan_estimate?: LoanPIEstimate | null;
 	}
 
 	interface DebtSummary {
@@ -159,6 +177,8 @@
 	// -------------------------------------------------------------------------
 	let activeTab = $state<'assets' | 'debts' | 'planning'>('assets');
 	let assets = $state<WealthAssetAccount[]>([]);
+	let availableLoanAccounts = $state<AvailableLoanOption[]>([]);
+	let linkingAssetId = $state<number | null>(null);
 	let hiddenAccounts = $state<Account[]>([]);
 	let nwSummary = $state<NetWorthSummary>({
 		total_assets: 0,
@@ -420,6 +440,7 @@
 				apiFetch<{
 					items?: WealthAssetAccount[];
 					hidden_accounts?: Account[];
+					available_loan_accounts?: AvailableLoanOption[];
 					net_worth_summary?: NetWorthSummary;
 				}>('/api/wealth/assets'),
 				apiFetch<{
@@ -429,6 +450,7 @@
 			]);
 
 			assets = assetsRes.items ?? [];
+			availableLoanAccounts = assetsRes.available_loan_accounts ?? [];
 			hiddenAccounts = assetsRes.hidden_accounts ?? [];
 			if (assetsRes.net_worth_summary) {
 				nwSummary = assetsRes.net_worth_summary;
@@ -1007,6 +1029,39 @@
 		}
 	}
 
+	async function linkLoanToAsset(assetId: number, loanIdStr: string) {
+		const loanId = Number(loanIdStr);
+		if (!loanId) return;
+		linkingAssetId = assetId;
+		try {
+			await apiFetch(`/api/wealth/assets/${assetId}/links`, {
+				method: 'POST',
+				body: JSON.stringify({ loan_account_id: loanId })
+			});
+			appState.notify('Linked loan account to physical asset');
+			await loadAllWealth();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to link loan account', 'err');
+		} finally {
+			linkingAssetId = null;
+		}
+	}
+
+	async function unlinkLoanFromAsset(assetId: number, loanId: number) {
+		linkingAssetId = assetId;
+		try {
+			await apiFetch(`/api/wealth/assets/${assetId}/links/${loanId}`, {
+				method: 'DELETE'
+			});
+			appState.notify('Unlinked loan account');
+			await loadAllWealth();
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to unlink loan account', 'err');
+		} finally {
+			linkingAssetId = null;
+		}
+	}
+
 	// -------------------------------------------------------------------------
 	// Debt Actions (Configure Auto-Amortize, Run Amortization, Reconcile Balance)
 	// -------------------------------------------------------------------------
@@ -1518,6 +1573,12 @@
 					{@const vals = acc.asset_valuations ?? []}
 					{@const latestVal = vals[0] ?? null}
 					{@const reviewVal = vals.find((v) => v.status === 'needs_review') ?? null}
+					{@const linkedLoans = acc.linked_loans ?? []}
+					{@const linkedDebtTotal = Number(acc.linked_debt_total ?? 0)}
+					{@const netEquityVal = Number(acc.net_equity ?? (Number(acc.current_balance || 0) - linkedDebtTotal))}
+					{@const unlinkedLoans = availableLoanAccounts.filter(
+						(ln) => !linkedLoans.some((ll) => ll.loan_account_id === ln.id)
+					)}
 					<article class="asset-card">
 						<div class="row-between" style="align-items: flex-start;">
 							<div class="stack" style="gap: 4px; min-width: 0;">
@@ -1670,6 +1731,65 @@
 								{latestVal.summary}
 							</div>
 						{/if}
+
+						<!-- Linked Loan Accounts & Auto-Computed Net Equity -->
+						<div class="equity-box stack" style="gap: 6px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface);">
+							<div class="row-between" style="font-size: 12.5px;">
+								<span class="muted">Net Equity (Value − Linked Loans)</span>
+								<strong class={netEquityVal >= 0 ? 'num pos' : 'num neg'} style="font-size: 14px;">
+									{fmtMoney(netEquityVal, true)}
+								</strong>
+							</div>
+							{#if linkedLoans.length > 0}
+								<div class="stack" style="gap: 4px;">
+									{#each linkedLoans as ln (ln.loan_account_id)}
+										<div class="row-between" style="font-size: 12px; gap: 6px;">
+											<div class="row" style="gap: 6px; flex-wrap: wrap;">
+												<a href="/accounts" class="badge badge-amber" style="text-decoration: none;">
+													{ln.name}
+												</a>
+												<span class="num neg">{fmtMoney(ln.balance_abs, true)}</span>
+												{#if ln.apr_pct > 0}
+													<span class="dim num">{fmtPct(ln.apr_pct, 2)}</span>
+												{/if}
+											</div>
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs"
+												disabled={linkingAssetId === acc.id}
+												onclick={() => unlinkLoanFromAsset(acc.id, ln.loan_account_id)}
+											>
+												Unlink
+											</button>
+										</div>
+									{/each}
+								</div>
+							{:else}
+								<div class="dim" style="font-size: 11.5px;">No loan linked — 100% equity</div>
+							{/if}
+							{#if unlinkedLoans.length > 0}
+								<select
+									class="input"
+									style="font-size: 12px; padding: 4px 8px;"
+									aria-label={`Link loan to ${acc.name}`}
+									disabled={linkingAssetId === acc.id}
+									value=""
+									onchange={(e) => {
+										const sel = e.currentTarget as HTMLSelectElement;
+										const val = sel.value;
+										sel.value = '';
+										void linkLoanToAsset(acc.id, val);
+									}}
+								>
+									<option value="">+ Link a loan account…</option>
+									{#each unlinkedLoans as ln (ln.id)}
+										<option value={String(ln.id)}>
+											{ln.name} ({ln.institution_name} · {fmtMoney(ln.balance_abs, true)})
+										</option>
+									{/each}
+								</select>
+							{/if}
+						</div>
 
 						<!-- Card Actions -->
 						<div class="row" style="gap: 6px; margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border);">
@@ -2020,10 +2140,25 @@
 									{#if prof?.auto_amortize}
 										<span class="badge badge-sky">Auto-Amortizing from Ledger</span>
 									{/if}
+									{#if d.linked_asset}
+										<span class="badge badge-green num">
+											Linked: {d.linked_asset.name} · Equity {fmtMoney(d.linked_asset.net_equity, true)}
+										</span>
+									{/if}
 								</div>
 
 								<div class="row muted num" style="gap: 14px; font-size: 12.5px; flex-wrap: wrap;">
 									<span>Est. Interest: <strong class="neg">{fmtMoney(d.monthly_interest_est)}/mo</strong></span>
+									{#if d.loan_estimate?.has_sufficient_terms && !d.loan_estimate.negative_amortization}
+										<span>
+											Next P&amp;I:
+											<strong class="pos">{fmtMoney(d.loan_estimate.next_payment_principal)}</strong> /
+											<strong class="neg">{fmtMoney(d.loan_estimate.next_payment_interest)}</strong>
+										</span>
+										{#if d.loan_estimate.estimated_payoff_date}
+											<span>Est. Payoff: <strong>{fmtDate(d.loan_estimate.estimated_payoff_date)}</strong> ({d.loan_estimate.remaining_months} mo)</span>
+										{/if}
+									{/if}
 									{#if prof && Number(prof.scheduled_payment) > 0}
 										<span>Scheduled Payment: <strong>{fmtMoney(prof.scheduled_payment)}/mo</strong></span>
 									{/if}

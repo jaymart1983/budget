@@ -23,6 +23,7 @@
 		notificationsHref?: string;
 		unreadNotifications?: number;
 		extraUserItems?: ProfileMenuItem[] | Snippet;
+		version?: string;
 		showThemeToggle?: boolean;
 		showInstallPrompt?: boolean;
 		headerActions?: Snippet;
@@ -42,6 +43,7 @@
 		notificationsHref = '/settings#notifications',
 		unreadNotifications = 0,
 		extraUserItems,
+		version,
 		showThemeToggle = true,
 		showInstallPrompt = true,
 		headerActions,
@@ -140,6 +142,7 @@
 						{notificationsHref}
 						{unreadNotifications}
 						{extraUserItems}
+						{version}
 						{onLogout}
 					/>
 				{/if}

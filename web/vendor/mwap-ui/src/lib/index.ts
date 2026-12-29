@@ -4,6 +4,7 @@ export {
 	buildGoogleStartHref,
 	buildSsoLaunchHref,
 	performLogout,
+	PLATFORM_VERSION,
 	resolveSignInNextPath,
 	type AuthConfigResponse,
 	type AvatarResponse,

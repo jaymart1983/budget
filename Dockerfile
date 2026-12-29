@@ -27,6 +27,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -trimpath -ldflags="-s -w" -o 
 
 # Stage 3: Minimal distroless non-root runtime
 FROM gcr.io/distroless/static-debian12:nonroot
+ARG APP_COMMIT=""
+ENV APP_COMMIT=${APP_COMMIT}
 COPY --from=builder /out/app /app
 EXPOSE 8080
 USER nonroot:nonroot

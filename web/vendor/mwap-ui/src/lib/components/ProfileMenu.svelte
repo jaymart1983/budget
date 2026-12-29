@@ -1,6 +1,12 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { performLogout, type SessionUser } from '../api.js';
+	import {
+		apiFetch,
+		performLogout,
+		PLATFORM_VERSION,
+		type AuthConfigResponse,
+		type SessionUser
+	} from '../api.js';
 
 	export interface ProfileMenuItem {
 		label: string;
@@ -16,6 +22,7 @@
 		notificationsHref?: string;
 		unreadNotifications?: number;
 		extraUserItems?: ProfileMenuItem[] | Snippet;
+		version?: string;
 		onLogout?: () => void | Promise<void>;
 	}
 
@@ -26,15 +33,36 @@
 		notificationsHref = '/settings#notifications',
 		unreadNotifications = 0,
 		extraUserItems,
+		version,
 		onLogout
 	}: Props = $props();
 
 	let open = $state(false);
 	let loggingOut = $state(false);
 	let imgFailed = $state(false);
+	let fetchedVersion = $state('');
 	let rootEl = $state<HTMLDivElement | null>(null);
 	let triggerEl = $state<HTMLButtonElement | null>(null);
 	const menuId = `mwap-profile-menu-${Math.random().toString(36).slice(2, 8)}`;
+
+	$effect(() => {
+		if (version !== undefined || typeof window === 'undefined') return;
+		let cancelled = false;
+		apiFetch<AuthConfigResponse>('/auth/config')
+			.then((cfg) => {
+				if (cancelled) return;
+				const label = (cfg.version || cfg.platform_version || '').trim();
+				if (label) {
+					fetchedVersion = label;
+				}
+			})
+			.catch(() => {
+				// Fall back to PLATFORM_VERSION cleanly if /auth/config is unavailable.
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
 
 	$effect(() => {
 		// Reset image error state whenever the user's avatar URL changes (e.g. after upload).
@@ -104,6 +132,7 @@
 	const unreadLabel = $derived(unreadNotifications > 99 ? '99+' : String(unreadNotifications));
 	const extraList = $derived(Array.isArray(extraUserItems) ? extraUserItems : null);
 	const extraSnippet = $derived(typeof extraUserItems === 'function' ? extraUserItems : null);
+	const displayVersion = $derived((version ?? '').trim() || fetchedVersion || PLATFORM_VERSION);
 </script>
 
 <div class="profile-menu" bind:this={rootEl}>
@@ -206,6 +235,12 @@
 			>
 				<span>{loggingOut ? 'Logging out…' : 'Logout'}</span>
 			</button>
+
+			<div class="menu-divider" role="separator"></div>
+
+			<div class="menu-version" data-version-footer aria-label={`Version ${displayVersion}`}>
+				{displayVersion}
+			</div>
 		</div>
 	{/if}
 </div>
@@ -349,5 +384,16 @@
 	}
 	.menu-logout:hover:not(:disabled) {
 		background: var(--danger-bg);
+	}
+	.menu-version {
+		padding: 4px var(--sp-3) 2px;
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+		text-align: center;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		user-select: text;
 	}
 </style>

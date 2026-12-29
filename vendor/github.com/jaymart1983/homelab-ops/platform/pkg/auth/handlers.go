@@ -717,6 +717,7 @@ func (s *Service) HandleSSOHandoff(w http.ResponseWriter, r *http.Request) {
 // when enabled) so SignInCard can render consistently without requiring an existing session.
 func (s *Service) HandleAuthConfig(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	bi := config.BuildInfo()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app_slug":              s.cfg.AppSlug,
 		"app_name":              s.cfg.AppName,
@@ -726,11 +727,16 @@ func (s *Service) HandleAuthConfig(w http.ResponseWriter, _ *http.Request) {
 		"sso_enabled":           s.ssoSigner != nil,
 		"public_signup_enabled": s.cfg.AllowPublicSignup,
 		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"version":               bi.Version,
+		"app_commit":            bi.AppCommit,
+		"app_version":           bi.AppVersion,
+		"platform_version":      bi.PlatformVersion,
 	})
 }
 
 func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	bi := config.BuildInfo()
 	u, err := s.AuthenticateRequest(r)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -743,6 +749,10 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 			"sso_enabled":           s.ssoSigner != nil,
 			"public_signup_enabled": s.cfg.AllowPublicSignup,
 			"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+			"version":               bi.Version,
+			"app_commit":            bi.AppCommit,
+			"app_version":           bi.AppVersion,
+			"platform_version":      bi.PlatformVersion,
 		})
 		return
 	}
@@ -756,6 +766,10 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 		"sso_enabled":           s.ssoSigner != nil,
 		"public_signup_enabled": s.cfg.AllowPublicSignup,
 		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"version":               bi.Version,
+		"app_commit":            bi.AppCommit,
+		"app_version":           bi.AppVersion,
+		"platform_version":      bi.PlatformVersion,
 		"sso_apps":              s.cfg.SSOApps,
 		"sso_targets":           s.cfg.SSOAllowedTargets,
 		"profile_fields":        s.cfg.ProfileFields,

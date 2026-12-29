@@ -167,6 +167,8 @@ jobs:
           context: .
           file: Dockerfile
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: |
+            APP_COMMIT=${{ github.sha }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/budget:main
             ghcr.io/${{ github.repository_owner }}/budget:sha-${{ github.sha }}

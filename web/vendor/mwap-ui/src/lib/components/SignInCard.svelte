@@ -8,6 +8,11 @@
 		type SessionUser
 	} from '../api.js';
 	import { themeStore } from '../theme.svelte.js';
+	import {
+		isWebAuthnSupported,
+		prepareRequestOptions,
+		serializeAssertionCredential
+	} from '../webauthn.js';
 
 	interface TurnstileAPI {
 		render: (
@@ -24,6 +29,7 @@
 		remove: (widgetId: string) => void;
 	}
 
+	type OtherMethod = 'email_otp' | 'sms_otp' | 'totp' | 'password';
 	type PasswordMode = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
 
 	interface Props {
@@ -36,6 +42,10 @@
 		turnstileSiteKey?: string;
 		publicSignup?: boolean;
 		passwordAuthEnabled?: boolean;
+		passkeyEnabled?: boolean;
+		emailOtpEnabled?: boolean;
+		smsOtpEnabled?: boolean;
+		totpEnabled?: boolean;
 		autoFetchAuthConfig?: boolean;
 		onDevSignedIn?: () => void;
 		onSignedIn?: (user?: SessionUser, next?: string) => void;
@@ -54,6 +64,10 @@
 		turnstileSiteKey,
 		publicSignup,
 		passwordAuthEnabled,
+		passkeyEnabled,
+		emailOtpEnabled,
+		smsOtpEnabled,
+		totpEnabled,
 		autoFetchAuthConfig = true,
 		onDevSignedIn,
 		onSignedIn
@@ -64,21 +78,32 @@
 		nonce_failed: 'Sign-in verification could not be confirmed. Please try signing in again.',
 		cancelled: 'Google sign-in was cancelled. You can try again below.',
 		denied: 'Access denied: this Google account is not allowlisted for this app.',
-		verify_failed: 'Google authentication could not be verified. Please try signing in again.'
+		verify_failed: 'Google authentication could not be verified. Please try signing in again.',
+		invalid_token: 'That sign-in link is invalid or has already been used. Please request a new one.',
+		code_locked: 'Too many incorrect codes. Please request a new sign-in code.',
+		rate_limited: 'Too many sign-in attempts. Please wait a minute and try again.'
 	};
 
-	const PASSWORD_ERROR_MESSAGES: Record<string, string> = {
-		invalid_credentials: 'Invalid email or password. Please check your details and try again.',
+	const AUTH_API_ERROR_MESSAGES: Record<string, string> = {
+		invalid_credentials: 'Invalid credentials. Please check your details and try again.',
 		turnstile_failed: 'Human verification failed. Please complete the check and try again.',
 		rate_limited: 'Too many attempts. Please wait a minute and try again.',
 		invalid_email: 'Please enter a valid email address.',
+		invalid_phone: 'Please enter a valid phone number.',
 		invalid_password: 'Password must be between 10 and 128 characters.',
+		invalid_code: 'That code is invalid or expired. Please try again.',
+		code_locked: 'Too many incorrect codes. Please request a new code.',
 		missing_verification: 'Please enter the 6-digit verification code from your email.',
 		invalid_or_expired_verification: 'That verification link or code is invalid or expired. Please request a new email.',
 		verification_locked: 'Too many incorrect codes. Please request a new verification email.',
 		account_inactive: 'This account is inactive. Please contact an administrator.',
+		access_denied: 'Access denied for this account.',
 		email_sender_not_configured: 'Email delivery is not configured on this server yet.',
-		password_auth_disabled: 'Email and password sign-in is disabled for this app.'
+		sms_sender_not_configured: 'SMS delivery is not configured on this server yet.',
+		password_auth_disabled: 'Email and password sign-in is disabled for this app.',
+		passkey_disabled: 'Passkey sign-in is disabled for this app.',
+		passkey_verification_failed: 'Passkey verification failed. Please try again.',
+		passkey_clone_detected: 'This passkey could not be verified due to a security counter mismatch.'
 	};
 
 	function mapAllowlistedAuthError(code: string): string {
@@ -88,11 +113,11 @@
 			: '';
 	}
 
-	function mapPasswordError(err: unknown, fallback: string): string {
+	function mapApiError(err: unknown, fallback: string): string {
 		if (err instanceof ApiError) {
 			const norm = err.message.trim().toLowerCase();
-			if (Object.prototype.hasOwnProperty.call(PASSWORD_ERROR_MESSAGES, norm)) {
-				return PASSWORD_ERROR_MESSAGES[norm];
+			if (Object.prototype.hasOwnProperty.call(AUTH_API_ERROR_MESSAGES, norm)) {
+				return AUTH_API_ERROR_MESSAGES[norm];
 			}
 			return err.message || fallback;
 		}
@@ -100,18 +125,44 @@
 	}
 
 	let busy = $state(false);
+	let passkeyBusy = $state(false);
 	let errorMsg = $state('');
 	let statusMsg = $state('');
 	let rawUrlAuthError = $state('');
 	let urlAuthError = $state('');
+
 	let fetchedSiteKey = $state('');
 	let fetchedPublicSignup = $state(false);
 	let fetchedPasswordAuth = $state(false);
+	let fetchedPasskey = $state(false);
+	let fetchedEmailOtp = $state(false);
+	let fetchedSmsOtp = $state(false);
+	let fetchedTotp = $state(false);
+
 	let turnstileToken = $state('');
 	let turnstileError = $state('');
 	let turnstileLoading = $state(false);
 	let turnstileEl: HTMLDivElement | undefined = $state();
 	let widgetId = $state<string | null>(null);
+
+	// Expandable "Other sign-in methods" state
+	let showOtherMethods = $state(false);
+	let activeMethod = $state<OtherMethod>('email_otp');
+
+	// Email OTP & Invite state
+	let otpEmail = $state('');
+	let otpEmailCode = $state('');
+	let otpEmailStep = $state<'request' | 'verify'>('request');
+	let inviteToken = $state('');
+
+	// SMS OTP state
+	let smsTarget = $state('');
+	let smsCode = $state('');
+	let smsStep = $state<'request' | 'verify'>('request');
+
+	// TOTP state
+	let totpEmail = $state('');
+	let totpLoginCode = $state('');
 
 	// Opt-in Email + Password state
 	let mode = $state<PasswordMode>('login');
@@ -122,6 +173,8 @@
 	let verifToken = $state('');
 	let verifCode = $state('');
 
+	const webauthnSupported = $derived(isWebAuthnSupported());
+
 	$effect(() => {
 		if (typeof window === 'undefined') return;
 		const params = new URLSearchParams(window.location.search);
@@ -130,12 +183,20 @@
 		urlAuthError = mapAllowlistedAuthError(rawCode);
 
 		const action = (params.get('auth_action') || '').trim().toLowerCase();
+		const linkToken = (params.get('token') || '').trim();
+		const linkEmail = (params.get('email') || '').trim();
 		if (action === 'verify' || action === 'reset') {
+			showOtherMethods = true;
+			activeMethod = 'password';
 			mode = action;
-			const linkToken = (params.get('token') || '').trim();
-			const linkEmail = (params.get('email') || '').trim();
 			if (linkToken) verifToken = linkToken;
 			if (linkEmail) email = linkEmail;
+		} else if (action === 'invite') {
+			showOtherMethods = true;
+			activeMethod = 'email_otp';
+			otpEmailStep = 'verify';
+			if (linkToken) inviteToken = linkToken;
+			if (linkEmail) otpEmail = linkEmail;
 		}
 	});
 
@@ -148,6 +209,34 @@
 	const effectivePasswordAuth = $derived(
 		passwordAuthEnabled !== undefined ? Boolean(passwordAuthEnabled) : fetchedPasswordAuth
 	);
+	const effectivePasskey = $derived(
+		passkeyEnabled !== undefined ? Boolean(passkeyEnabled) : fetchedPasskey
+	);
+	const effectiveEmailOtp = $derived(
+		emailOtpEnabled !== undefined ? Boolean(emailOtpEnabled) : fetchedEmailOtp
+	);
+	const effectiveSmsOtp = $derived(
+		smsOtpEnabled !== undefined ? Boolean(smsOtpEnabled) : fetchedSmsOtp
+	);
+	const effectiveTotp = $derived(
+		totpEnabled !== undefined ? Boolean(totpEnabled) : fetchedTotp
+	);
+
+	const availableOtherMethods = $derived.by<OtherMethod[]>(() => {
+		const out: OtherMethod[] = [];
+		if (effectiveEmailOtp || Boolean(inviteToken)) out.push('email_otp');
+		if (effectiveSmsOtp) out.push('sms_otp');
+		if (effectiveTotp) out.push('totp');
+		if (effectivePasswordAuth) out.push('password');
+		return out;
+	});
+
+	$effect(() => {
+		if (availableOtherMethods.length > 0 && !availableOtherMethods.includes(activeMethod)) {
+			activeMethod = availableOtherMethods[0];
+		}
+	});
+
 	const effectiveTagline = $derived(
 		publicSignupEnabled && (!tagline || tagline === DEFAULT_ALLOWLIST_TAGLINE)
 			? DEFAULT_PUBLIC_SIGNUP_TAGLINE
@@ -225,6 +314,12 @@
 		}
 	}
 
+	function selectOtherMethod(m: OtherMethod) {
+		activeMethod = m;
+		errorMsg = '';
+		statusMsg = '';
+	}
+
 	function switchMode(nextMode: PasswordMode) {
 		mode = nextMode;
 		errorMsg = '';
@@ -237,7 +332,7 @@
 		}
 	}
 
-	function finishPasswordSignIn(user?: SessionUser, next?: string) {
+	function finishSignIn(user?: SessionUser, next?: string) {
 		const target = resolveSignInNextPath(next || resolvedNextPath);
 		if (onSignedIn) {
 			onSignedIn(user, target);
@@ -249,11 +344,15 @@
 	}
 
 	$effect(() => {
-		if (
-			(turnstileSiteKey !== undefined && publicSignup !== undefined && passwordAuthEnabled !== undefined) ||
-			!autoFetchAuthConfig ||
-			typeof window === 'undefined'
-		) {
+		const allExplicit =
+			turnstileSiteKey !== undefined &&
+			publicSignup !== undefined &&
+			passwordAuthEnabled !== undefined &&
+			passkeyEnabled !== undefined &&
+			emailOtpEnabled !== undefined &&
+			smsOtpEnabled !== undefined &&
+			totpEnabled !== undefined;
+		if (allExplicit || !autoFetchAuthConfig || typeof window === 'undefined') {
 			return;
 		}
 		let cancelled = false;
@@ -268,6 +367,18 @@
 				}
 				if (passwordAuthEnabled === undefined && typeof cfg.password_auth_enabled === 'boolean') {
 					fetchedPasswordAuth = cfg.password_auth_enabled;
+				}
+				if (passkeyEnabled === undefined && typeof cfg.passkey_enabled === 'boolean') {
+					fetchedPasskey = cfg.passkey_enabled;
+				}
+				if (emailOtpEnabled === undefined && typeof cfg.email_otp_enabled === 'boolean') {
+					fetchedEmailOtp = cfg.email_otp_enabled;
+				}
+				if (smsOtpEnabled === undefined && typeof cfg.sms_otp_enabled === 'boolean') {
+					fetchedSmsOtp = cfg.sms_otp_enabled;
+				}
+				if (totpEnabled === undefined && typeof cfg.totp_enabled === 'boolean') {
+					fetchedTotp = cfg.totp_enabled;
 				}
 			})
 			.catch(() => {
@@ -344,6 +455,190 @@
 		};
 	});
 
+	async function handlePasskeySignIn() {
+		if (passkeyBusy || busy) return;
+		if (!webauthnSupported) {
+			errorMsg = 'Passkeys are not supported in this browser.';
+			return;
+		}
+		passkeyBusy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const begin = await apiFetch<{
+				challenge_id: string;
+				publicKey: Parameters<typeof prepareRequestOptions>[0];
+			}>('/auth/passkey/login/begin', { method: 'POST' });
+
+			const assertion = (await navigator.credentials.get({
+				publicKey: prepareRequestOptions(begin.publicKey)
+			})) as PublicKeyCredential | null;
+
+			if (!assertion) {
+				errorMsg = 'Passkey sign-in was cancelled.';
+				return;
+			}
+
+			const res = await apiFetch<{ ok: boolean; user?: SessionUser }>('/auth/passkey/login/finish', {
+				method: 'POST',
+				body: JSON.stringify({
+					challenge_id: begin.challenge_id,
+					credential: serializeAssertionCredential(assertion)
+				})
+			});
+			finishSignIn(res.user, resolvedNextPath);
+		} catch (err) {
+			if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+				errorMsg = 'Passkey sign-in was cancelled.';
+			} else {
+				errorMsg = mapApiError(err, 'Passkey sign-in failed. Please try again.');
+			}
+		} finally {
+			passkeyBusy = false;
+		}
+	}
+
+	async function handleEmailOtpStart(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		busy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const res = await apiFetch<{ ok: boolean; message?: string }>('/auth/otp/email/start', {
+				method: 'POST',
+				body: JSON.stringify({
+					email: otpEmail.trim(),
+					next: resolvedNextPath,
+					turnstile_token: turnstileToken
+				})
+			});
+			inviteToken = '';
+			otpEmailCode = '';
+			otpEmailStep = 'verify';
+			statusMsg = res.message || 'Check your email for a 1-click sign-in link or 6-digit code.';
+			resetTurnstile();
+		} catch (err) {
+			errorMsg = mapApiError(err, 'Unable to send sign-in email.');
+			resetTurnstile();
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleEmailOtpVerify(event?: SubmitEvent) {
+		event?.preventDefault();
+		if (busy) return;
+		const cleanCode = otpEmailCode.replace(/\D/g, '');
+		if (!inviteToken.trim() && !/^\d{6}$/.test(cleanCode)) {
+			errorMsg = 'Please enter the 6-digit code from your email.';
+			return;
+		}
+		busy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const res = await apiFetch<{ ok: boolean; user?: SessionUser; next?: string }>('/auth/otp/email/verify', {
+				method: 'POST',
+				body: JSON.stringify({
+					email: otpEmail.trim(),
+					token: inviteToken.trim(),
+					code: inviteToken.trim() ? '' : cleanCode,
+					next: resolvedNextPath
+				})
+			});
+			finishSignIn(res.user, res.next);
+		} catch (err) {
+			errorMsg = mapApiError(err, 'Invalid or expired code. Please try again.');
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleSmsOtpStart(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		busy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const res = await apiFetch<{ ok: boolean; message?: string }>('/auth/otp/sms/start', {
+				method: 'POST',
+				body: JSON.stringify({
+					target: smsTarget.trim(),
+					turnstile_token: turnstileToken
+				})
+			});
+			smsCode = '';
+			smsStep = 'verify';
+			statusMsg = res.message || 'Check your text messages for your 6-digit code.';
+			resetTurnstile();
+		} catch (err) {
+			errorMsg = mapApiError(err, 'Unable to send SMS code.');
+			resetTurnstile();
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleSmsOtpVerify(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		const cleanCode = smsCode.replace(/\D/g, '');
+		if (!/^\d{6}$/.test(cleanCode)) {
+			errorMsg = 'Please enter the 6-digit SMS code.';
+			return;
+		}
+		busy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const res = await apiFetch<{ ok: boolean; user?: SessionUser; next?: string }>('/auth/otp/sms/verify', {
+				method: 'POST',
+				body: JSON.stringify({
+					target: smsTarget.trim(),
+					code: cleanCode,
+					next: resolvedNextPath
+				})
+			});
+			finishSignIn(res.user, res.next);
+		} catch (err) {
+			errorMsg = mapApiError(err, 'Invalid or expired SMS code.');
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleTotpLogin(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		const trimmedCode = totpLoginCode.trim();
+		if (!trimmedCode) {
+			errorMsg = 'Please enter your 6-digit authenticator code or recovery code.';
+			return;
+		}
+		busy = true;
+		errorMsg = '';
+		statusMsg = '';
+		try {
+			const res = await apiFetch<{ ok: boolean; user?: SessionUser; next?: string }>('/auth/totp/login', {
+				method: 'POST',
+				body: JSON.stringify({
+					email: totpEmail.trim(),
+					code: trimmedCode,
+					next: resolvedNextPath,
+					turnstile_token: turnstileToken
+				})
+			});
+			finishSignIn(res.user, res.next);
+		} catch (err) {
+			errorMsg = mapApiError(err, 'Invalid authenticator or recovery code.');
+			resetTurnstile();
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function handlePasswordLogin(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy) return;
@@ -360,9 +655,9 @@
 					next: resolvedNextPath
 				})
 			});
-			finishPasswordSignIn(res.user, res.next);
+			finishSignIn(res.user, res.next);
 		} catch (err) {
-			errorMsg = mapPasswordError(err, 'Sign-in failed. Please try again.');
+			errorMsg = mapApiError(err, 'Sign-in failed. Please try again.');
 			resetTurnstile();
 		} finally {
 			busy = false;
@@ -392,7 +687,7 @@
 			statusMsg = res.message || 'Check your email for your verification link or 6-digit code.';
 			resetTurnstile();
 		} catch (err) {
-			errorMsg = mapPasswordError(err, 'Unable to send verification email.');
+			errorMsg = mapApiError(err, 'Unable to send verification email.');
 			resetTurnstile();
 		} finally {
 			busy = false;
@@ -430,9 +725,9 @@
 					next: resolvedNextPath
 				})
 			});
-			finishPasswordSignIn(res.user, res.next);
+			finishSignIn(res.user, res.next);
 		} catch (err) {
-			errorMsg = mapPasswordError(err, 'Could not verify your account.');
+			errorMsg = mapApiError(err, 'Could not verify your account.');
 		} finally {
 			busy = false;
 		}
@@ -460,7 +755,7 @@
 			statusMsg = res.message || 'Check your email for your reset link or 6-digit code.';
 			resetTurnstile();
 		} catch (err) {
-			errorMsg = mapPasswordError(err, 'Unable to send password reset email.');
+			errorMsg = mapApiError(err, 'Unable to send password reset email.');
 			resetTurnstile();
 		} finally {
 			busy = false;
@@ -497,9 +792,9 @@
 					next: resolvedNextPath
 				})
 			});
-			finishPasswordSignIn(res.user, res.next);
+			finishSignIn(res.user, res.next);
 		} catch (err) {
-			errorMsg = mapPasswordError(err, 'Could not reset your password.');
+			errorMsg = mapApiError(err, 'Could not reset your password.');
 		} finally {
 			busy = false;
 		}
@@ -521,7 +816,14 @@
 		}
 	}
 
-	const passwordSubmitBlocked = $derived((turnstileRequired && !turnstileToken) || busy);
+	const turnstileSubmitBlocked = $derived((turnstileRequired && !turnstileToken) || busy);
+
+	const METHOD_LABELS: Record<OtherMethod, string> = {
+		email_otp: 'Email Code',
+		sms_otp: 'SMS Code',
+		totp: 'Authenticator',
+		password: 'Password'
+	};
 </script>
 
 <div class="signin-wrap">
@@ -595,248 +897,487 @@
 				</a>
 			{/if}
 
-			{#if effectivePasswordAuth}
+			{#if effectivePasskey && webauthnSupported}
+				<button
+					type="button"
+					class="mwap-btn signin-passkey"
+					disabled={passkeyBusy || busy}
+					onclick={handlePasskeySignIn}
+				>
+					<span class="passkey-icon" aria-hidden="true">
+						<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+							<circle cx="8" cy="15" r="4" />
+							<path d="M10.85 12.15 19 4" />
+							<path d="m18 5 2 2" />
+							<path d="m15 8 2 2" />
+						</svg>
+					</span>
+					<span>{passkeyBusy ? 'Waiting for passkey…' : 'Sign in with Passkey'}</span>
+				</button>
+			{/if}
+
+			{#if availableOtherMethods.length > 0}
 				<div class="signin-divider" role="separator" aria-label="or">
 					<span>or</span>
 				</div>
 
-				{#if mode === 'login' || mode === 'register'}
-					<div class="pw-tabs" role="tablist" aria-label="Email authentication mode">
-						<button
-							type="button"
-							role="tab"
-							class="mwap-btn pw-tab"
-							class:mwap-btn-primary={mode === 'login'}
-							aria-selected={mode === 'login'}
-							onclick={() => switchMode('login')}
-						>
-							Sign In
-						</button>
-						<button
-							type="button"
-							role="tab"
-							class="mwap-btn pw-tab"
-							class:mwap-btn-primary={mode === 'register'}
-							aria-selected={mode === 'register'}
-							onclick={() => switchMode('register')}
-						>
-							Create Account
-						</button>
-					</div>
-				{/if}
+				<button
+					type="button"
+					class="mwap-btn other-toggle"
+					aria-expanded={showOtherMethods}
+					onclick={() => {
+						showOtherMethods = !showOtherMethods;
+						errorMsg = '';
+					}}
+				>
+					<span>Other sign-in methods</span>
+					<span class="other-chevron" aria-hidden="true">{showOtherMethods ? '▴' : '▾'}</span>
+				</button>
 
-				{#if mode === 'login'}
-					<form class="signin-form" onsubmit={handlePasswordLogin}>
-						<div class="pw-field">
-							<label for="mwap-pw-email">Email</label>
-							<input
-								id="mwap-pw-email"
-								type="email"
-								class="mwap-input"
-								required
-								autocomplete="email"
-								bind:value={email}
-							/>
-						</div>
-						<div class="pw-field">
-							<label for="mwap-pw-password">Password</label>
-							<input
-								id="mwap-pw-password"
-								type="password"
-								class="mwap-input"
-								required
-								autocomplete="current-password"
-								bind:value={password}
-							/>
-						</div>
-						<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={passwordSubmitBlocked}>
-							{busy ? 'Signing in…' : 'Sign In'}
-						</button>
-						<button type="button" class="pw-link-btn" onclick={() => switchMode('forgot')}>
-							Forgot password?
-						</button>
-					</form>
-				{:else if mode === 'register'}
-					<form class="signin-form" onsubmit={handlePasswordRegister}>
-						<div class="pw-field">
-							<label for="mwap-reg-name">Display Name (optional)</label>
-							<input
-								id="mwap-reg-name"
-								type="text"
-								class="mwap-input"
-								maxlength="120"
-								autocomplete="name"
-								bind:value={displayName}
-							/>
-						</div>
-						<div class="pw-field">
-							<label for="mwap-reg-email">Email</label>
-							<input
-								id="mwap-reg-email"
-								type="email"
-								class="mwap-input"
-								required
-								autocomplete="email"
-								bind:value={email}
-							/>
-						</div>
-						<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={passwordSubmitBlocked}>
-							{busy ? 'Sending…' : 'Send Verification Email'}
-						</button>
-					</form>
-				{:else if mode === 'verify'}
-					<form class="signin-form" onsubmit={handlePasswordVerify}>
-						{#if verifToken}
-							<p class="pw-hint">
-								Completing email verification{email ? ` for ${email}` : ''}. Choose a password below.
-							</p>
-						{:else}
-							<div class="pw-field">
-								<label for="mwap-ver-email">Email</label>
-								<input
-									id="mwap-ver-email"
-									type="email"
-									class="mwap-input"
-									required
-									autocomplete="email"
-									bind:value={email}
-								/>
-							</div>
-							<div class="pw-field">
-								<label for="mwap-ver-code">6-Digit Verification Code</label>
-								<input
-									id="mwap-ver-code"
-									type="text"
-									class="mwap-input pw-code-input"
-									inputmode="numeric"
-									autocomplete="one-time-code"
-									maxlength="12"
-									placeholder="123456"
-									required
-									bind:value={verifCode}
-								/>
+				{#if showOtherMethods}
+					<div class="other-panel">
+						{#if availableOtherMethods.length > 1}
+							<div class="method-tabs" role="tablist" aria-label="Other sign-in methods">
+								{#each availableOtherMethods as m (m)}
+									<button
+										type="button"
+										role="tab"
+										class="mwap-btn method-tab"
+										class:mwap-btn-primary={activeMethod === m}
+										aria-selected={activeMethod === m}
+										onclick={() => selectOtherMethod(m)}
+									>
+										{METHOD_LABELS[m]}
+									</button>
+								{/each}
 							</div>
 						{/if}
-						<div class="pw-field">
-							<label for="mwap-ver-pass">Create Password (10+ characters)</label>
-							<input
-								id="mwap-ver-pass"
-								type="password"
-								class="mwap-input"
-								minlength="10"
-								maxlength="128"
-								autocomplete="new-password"
-								required
-								bind:value={password}
-							/>
-						</div>
-						<div class="pw-field">
-							<label for="mwap-ver-confirm">Confirm Password</label>
-							<input
-								id="mwap-ver-confirm"
-								type="password"
-								class="mwap-input"
-								minlength="10"
-								maxlength="128"
-								autocomplete="new-password"
-								required
-								bind:value={confirmPassword}
-							/>
-						</div>
-						<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
-							{busy ? 'Creating account…' : 'Verify & Create Account'}
-						</button>
-						<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
-							Back to Sign In
-						</button>
-					</form>
-				{:else if mode === 'forgot'}
-					<form class="signin-form" onsubmit={handlePasswordForgot}>
-						<p class="pw-hint">Enter your email address and we will send a password reset link and 6-digit code.</p>
-						<div class="pw-field">
-							<label for="mwap-forgot-email">Email</label>
-							<input
-								id="mwap-forgot-email"
-								type="email"
-								class="mwap-input"
-								required
-								autocomplete="email"
-								bind:value={email}
-							/>
-						</div>
-						<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={passwordSubmitBlocked}>
-							{busy ? 'Sending…' : 'Send Reset Email'}
-						</button>
-						<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
-							Back to Sign In
-						</button>
-					</form>
-				{:else if mode === 'reset'}
-					<form class="signin-form" onsubmit={handlePasswordReset}>
-						{#if verifToken}
-							<p class="pw-hint">
-								Resetting password{email ? ` for ${email}` : ''}. Choose a new password below.
-							</p>
-						{:else}
-							<div class="pw-field">
-								<label for="mwap-reset-email">Email</label>
-								<input
-									id="mwap-reset-email"
-									type="email"
-									class="mwap-input"
-									required
-									autocomplete="email"
-									bind:value={email}
-								/>
-							</div>
-							<div class="pw-field">
-								<label for="mwap-reset-code">6-Digit Reset Code</label>
-								<input
-									id="mwap-reset-code"
-									type="text"
-									class="mwap-input pw-code-input"
-									inputmode="numeric"
-									autocomplete="one-time-code"
-									maxlength="12"
-									placeholder="123456"
-									required
-									bind:value={verifCode}
-								/>
-							</div>
+
+						{#if activeMethod === 'email_otp'}
+							{#if inviteToken}
+								<form class="signin-form" onsubmit={handleEmailOtpVerify}>
+									<p class="pw-hint">
+										You have been invited{otpEmail ? ` as ${otpEmail}` : ''}. Click below to sign in immediately.
+									</p>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
+										{busy ? 'Signing in…' : 'Accept Invite & Sign In'}
+									</button>
+									<button
+										type="button"
+										class="pw-link-btn"
+										onclick={() => {
+											inviteToken = '';
+											otpEmailStep = 'verify';
+										}}
+									>
+										Enter a 6-digit code instead
+									</button>
+								</form>
+							{:else if otpEmailStep === 'request'}
+								<form class="signin-form" onsubmit={handleEmailOtpStart}>
+									<p class="pw-hint">We will email you a 1-click sign-in link and a 6-digit code.</p>
+									<div class="pw-field">
+										<label for="mwap-otp-email">Email</label>
+										<input
+											id="mwap-otp-email"
+											type="email"
+											class="mwap-input"
+											required
+											autocomplete="email"
+											bind:value={otpEmail}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+										{busy ? 'Sending…' : 'Email Sign-In Link & Code'}
+									</button>
+									<button
+										type="button"
+										class="pw-link-btn"
+										onclick={() => {
+											otpEmailStep = 'verify';
+											errorMsg = '';
+										}}
+									>
+										Already have a 6-digit code?
+									</button>
+								</form>
+							{:else}
+								<form class="signin-form" onsubmit={handleEmailOtpVerify}>
+									<div class="pw-field">
+										<label for="mwap-otp-ver-email">Email</label>
+										<input
+											id="mwap-otp-ver-email"
+											type="email"
+											class="mwap-input"
+											required
+											autocomplete="email"
+											bind:value={otpEmail}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-otp-ver-code">6-Digit Code</label>
+										<input
+											id="mwap-otp-ver-code"
+											type="text"
+											class="mwap-input pw-code-input"
+											inputmode="numeric"
+											autocomplete="one-time-code"
+											maxlength="12"
+											placeholder="123456"
+											required
+											bind:value={otpEmailCode}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
+										{busy ? 'Verifying…' : 'Verify & Sign In'}
+									</button>
+									<button
+										type="button"
+										class="pw-link-btn"
+										onclick={() => {
+											otpEmailStep = 'request';
+											otpEmailCode = '';
+											errorMsg = '';
+										}}
+									>
+										Send a new email code
+									</button>
+								</form>
+							{/if}
+						{:else if activeMethod === 'sms_otp' && effectiveSmsOtp}
+							{#if smsStep === 'request'}
+								<form class="signin-form" onsubmit={handleSmsOtpStart}>
+									<p class="pw-hint">Enter the phone number or email on your account to receive a 6-digit SMS code.</p>
+									<div class="pw-field">
+										<label for="mwap-sms-target">Phone or Email</label>
+										<input
+											id="mwap-sms-target"
+											type="text"
+											class="mwap-input"
+											required
+											autocomplete="tel"
+											placeholder="+1 555-234-5678"
+											bind:value={smsTarget}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+										{busy ? 'Sending…' : 'Send SMS Code'}
+									</button>
+								</form>
+							{:else}
+								<form class="signin-form" onsubmit={handleSmsOtpVerify}>
+									<div class="pw-field">
+										<label for="mwap-sms-ver-target">Phone or Email</label>
+										<input
+											id="mwap-sms-ver-target"
+											type="text"
+											class="mwap-input"
+											required
+											bind:value={smsTarget}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-sms-ver-code">6-Digit SMS Code</label>
+										<input
+											id="mwap-sms-ver-code"
+											type="text"
+											class="mwap-input pw-code-input"
+											inputmode="numeric"
+											autocomplete="one-time-code"
+											maxlength="12"
+											placeholder="123456"
+											required
+											bind:value={smsCode}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
+										{busy ? 'Verifying…' : 'Verify SMS Code'}
+									</button>
+									<button
+										type="button"
+										class="pw-link-btn"
+										onclick={() => {
+											smsStep = 'request';
+											smsCode = '';
+											errorMsg = '';
+										}}
+									>
+										Send a new SMS code
+									</button>
+								</form>
+							{/if}
+						{:else if activeMethod === 'totp' && effectiveTotp}
+							<form class="signin-form" onsubmit={handleTotpLogin}>
+								<p class="pw-hint">Enter your email and the 6-digit code from your authenticator app (or a recovery code).</p>
+								<div class="pw-field">
+									<label for="mwap-totp-email">Email</label>
+									<input
+										id="mwap-totp-email"
+										type="email"
+										class="mwap-input"
+										required
+										autocomplete="email"
+										bind:value={totpEmail}
+									/>
+								</div>
+								<div class="pw-field">
+									<label for="mwap-totp-code">Authenticator or Recovery Code</label>
+									<input
+										id="mwap-totp-code"
+										type="text"
+										class="mwap-input pw-code-input"
+										autocomplete="one-time-code"
+										maxlength="16"
+										placeholder="123456"
+										required
+										bind:value={totpLoginCode}
+									/>
+								</div>
+								<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+									{busy ? 'Signing in…' : 'Sign In with Authenticator'}
+								</button>
+							</form>
+						{:else if activeMethod === 'password' && effectivePasswordAuth}
+							{#if mode === 'login' || mode === 'register'}
+								<div class="pw-tabs" role="tablist" aria-label="Email authentication mode">
+									<button
+										type="button"
+										role="tab"
+										class="mwap-btn pw-tab"
+										class:mwap-btn-primary={mode === 'login'}
+										aria-selected={mode === 'login'}
+										onclick={() => switchMode('login')}
+									>
+										Sign In
+									</button>
+									<button
+										type="button"
+										role="tab"
+										class="mwap-btn pw-tab"
+										class:mwap-btn-primary={mode === 'register'}
+										aria-selected={mode === 'register'}
+										onclick={() => switchMode('register')}
+									>
+										Create Account
+									</button>
+								</div>
+							{/if}
+
+							{#if mode === 'login'}
+								<form class="signin-form" onsubmit={handlePasswordLogin}>
+									<div class="pw-field">
+										<label for="mwap-pw-email">Email</label>
+										<input
+											id="mwap-pw-email"
+											type="email"
+											class="mwap-input"
+											required
+											autocomplete="email"
+											bind:value={email}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-pw-password">Password</label>
+										<input
+											id="mwap-pw-password"
+											type="password"
+											class="mwap-input"
+											required
+											autocomplete="current-password"
+											bind:value={password}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+										{busy ? 'Signing in…' : 'Sign In'}
+									</button>
+									<button type="button" class="pw-link-btn" onclick={() => switchMode('forgot')}>
+										Forgot password?
+									</button>
+								</form>
+							{:else if mode === 'register'}
+								<form class="signin-form" onsubmit={handlePasswordRegister}>
+									<div class="pw-field">
+										<label for="mwap-reg-name">Display Name (optional)</label>
+										<input
+											id="mwap-reg-name"
+											type="text"
+											class="mwap-input"
+											maxlength="120"
+											autocomplete="name"
+											bind:value={displayName}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-reg-email">Email</label>
+										<input
+											id="mwap-reg-email"
+											type="email"
+											class="mwap-input"
+											required
+											autocomplete="email"
+											bind:value={email}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+										{busy ? 'Sending…' : 'Send Verification Email'}
+									</button>
+								</form>
+							{:else if mode === 'verify'}
+								<form class="signin-form" onsubmit={handlePasswordVerify}>
+									{#if verifToken}
+										<p class="pw-hint">
+											Completing email verification{email ? ` for ${email}` : ''}. Choose a password below.
+										</p>
+									{:else}
+										<div class="pw-field">
+											<label for="mwap-ver-email">Email</label>
+											<input
+												id="mwap-ver-email"
+												type="email"
+												class="mwap-input"
+												required
+												autocomplete="email"
+												bind:value={email}
+											/>
+										</div>
+										<div class="pw-field">
+											<label for="mwap-ver-code">6-Digit Verification Code</label>
+											<input
+												id="mwap-ver-code"
+												type="text"
+												class="mwap-input pw-code-input"
+												inputmode="numeric"
+												autocomplete="one-time-code"
+												maxlength="12"
+												placeholder="123456"
+												required
+												bind:value={verifCode}
+											/>
+										</div>
+									{/if}
+									<div class="pw-field">
+										<label for="mwap-ver-pass">Create Password (10+ characters)</label>
+										<input
+											id="mwap-ver-pass"
+											type="password"
+											class="mwap-input"
+											minlength="10"
+											maxlength="128"
+											autocomplete="new-password"
+											required
+											bind:value={password}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-ver-confirm">Confirm Password</label>
+										<input
+											id="mwap-ver-confirm"
+											type="password"
+											class="mwap-input"
+											minlength="10"
+											maxlength="128"
+											autocomplete="new-password"
+											required
+											bind:value={confirmPassword}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
+										{busy ? 'Creating account…' : 'Verify & Create Account'}
+									</button>
+									<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
+										Back to Sign In
+									</button>
+								</form>
+							{:else if mode === 'forgot'}
+								<form class="signin-form" onsubmit={handlePasswordForgot}>
+									<p class="pw-hint">Enter your email address and we will send a password reset link and 6-digit code.</p>
+									<div class="pw-field">
+										<label for="mwap-forgot-email">Email</label>
+										<input
+											id="mwap-forgot-email"
+											type="email"
+											class="mwap-input"
+											required
+											autocomplete="email"
+											bind:value={email}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={turnstileSubmitBlocked}>
+										{busy ? 'Sending…' : 'Send Reset Email'}
+									</button>
+									<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
+										Back to Sign In
+									</button>
+								</form>
+							{:else if mode === 'reset'}
+								<form class="signin-form" onsubmit={handlePasswordReset}>
+									{#if verifToken}
+										<p class="pw-hint">
+											Resetting password{email ? ` for ${email}` : ''}. Choose a new password below.
+										</p>
+									{:else}
+										<div class="pw-field">
+											<label for="mwap-reset-email">Email</label>
+											<input
+												id="mwap-reset-email"
+												type="email"
+												class="mwap-input"
+												required
+												autocomplete="email"
+												bind:value={email}
+											/>
+										</div>
+										<div class="pw-field">
+											<label for="mwap-reset-code">6-Digit Reset Code</label>
+											<input
+												id="mwap-reset-code"
+												type="text"
+												class="mwap-input pw-code-input"
+												inputmode="numeric"
+												autocomplete="one-time-code"
+												maxlength="12"
+												placeholder="123456"
+												required
+												bind:value={verifCode}
+											/>
+										</div>
+									{/if}
+									<div class="pw-field">
+										<label for="mwap-reset-pass">New Password (10+ characters)</label>
+										<input
+											id="mwap-reset-pass"
+											type="password"
+											class="mwap-input"
+											minlength="10"
+											maxlength="128"
+											autocomplete="new-password"
+											required
+											bind:value={password}
+										/>
+									</div>
+									<div class="pw-field">
+										<label for="mwap-reset-confirm">Confirm Password</label>
+										<input
+											id="mwap-reset-confirm"
+											type="password"
+											class="mwap-input"
+											minlength="10"
+											maxlength="128"
+											autocomplete="new-password"
+											required
+											bind:value={confirmPassword}
+										/>
+									</div>
+									<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
+										{busy ? 'Resetting password…' : 'Reset Password & Sign In'}
+									</button>
+									<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
+										Back to Sign In
+									</button>
+								</form>
+							{/if}
 						{/if}
-						<div class="pw-field">
-							<label for="mwap-reset-pass">New Password (10+ characters)</label>
-							<input
-								id="mwap-reset-pass"
-								type="password"
-								class="mwap-input"
-								minlength="10"
-								maxlength="128"
-								autocomplete="new-password"
-								required
-								bind:value={password}
-							/>
-						</div>
-						<div class="pw-field">
-							<label for="mwap-reset-confirm">Confirm Password</label>
-							<input
-								id="mwap-reset-confirm"
-								type="password"
-								class="mwap-input"
-								minlength="10"
-								maxlength="128"
-								autocomplete="new-password"
-								required
-								bind:value={confirmPassword}
-							/>
-						</div>
-						<button type="submit" class="mwap-btn mwap-btn-primary pw-submit" disabled={busy}>
-							{busy ? 'Resetting password…' : 'Reset Password & Sign In'}
-						</button>
-						<button type="button" class="pw-link-btn" onclick={() => switchMode('login')}>
-							Back to Sign In
-						</button>
-					</form>
+					</div>
 				{/if}
 			{/if}
 
@@ -913,7 +1454,8 @@
 		font-weight: 600;
 	}
 	.signin-actions,
-	.signin-form {
+	.signin-form,
+	.other-panel {
 		display: grid;
 		gap: var(--sp-3);
 	}
@@ -939,17 +1481,36 @@
 	.signin-google {
 		box-sizing: border-box;
 		width: 100%;
+		min-height: var(--touch);
 		text-decoration: none;
 	}
-	.google-badge {
+	.signin-passkey,
+	.other-toggle {
+		box-sizing: border-box;
+		width: 100%;
+		min-height: var(--touch);
+		text-decoration: none;
+	}
+	.other-toggle {
+		justify-content: space-between;
+		font-size: var(--text-sm);
+	}
+	.other-chevron {
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+	}
+	.google-badge,
+	.passkey-icon {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		width: 24px;
 		height: 24px;
+		flex-shrink: 0;
+	}
+	.google-badge {
 		border-radius: var(--r-sm);
 		background: #ffffff;
-		flex-shrink: 0;
 	}
 	.signin-divider {
 		display: flex;
@@ -967,12 +1528,24 @@
 		height: 1px;
 		background: var(--border-subtle);
 	}
+	.method-tabs {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--sp-2);
+	}
+	.method-tab {
+		flex: 1 1 auto;
+		min-height: var(--touch);
+		font-size: var(--text-xs);
+		padding-inline: var(--sp-2);
+	}
 	.pw-tabs {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: var(--sp-2);
 	}
 	.pw-tab {
+		min-height: var(--touch);
 		font-size: var(--text-sm);
 		padding-inline: var(--sp-2);
 	}
@@ -997,6 +1570,7 @@
 	}
 	.pw-submit {
 		width: 100%;
+		min-height: var(--touch);
 	}
 	.pw-link-btn {
 		min-height: var(--touch);
@@ -1012,6 +1586,7 @@
 	.signin-dev {
 		box-sizing: border-box;
 		width: 100%;
+		min-height: var(--touch);
 	}
 	.signin-signup-note {
 		margin: 0;

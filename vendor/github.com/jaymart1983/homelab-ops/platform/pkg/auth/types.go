@@ -18,8 +18,10 @@ var (
 	ErrTokenLocked     = errors.New("verification code locked after too many attempts")
 	ErrUntrustedIssuer = errors.New("untrusted sso issuer")
 	ErrTurnstileFailed = errors.New("turnstile verification failed")
-	ErrRateLimited     = errors.New("rate limit exceeded")
-	ErrSessionNeeded   = errors.New("authentication required")
+	ErrRateLimited           = errors.New("rate limit exceeded")
+	ErrSessionNeeded         = errors.New("authentication required")
+	ErrPasskeyUnavailable    = errors.New("passkey store unavailable")
+	ErrAuthMigrationRequired = errors.New("auth schema migration 0007 required")
 )
 
 // UserProfile holds optional toggleable per-app user profile fields stored in auth.users.profile JSONB.
@@ -100,6 +102,66 @@ type EmailVerificationToken struct {
 	CreatedAt   time.Time
 }
 
+// WebAuthnCredential represents a persisted FIDO2/WebAuthn discoverable passkey bound to a user.
+type WebAuthnCredential struct {
+	ID              string     `json:"id"`
+	UserID          string     `json:"user_id"`
+	CredentialID    []byte     `json:"-"`
+	PublicKey       []byte     `json:"-"`
+	AttestationType string     `json:"attestation_type"`
+	AAGUID          []byte     `json:"-"`
+	SignCount       uint32     `json:"sign_count"`
+	Transports      []string   `json:"transports"`
+	BackupEligible  bool       `json:"backup_eligible"`
+	BackupState     bool       `json:"backup_state"`
+	Label           string     `json:"label"`
+	CreatedAt       time.Time  `json:"created_at"`
+	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
+}
+
+// WebAuthnChallenge stores a single-use serialized WebAuthn ceremony SessionData.
+type WebAuthnChallenge struct {
+	ID          string
+	Challenge   string
+	Purpose     string // "register" or "login"
+	UserID      string // empty for discoverable login
+	SessionData []byte
+	ExpiresAt   time.Time
+	ConsumedAt  *time.Time
+}
+
+// OTPChallenge stores a single-use HMAC-hashed passwordless OTP code and optional magic/invite link token.
+type OTPChallenge struct {
+	ID            string
+	Channel       string // "email", "sms", or "invite"
+	Target        string // normalized email or E.164 phone
+	UserID        string // optional
+	CodeHash      string
+	LinkTokenHash string
+	ExpiresAt     time.Time
+	Attempts      int
+	ConsumedAt    *time.Time
+	CreatedAt     time.Time
+}
+
+// TOTPFactor represents a user's encrypted RFC 6238 TOTP authenticator app factor.
+type TOTPFactor struct {
+	UserID          string
+	SecretEncrypted string
+	Enabled         bool
+	CreatedAt       time.Time
+	VerifiedAt      *time.Time
+	LastUsedStep    int64
+}
+
+// TOTPRecoveryCode represents a single-use HMAC-hashed TOTP recovery code.
+type TOTPRecoveryCode struct {
+	ID       string
+	UserID   string
+	CodeHash string
+	UsedAt   *time.Time
+}
+
 // Store abstracts user, session, OIDC transaction, and audit persistence.
 type Store interface {
 	GetUserByID(ctx context.Context, id string) (*User, error)
@@ -132,6 +194,40 @@ type passwordAuthStore interface {
 	PutEmailVerificationToken(ctx context.Context, tok *EmailVerificationToken) error
 	ConsumeEmailVerificationByToken(ctx context.Context, tokenHash, purpose string, maxAttempts int) (*EmailVerificationToken, error)
 	ConsumeEmailVerificationByCode(ctx context.Context, email, codeHash, purpose string, maxAttempts int) (*EmailVerificationToken, error)
+}
+
+// passkeyStore is an optional Store capability implemented by MemoryStore and PostgresStore
+// for persisting discoverable WebAuthn passkeys and single-use ceremony challenges.
+type passkeyStore interface {
+	PutWebAuthnChallenge(ctx context.Context, ch *WebAuthnChallenge) (*WebAuthnChallenge, error)
+	ConsumeWebAuthnChallenge(ctx context.Context, id, purpose string) (*WebAuthnChallenge, error)
+	CreateWebAuthnCredential(ctx context.Context, cred *WebAuthnCredential) (*WebAuthnCredential, error)
+	ListWebAuthnCredentialsByUser(ctx context.Context, userID string) ([]WebAuthnCredential, error)
+	GetWebAuthnCredentialByCredentialID(ctx context.Context, credentialID []byte) (*WebAuthnCredential, error)
+	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, backupState bool, lastUsedAt time.Time) error
+	DeleteWebAuthnCredential(ctx context.Context, userID, id string) error
+}
+
+// otpStore is an optional Store capability implemented by MemoryStore and PostgresStore
+// for passwordless Email, SMS, and Admin Invite OTP challenges and phone lookup.
+type otpStore interface {
+	PutOTPChallenge(ctx context.Context, ch *OTPChallenge) (*OTPChallenge, error)
+	ConsumeOTPByLinkToken(ctx context.Context, channels []string, linkTokenHash string, maxAttempts int) (*OTPChallenge, error)
+	ConsumeOTPByCode(ctx context.Context, channels []string, target, codeHash string, maxAttempts int) (*OTPChallenge, error)
+	GetUserByPhone(ctx context.Context, normalizedPhone string) (*User, error)
+}
+
+// totpStore is an optional Store capability implemented by MemoryStore and PostgresStore
+// for encrypted RFC 6238 TOTP factors and single-use recovery codes.
+type totpStore interface {
+	UpsertTOTPFactor(ctx context.Context, factor *TOTPFactor) error
+	GetTOTPFactor(ctx context.Context, userID string) (*TOTPFactor, error)
+	EnableTOTPFactor(ctx context.Context, userID string, verifiedAt time.Time, lastUsedStep int64) error
+	AdvanceTOTPLastUsedStep(ctx context.Context, userID string, step int64) (bool, error)
+	DeleteTOTPFactor(ctx context.Context, userID string) error
+	ReplaceTOTPRecoveryCodes(ctx context.Context, userID string, codeHashes []string) error
+	CountUnusedTOTPRecoveryCodes(ctx context.Context, userID string) (int, error)
+	ConsumeTOTPRecoveryCode(ctx context.Context, userID, codeHash string) (bool, error)
 }
 
 type ctxKey struct{}

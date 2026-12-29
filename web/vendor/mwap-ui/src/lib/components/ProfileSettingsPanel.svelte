@@ -14,6 +14,7 @@
 		inferTimezoneFromAddress
 	} from '../timezone.js';
 	import AvatarCropModal from './AvatarCropModal.svelte';
+	import AccountSecurityPanel from './AccountSecurityPanel.svelte';
 
 	interface Props {
 		user?: SessionUser | null;
@@ -527,6 +528,8 @@
 				{loggingOutAll ? 'Signing out…' : 'Sign out all devices'}
 			</button>
 		</div>
+
+		<AccountSecurityPanel autoLoad={autoLoadProfile} />
 	</section>
 </div>
 

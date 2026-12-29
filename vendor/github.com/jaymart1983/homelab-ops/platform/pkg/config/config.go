@@ -55,6 +55,10 @@ type Config struct {
 	AdminEmails         map[string]struct{}
 	AllowPublicSignup   bool
 	PasswordAuthEnabled bool
+	PasskeyEnabled      bool
+	EmailOTPEnabled     bool
+	SMSOTPEnabled       bool
+	TOTPEnabled         bool
 	DefaultUserRole     string
 	SessionDays         int
 	DevLogin            bool
@@ -199,10 +203,12 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil, err
 	}
 
+	publicOrigin := strings.TrimRight(get("APP_PUBLIC_ORIGIN", ""), "/")
+
 	cfg := &Config{
 		AppSlug:                    strings.ToLower(get("APP_SLUG", "")),
 		AppName:                    get("APP_NAME", ""),
-		PublicOrigin:               strings.TrimRight(get("APP_PUBLIC_ORIGIN", ""), "/"),
+		PublicOrigin:               publicOrigin,
 		ListenAddr:                 listenAddr,
 		SessionKey:                 []byte(get("APP_SESSION_KEY", "")),
 		GoogleClientID:             get("GOOGLE_CLIENT_ID", ""),
@@ -211,6 +217,10 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		AdminEmails:                parseEmailSet(get("AUTH_ADMIN_EMAILS", "")),
 		AllowPublicSignup:          parseBool(get("AUTH_ALLOW_PUBLIC_SIGNUP", "")),
 		PasswordAuthEnabled:        parseBool(get("AUTH_PASSWORD_ENABLED", "")),
+		PasskeyEnabled:             parseBoolDefault(get("AUTH_PASSKEY_ENABLED", ""), publicOrigin != ""),
+		EmailOTPEnabled:            parseBoolDefault(get("AUTH_EMAIL_OTP_ENABLED", ""), true),
+		SMSOTPEnabled:              parseBoolDefault(get("AUTH_SMS_OTP_ENABLED", ""), false),
+		TOTPEnabled:                parseBoolDefault(get("AUTH_TOTP_ENABLED", ""), true),
 		DefaultUserRole:            strings.ToLower(get("AUTH_DEFAULT_ROLE", "member")),
 		SessionDays:                sessionDays,
 		DevLogin:                   devLogin,
@@ -656,6 +666,13 @@ func parseProfileFields(raw string) (ProfileFields, error) {
 
 func parseBool(raw string) bool {
 	return raw == "1" || strings.EqualFold(raw, "true") || strings.EqualFold(raw, "yes")
+}
+
+func parseBoolDefault(raw string, def bool) bool {
+	if strings.TrimSpace(raw) == "" {
+		return def
+	}
+	return parseBool(raw)
 }
 
 func normalizeE164(raw string) string {

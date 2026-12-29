@@ -86,7 +86,34 @@ export interface SSOApp {
 	origin: string;
 }
 
-export const PLATFORM_VERSION = 'v0.10.4';
+export const PLATFORM_VERSION = 'v0.11.0';
+
+export interface PasskeyCredential {
+	id: string;
+	user_id?: string;
+	attestation_type?: string;
+	sign_count?: number;
+	transports?: string[];
+	backup_eligible?: boolean;
+	backup_state?: boolean;
+	label: string;
+	created_at: string;
+	last_used_at?: string | null;
+}
+
+export interface SecurityOverviewResponse {
+	passkeys: PasskeyCredential[];
+	totp_enabled: boolean;
+	totp_verified_at?: string | null;
+	recovery_codes_remaining: number;
+	has_password: boolean;
+	has_google: boolean;
+	passkey_available: boolean;
+	email_otp_available: boolean;
+	sms_otp_available: boolean;
+	totp_available: boolean;
+	password_auth_enabled: boolean;
+}
 
 export interface AuthConfigResponse {
 	app_slug: string;
@@ -97,6 +124,10 @@ export interface AuthConfigResponse {
 	sso_enabled: boolean;
 	public_signup_enabled?: boolean;
 	password_auth_enabled?: boolean;
+	passkey_enabled?: boolean;
+	email_otp_enabled?: boolean;
+	sms_otp_enabled?: boolean;
+	totp_enabled?: boolean;
 	version?: string;
 	app_commit?: string;
 	app_version?: string;
@@ -113,6 +144,10 @@ export interface MeResponse {
 	sso_enabled?: boolean;
 	public_signup_enabled?: boolean;
 	password_auth_enabled?: boolean;
+	passkey_enabled?: boolean;
+	email_otp_enabled?: boolean;
+	sms_otp_enabled?: boolean;
+	totp_enabled?: boolean;
 	version?: string;
 	app_commit?: string;
 	app_version?: string;

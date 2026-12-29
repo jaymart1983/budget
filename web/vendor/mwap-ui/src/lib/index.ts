@@ -9,12 +9,23 @@ export {
 	type AuthConfigResponse,
 	type AvatarResponse,
 	type MeResponse,
+	type PasskeyCredential,
 	type ProfileFields,
 	type ProfileResponse,
+	type SecurityOverviewResponse,
 	type SessionUser,
 	type SSOApp,
 	type UserProfile
 } from './api.js';
+export {
+	base64urlToBuffer,
+	bufferToBase64url,
+	isWebAuthnSupported,
+	prepareCreationOptions,
+	prepareRequestOptions,
+	serializeAssertionCredential,
+	serializeRegistrationCredential
+} from './webauthn.js';
 export { themeStore, createThemeStore, ACCENT_PRESETS, type AccentPreset, type SchemePref } from './theme.svelte.js';
 export { createStreamHub, type StreamHub, type StreamMessage } from './stream.js';
 export { parseMarkdownBlocks, type MarkdownBlock } from './markdown.js';
@@ -39,6 +50,7 @@ export {
 export { default as AppShell, type NavItem } from './components/AppShell.svelte';
 export { default as ProfileMenu, type ProfileMenuItem } from './components/ProfileMenu.svelte';
 export { default as AvatarCropModal } from './components/AvatarCropModal.svelte';
+export { default as AccountSecurityPanel } from './components/AccountSecurityPanel.svelte';
 export { default as ProfileSettingsPanel } from './components/ProfileSettingsPanel.svelte';
 export { default as PwaInstallBanner } from './components/PwaInstallBanner.svelte';
 export { default as Dialog } from './components/Dialog.svelte';

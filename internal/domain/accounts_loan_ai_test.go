@@ -164,6 +164,17 @@ func TestSuggestMatchingAccountAndFieldDiffs(t *testing.T) {
 		t.Fatalf("expected match on account 22 via last-4 + institution, got %+v", match)
 	}
 
+	// Conflicting last-4 at the same institution must NOT suggest updating the other loan.
+	otherLoan := map[string]any{
+		"account_name": "Sample Personal Loan",
+		"institution":  "Sample Credit Union",
+		"account_type": "loan",
+		"last_four":    "9912",
+	}
+	if badMatch := suggestMatchingAccount(existing, 0, otherLoan); badMatch != nil {
+		t.Fatalf("expected nil match for different last-4 at same credit union, got %+v", badMatch)
+	}
+
 	diffs := buildAccountFieldDiffs(
 		existing[1],
 		map[string]any{"apr": 6.1, "scheduled_payment": 525.0},

@@ -1094,7 +1094,11 @@ func suggestMatchingAccount(existing []map[string]any, targetAccountID int64, ex
 		aName := strings.ToLower(strings.TrimSpace(toString(a["name"])))
 		aType := strings.ToLower(strings.TrimSpace(toString(a["account_type"])))
 
-		if extLast4 != "" && aLast4 != "" && extLast4 == aLast4 {
+		if extLast4 != "" && aLast4 != "" {
+			if extLast4 != aLast4 {
+				// Conflicting last-4 digits means these are distinct accounts even at the same institution.
+				continue
+			}
 			score += 60
 			reasons = append(reasons, "last-4 match")
 		}
@@ -1115,7 +1119,7 @@ func suggestMatchingAccount(existing []map[string]any, targetAccountID int64, ex
 			score += 10
 		}
 
-		if score > bestScore && score >= 35 {
+		if score > bestScore && score >= 45 {
 			bestScore = score
 			best = a
 			bestReason = strings.Join(reasons, " + ")

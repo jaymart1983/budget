@@ -1067,7 +1067,7 @@
 	.topbar {
 		position: sticky;
 		top: 0;
-		z-index: 30;
+		z-index: 45;
 		min-height: var(--topbar-h);
 		padding: calc(10px + env(safe-area-inset-top, 0px)) 24px 10px;
 		background: var(--topbar-bg);
@@ -1077,15 +1077,16 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		flex-wrap: wrap;
+		gap: 10px;
+		flex-wrap: nowrap;
 	}
 
 	.topbar-left {
 		display: flex;
 		align-items: center;
-		gap: 12px;
+		gap: 10px;
 		min-width: 0;
+		flex: 1 1 auto;
 	}
 
 	.topbar-title {
@@ -1093,13 +1094,36 @@
 		font-weight: 700;
 		letter-spacing: -0.02em;
 		margin: 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.topbar-actions {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		flex-wrap: wrap;
+		gap: 8px;
+		flex-wrap: nowrap;
+		flex-shrink: 0;
+	}
+
+	.topbar-profile-pin {
+		flex-shrink: 0;
+		display: inline-flex;
+		align-items: center;
+	}
+
+	.topbar-scan-btn {
+		white-space: nowrap;
+		flex-shrink: 0;
+	}
+
+	.page-month-bar {
+		display: flex;
+		align-items: center;
+		justify-content: flex-start;
+		margin-bottom: -6px;
 	}
 
 	.month-picker {
@@ -1184,21 +1208,50 @@
 
 		.main-wrap {
 			margin-left: 0;
+			padding-top: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));
 			padding-bottom: calc(var(--bottomnav-h) + env(safe-area-inset-bottom, 0px) + 12px);
 		}
 
 		.topbar {
-			padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+			position: fixed;
+			top: 0;
+			left: 0;
+			right: 0;
+			z-index: 50;
+			height: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));
+			padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+			flex-wrap: nowrap;
+		}
+
+		.topbar-title {
+			font-size: 16px;
+		}
+
+		.topbar-actions {
+			gap: 6px;
+			flex-wrap: nowrap;
+			flex-shrink: 0;
+		}
+
+		.topbar-theme-wrap {
+			display: none;
+		}
+
+		.topbar-scan-btn {
+			padding: 6px 10px;
+			font-size: 12.5px;
 		}
 
 		.content {
-			padding: 14px 14px 28px;
+			padding: 12px 12px 28px;
 			gap: 14px;
 		}
 
 		.bottom-nav {
 			position: fixed;
-			inset: auto 0 0 0;
+			left: 0;
+			right: 0;
+			bottom: 0;
 			z-index: 50;
 			display: grid;
 			grid-template-columns: repeat(5, 1fr);

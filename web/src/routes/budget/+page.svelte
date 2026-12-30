@@ -411,9 +411,16 @@
 	let linkMinAmount = $state('');
 	let linkMaxAmount = $state('');
 	let linkAccountId = $state('');
-	let linkCashflowOnly = $state(true);
+	let linkCashflowOnly = $state(false);
+	let linkSuggestions = $state<LinkSearchTransaction[]>([]);
 	let linkTxs = $state<LinkSearchTransaction[]>([]);
+	let linkTotal = $state(0);
+	let linkHasMore = $state(false);
+	let linkOffset = $state(0);
 	let linkLoading = $state(false);
+	let linkLoadingMore = $state(false);
+	const LINK_PAGE_SIZE = 50;
+	let linkSearchTimer: ReturnType<typeof setTimeout> | null = null;
 	let linkSelectedIds = $state<number[]>([]);
 	let linkSelectedMap = $state<Record<number, LinkedTxBrief>>({});
 	let linkPattern = $state('');
@@ -948,19 +955,23 @@
 		linkModalTarget = { kind: 'line', line };
 		linkSelectedIds = ids;
 		linkSelectedMap = map;
-		linkSearch = existingPattern;
+		linkSearch = '';
 		linkDateFrom = '';
 		linkDateTo = '';
 		linkMinAmount = '';
 		linkMaxAmount = '';
 		linkAccountId = '';
-		linkCashflowOnly = true;
+		linkCashflowOnly = false;
+		linkSuggestions = [];
 		linkPattern = existingPattern || firstSelectedMerchant;
 		linkPatternDirty = Boolean(existingPattern);
 		linkUpdatePattern = line.recurring_bill_id != null;
 		linkGroupAll = Boolean(line.group_all_matches || existing.length > 1);
 		linkGroupAllDirty = false;
-		await searchLinkTransactions();
+		await Promise.all([
+			loadLinkSuggestions(existingPattern || line.name, Number(line.expected_amount || 0)),
+			searchLinkTransactions(false)
+		]);
 	}
 
 	async function openMainLinkModal(bill: MainBudgetItem) {
@@ -982,25 +993,82 @@
 		linkModalTarget = { kind: 'main', bill };
 		linkSelectedIds = ids;
 		linkSelectedMap = map;
-		linkSearch = existingPattern;
+		linkSearch = '';
 		linkDateFrom = '';
 		linkDateTo = '';
 		linkMinAmount = '';
 		linkMaxAmount = '';
 		linkAccountId = '';
-		linkCashflowOnly = true;
+		linkCashflowOnly = false;
+		linkSuggestions = [];
 		linkPattern = existingPattern || firstSelectedMerchant;
 		linkPatternDirty = Boolean(existingPattern);
 		linkUpdatePattern = true;
 		linkGroupAll = Boolean(bill.group_all_matches || existing.length > 1);
 		linkGroupAllDirty = false;
-		await searchLinkTransactions();
+		await Promise.all([
+			loadLinkSuggestions(existingPattern || bill.name, Number(bill.expected_amount || 0)),
+			searchLinkTransactions(false)
+		]);
 	}
 
-	async function searchLinkTransactions() {
-		linkLoading = true;
+	async function loadLinkSuggestions(queryHint: string, expectedAmt: number) {
+		const cleaned = queryHint.trim();
+		if (!cleaned && expectedAmt <= 0) {
+			linkSuggestions = [];
+			return;
+		}
 		try {
-			const params = new URLSearchParams({ limit: '500' });
+			const params = new URLSearchParams({ limit: '8', offset: '0' });
+			if (cleaned) {
+				params.set('q', cleaned);
+			} else if (expectedAmt > 0) {
+				params.set('min_amount', String(Math.max(0, Number((expectedAmt * 0.8).toFixed(2)))));
+				params.set('max_amount', String(Number((expectedAmt * 1.2).toFixed(2))));
+			}
+			const res = await apiFetch<{ items?: LinkSearchTransaction[] }>(
+				`/api/transactions?${params.toString()}`
+			);
+			let found = res.items ?? [];
+			if (found.length === 0 && cleaned && expectedAmt > 0) {
+				const fallbackParams = new URLSearchParams({
+					limit: '6',
+					offset: '0',
+					min_amount: String(Math.max(0, Number((expectedAmt * 0.85).toFixed(2)))),
+					max_amount: String(Number((expectedAmt * 1.15).toFixed(2)))
+				});
+				const fbRes = await apiFetch<{ items?: LinkSearchTransaction[] }>(
+					`/api/transactions?${fallbackParams.toString()}`
+				);
+				found = fbRes.items ?? [];
+			}
+			linkSuggestions = found.slice(0, 6);
+		} catch {
+			linkSuggestions = [];
+		}
+	}
+
+	function scheduleLinkSearch() {
+		if (linkSearchTimer) clearTimeout(linkSearchTimer);
+		linkSearchTimer = setTimeout(() => {
+			void searchLinkTransactions(false);
+		}, 250);
+	}
+
+	async function searchLinkTransactions(append = false) {
+		if (append) {
+			if (linkLoadingMore || !linkHasMore) return;
+			linkLoadingMore = true;
+		} else {
+			linkLoading = true;
+			linkOffset = 0;
+		}
+		const nextOffset = append ? linkOffset : 0;
+		try {
+			const params = new URLSearchParams({
+				limit: String(LINK_PAGE_SIZE),
+				offset: String(nextOffset)
+			});
 			if (linkSearch.trim()) params.set('q', linkSearch.trim());
 			if (linkDateFrom) params.set('date_from', linkDateFrom);
 			if (linkDateTo) params.set('date_to', linkDateTo);
@@ -1008,11 +1076,21 @@
 			if (linkMaxAmount.trim() !== '') params.set('max_amount', linkMaxAmount.trim());
 			if (linkAccountId) params.set('account_id', linkAccountId);
 			if (linkCashflowOnly) params.set('cashflow_only', 'true');
-			const res = await apiFetch<{ items?: LinkSearchTransaction[] }>(
-				`/api/transactions?${params.toString()}`
-			);
+			const res = await apiFetch<{
+				items?: LinkSearchTransaction[];
+				total?: number;
+				has_more?: boolean;
+			}>(`/api/transactions?${params.toString()}`);
 			const items = res.items ?? [];
-			linkTxs = items;
+			if (append) {
+				const seen = new Set(linkTxs.map((t) => t.id));
+				linkTxs = [...linkTxs, ...items.filter((t) => !seen.has(t.id))];
+			} else {
+				linkTxs = items;
+			}
+			linkOffset = nextOffset + items.length;
+			linkTotal = Number(res.total ?? linkTxs.length);
+			linkHasMore = Boolean(res.has_more ?? linkTxs.length < linkTotal);
 			// Refresh cached details for any selected tx appearing in results
 			if (linkSelectedIds.length > 0) {
 				const selectedSet = new Set(linkSelectedIds);
@@ -1039,6 +1117,15 @@
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to load transactions', 'err');
 		} finally {
 			linkLoading = false;
+			linkLoadingMore = false;
+		}
+	}
+
+	function handleLinkListScroll(e: Event) {
+		const el = e.currentTarget as HTMLDivElement;
+		if (!linkHasMore || linkLoadingMore || linkLoading) return;
+		if (el.scrollHeight - el.scrollTop - el.clientHeight < 90) {
+			void searchLinkTransactions(true);
 		}
 	}
 
@@ -1082,8 +1169,8 @@
 		linkMinAmount = '';
 		linkMaxAmount = '';
 		linkAccountId = '';
-		linkCashflowOnly = true;
-		void searchLinkTransactions();
+		linkCashflowOnly = false;
+		void searchLinkTransactions(false);
 	}
 
 	async function submitLinkTransactions() {
@@ -3372,21 +3459,22 @@
 				class="link-filter-box"
 				onsubmit={(e) => {
 					e.preventDefault();
-					void searchLinkTransactions();
+					void searchLinkTransactions(false);
 				}}
 			>
 				<div class="row" style="gap: 8px;">
 					<input
 						type="search"
 						style="flex: 1; min-width: 180px;"
-						placeholder="Search merchant, description, or notes…"
+						placeholder="Search entire ledger: merchant, description, amount, category, account, or date…"
 						bind:value={linkSearch}
+						oninput={scheduleLinkSearch}
 					/>
 					<select
 						aria-label="Filter by account"
 						style="width: auto; min-width: 170px; max-width: 240px;"
 						bind:value={linkAccountId}
-						onchange={() => void searchLinkTransactions()}
+						onchange={() => void searchLinkTransactions(false)}
 					>
 						<option value="">All Accounts</option>
 						{#each accounts as a (a.id)}
@@ -3396,7 +3484,7 @@
 					<button type="submit" class="btn btn-primary btn-sm" disabled={linkLoading}>
 						{linkLoading ? 'Searching…' : 'Search'}
 					</button>
-					{#if linkSearch || linkDateFrom || linkDateTo || linkMinAmount || linkMaxAmount || linkAccountId || !linkCashflowOnly}
+					{#if linkSearch || linkDateFrom || linkDateTo || linkMinAmount || linkMaxAmount || linkAccountId || linkCashflowOnly}
 						<button type="button" class="btn btn-ghost btn-sm" onclick={clearLinkFilters}>
 							Reset
 						</button>
@@ -3410,7 +3498,7 @@
 							id="link-date-from"
 							type="date"
 							bind:value={linkDateFrom}
-							onchange={() => void searchLinkTransactions()}
+							onchange={() => void searchLinkTransactions(false)}
 						/>
 					</div>
 					<div class="field">
@@ -3419,7 +3507,7 @@
 							id="link-date-to"
 							type="date"
 							bind:value={linkDateTo}
-							onchange={() => void searchLinkTransactions()}
+							onchange={() => void searchLinkTransactions(false)}
 						/>
 					</div>
 					<div class="field">
@@ -3451,12 +3539,12 @@
 						<input
 							type="checkbox"
 							bind:checked={linkCashflowOnly}
-							onchange={() => void searchLinkTransactions()}
+							onchange={() => void searchLinkTransactions(false)}
 						/>
 						<span>Cashflow accounts only</span>
 					</label>
 					<span class="dim num" style="font-size: 11.5px;">
-						{linkTxs.length} {linkTxs.length === 1 ? 'result' : 'results'}
+						Showing {linkTxs.length} of {linkTotal} in ledger
 					</span>
 				</div>
 			</form>
@@ -3482,14 +3570,56 @@
 				{/if}
 			</div>
 
-			<!-- Multi-Select Transaction Results -->
-			<div class="link-tx-list">
+			<!-- Multi-Select Scrollable Entire-Ledger Results (with Smart Suggestions at Top) -->
+			<div class="link-tx-list" onscroll={handleLinkListScroll}>
+				{#if !linkSearch.trim() && linkSuggestions.length > 0}
+					<div class="link-section-label">Smart Suggested Matches</div>
+					{#each linkSuggestions as tx (`sug-${tx.id}`)}
+						{@const isSelected = linkSelectedIds.includes(tx.id)}
+						{@const isNonCashflow = tx.is_cashflow_account === false}
+						<label class="link-tx-row suggested-row" class:selected={isSelected}>
+							<input
+								type="checkbox"
+								class="link-tx-check"
+								checked={isSelected}
+								onchange={() => toggleLinkTxSelection(tx)}
+							/>
+							<div style="min-width: 0; flex: 1;">
+								<div class="row" style="gap: 6px;">
+									<span style="font-weight: 600;">{tx.merchant_name || tx.description}</span>
+									<span class="badge badge-green">Suggested</span>
+								</div>
+								<div class="dim" style="font-size: 12px;">
+									<span class="num">{fmtDate(tx.posted_date)}</span>
+									{#if tx.account_code || tx.account_name}
+										· {tx.account_code || tx.account_name}
+									{/if}
+									{#if tx.category_name}
+										· {tx.category_name}
+									{/if}
+								</div>
+							</div>
+							<strong
+								class="num"
+								class:dim={isNonCashflow}
+								class:pos={!isNonCashflow && Number(tx.amount) > 0}
+								class:neg={!isNonCashflow && Number(tx.amount) < 0}
+								style="white-space: nowrap; flex-shrink: 0;"
+							>
+								{fmtSignedMoney(tx.amount)}
+							</strong>
+						</label>
+					{/each}
+					<div class="link-section-label" style="margin-top: 6px;">
+						All Ledger Transactions ({linkTotal})
+					</div>
+				{/if}
+
 				{#if linkLoading}
-					<p class="muted" style="margin: 10px 0;">Loading transactions…</p>
+					<p class="muted" style="margin: 10px 0;">Loading ledger transactions…</p>
 				{:else if linkTxs.length === 0}
 					<div class="empty-state" style="padding: 18px;">
-						No matching transactions found. Try broadening the date or dollar range, or uncheck
-						<strong>Cashflow accounts only</strong>.
+						No matching transactions found across the ledger. Try adjusting your search or filters.
 					</div>
 				{:else}
 					{#each linkTxs as tx (tx.id)}
@@ -3520,6 +3650,9 @@
 									{#if tx.account_code || tx.account_name}
 										· {tx.account_code || tx.account_name}
 									{/if}
+									{#if tx.category_name}
+										· {tx.category_name}
+									{/if}
 									{#if tx.description && tx.description !== tx.merchant_name}
 										· {tx.description}
 									{/if}
@@ -3536,6 +3669,21 @@
 							</strong>
 						</label>
 					{/each}
+
+					{#if linkHasMore}
+						<div style="padding: 10px 4px; text-align: center;">
+							<button
+								type="button"
+								class="btn btn-sm"
+								disabled={linkLoadingMore}
+								onclick={() => void searchLinkTransactions(true)}
+							>
+								{linkLoadingMore
+									? 'Loading more…'
+									: `Load More (${Math.max(0, linkTotal - linkTxs.length)} more in ledger)`}
+							</button>
+						</div>
+					{/if}
 				{/if}
 			</div>
 
@@ -3547,7 +3695,7 @@
 						<input
 							id="link-merchant-pattern"
 							type="text"
-							placeholder="e.g. US MOBILE, PENNYMAC, VENMO"
+							placeholder="e.g. SAMPLE UTILITY, AUTO LOAN, RENT"
 							bind:value={linkPattern}
 							oninput={() => (linkPatternDirty = true)}
 						/>
@@ -4483,12 +4631,28 @@
 	.link-tx-list {
 		display: flex;
 		flex-direction: column;
-		max-height: 300px;
+		max-height: min(44dvh, 380px);
 		overflow-y: auto;
+		-webkit-overflow-scrolling: touch;
+		overscroll-behavior: contain;
 		border: 1px solid var(--border);
 		border-radius: 11px;
 		padding: 4px 8px;
 		background: var(--surface-2);
+	}
+
+	.link-section-label {
+		font-size: 11px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.05em;
+		color: var(--text-muted);
+		padding: 6px 6px 4px;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.suggested-row {
+		background: color-mix(in oklab, var(--emerald-bg) 55%, transparent);
 	}
 
 	.link-tx-row {

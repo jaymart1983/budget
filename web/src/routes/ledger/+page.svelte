@@ -16,6 +16,7 @@
 		type Transaction
 	} from '$lib/api';
 	import { appState, type IntakeHint } from '$lib/state.svelte';
+	import TransactionEditModal from '$lib/components/TransactionEditModal.svelte';
 
 	interface IntakeDocument {
 		id: number;
@@ -71,6 +72,13 @@
 	let loadingTx = $state(true);
 	let txError = $state('');
 	let togglingReimbId = $state<number | null>(null);
+	let editingTx = $state<LedgerTransaction | null>(null);
+
+	function handleTxModalSaved(updated: Transaction) {
+		transactions = transactions.map((row) =>
+			row.id === updated.id ? { ...row, ...updated } : row
+		);
+	}
 
 	// Transaction filters
 	let search = $state('');
@@ -956,7 +964,7 @@
 				your date or dollar range, adding a manual entry, or importing CSV/OFX.
 			</div>
 		{:else}
-			<div class="table-wrap">
+			<div class="table-wrap ledger-tx-desktop">
 				<table>
 					<thead>
 						<tr>
@@ -971,7 +979,10 @@
 					<tbody>
 						{#each transactions as tx (tx.id)}
 							{@const isNonCashflow = tx.is_cashflow_account === false}
-							<tr>
+							<tr
+								class="clickable-tx-row"
+								onclick={() => (editingTx = tx)}
+							>
 								<td class="num muted" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 								<td>
 									<span class="badge badge-sky">{tx.account_code || `#${tx.account_id}`}</span>
@@ -981,8 +992,13 @@
 									{#if tx.description && tx.description !== tx.merchant_name}
 										<div class="dim" style="font-size: 12px;">{tx.description}</div>
 									{/if}
+									{#if tx.budget_line_name}
+										<div style="margin-top: 3px;">
+											<span class="badge badge-sky">Budget: {tx.budget_line_name}</span>
+										</div>
+									{/if}
 								</td>
-								<td style="min-width: 185px;">
+								<td style="min-width: 185px;" onclick={(e) => e.stopPropagation()}>
 									<select
 										aria-label="Category for {tx.merchant_name}"
 										value={tx.category_id ? String(tx.category_id) : ''}
@@ -996,7 +1012,7 @@
 										{/each}
 									</select>
 								</td>
-								<td>
+								<td onclick={(e) => e.stopPropagation()}>
 									<div class="row" style="gap: 5px;">
 										{#if isNonCashflow}
 											<span class="badge">Non-Cashflow</span>
@@ -1050,6 +1066,47 @@
 						{/each}
 					</tbody>
 				</table>
+			</div>
+
+			<!-- Mobile 2-line responsive ledger cards (Amount never clipped) -->
+			<div class="ledger-tx-mobile">
+				{#each transactions as tx (tx.id)}
+					{@const isNonCashflow = tx.is_cashflow_account === false}
+					<button
+						type="button"
+						class="mobile-tx-card"
+						onclick={() => (editingTx = tx)}
+					>
+						<div class="mobile-tx-top">
+							<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+							<strong
+								class="mobile-tx-amt num"
+								class:dim={isNonCashflow}
+								class:pos={!isNonCashflow && Number(tx.amount) > 0}
+								class:neg={!isNonCashflow && Number(tx.amount) < 0}
+							>
+								{fmtSignedMoney(tx.amount)}
+							</strong>
+						</div>
+						<div class="mobile-tx-meta">
+							<span class="num">{fmtDate(tx.posted_date)}</span>
+							<span class="badge badge-sky">{tx.account_code || `#${tx.account_id}`}</span>
+							<span class="badge">{tx.category_name || 'Uncategorized'}</span>
+							{#if tx.budget_line_name}
+								<span class="badge badge-sky">Budget: {tx.budget_line_name}</span>
+							{/if}
+							{#if tx.is_transfer}
+								<span class="badge badge-violet">Transfer</span>
+							{/if}
+							{#if tx.is_reimbursement}
+								<span class="badge badge-sky">Reimbursable</span>
+							{/if}
+							{#if tx.is_pending}
+								<span class="badge badge-amber">Pending</span>
+							{/if}
+						</div>
+					</button>
+				{/each}
 			</div>
 		{/if}
 	</section>
@@ -1987,4 +2044,77 @@
 			align-items: stretch;
 		}
 	}
+
+	.clickable-tx-row {
+		cursor: pointer;
+	}
+	.clickable-tx-row:hover {
+		background: var(--surface-hover);
+	}
+	.ledger-tx-mobile {
+		display: none;
+	}
+	.mobile-tx-card {
+		width: 100%;
+		text-align: left;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 11px;
+		padding: 10px 12px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		color: inherit;
+		cursor: pointer;
+		font: inherit;
+	}
+	.mobile-tx-card:active {
+		background: var(--surface-hover);
+	}
+	.mobile-tx-top {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 10px;
+		width: 100%;
+	}
+	.mobile-tx-merchant {
+		font-weight: 600;
+		font-size: 13.5px;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mobile-tx-amt {
+		font-weight: 700;
+		font-size: 14px;
+		flex-shrink: 0;
+		white-space: nowrap;
+	}
+	.mobile-tx-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 5px;
+		font-size: 11.5px;
+		color: var(--text-muted);
+	}
+	@media (max-width: 720px) {
+		.ledger-tx-desktop {
+			display: none;
+		}
+		.ledger-tx-mobile {
+			display: flex;
+			flex-direction: column;
+			gap: 8px;
+		}
+	}
 </style>
+
+<TransactionEditModal
+	transaction={editingTx}
+	{categories}
+	onClose={() => (editingTx = null)}
+	onSaved={handleTxModalSaved}
+/>

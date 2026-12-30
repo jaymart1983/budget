@@ -982,7 +982,27 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		p1 := addArg(like)
 		p2 := addArg(like)
 		p3 := addArg(like)
-		where = append(where, fmt.Sprintf("(t.merchant_name ILIKE %s OR t.description ILIKE %s OR t.notes ILIKE %s)", p1, p2, p3))
+		p4 := addArg(like)
+		p5 := addArg(like)
+		p6 := addArg(like)
+		p7 := addArg(like)
+		p8 := addArg(like)
+		clauses := []string{
+			fmt.Sprintf("t.merchant_name ILIKE %s", p1),
+			fmt.Sprintf("t.description ILIKE %s", p2),
+			fmt.Sprintf("t.notes ILIKE %s", p3),
+			fmt.Sprintf("COALESCE(c.name, '') ILIKE %s", p4),
+			fmt.Sprintf("a.name ILIKE %s", p5),
+			fmt.Sprintf("a.code ILIKE %s", p6),
+			fmt.Sprintf("TO_CHAR(t.posted_date, 'YYYY-MM-DD') ILIKE %s", p7),
+			fmt.Sprintf("CAST(ABS(t.amount) AS TEXT) ILIKE %s", p8),
+		}
+		numClean := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(qText), "$", ""), ",", "")
+		if amtVal, err := strconv.ParseFloat(numClean, 64); err == nil && amtVal != 0 {
+			pAmt := addArg(round2(math.Abs(amtVal)))
+			clauses = append(clauses, fmt.Sprintf("ABS(ABS(t.amount) - %s) < 0.01", pAmt))
+		}
+		where = append(where, "("+strings.Join(clauses, " OR ")+")")
 	}
 	if accountID != nil {
 		where = append(where, "t.account_id = "+addArg(*accountID))
@@ -1055,7 +1075,17 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 			COALESCE(c.kind, 'expense') AS category_kind,
 			COALESCE(c.name, 'Uncategorized') AS category_name,
 			COALESCE(c.color, '#94a3b8') AS category_color,
-			(SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id
+			(SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id,
+			(SELECT mbl.id
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_id,
+			(SELECT mbl.name
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_name
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
@@ -1120,6 +1150,9 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		"items":                 txs,
 		"transactions":          txs,
 		"total":                 total,
+		"limit":                 limit,
+		"offset":                offset,
+		"has_more":              int64(offset+len(txs)) < total,
 		"reimbursement_summary": reimbursementSummary,
 		"categories":            categories,
 		"rules":                 rules,
@@ -1317,7 +1350,21 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 		updates["is_pending"] = v
 	}
 
-	if len(updates) == 0 {
+	_, budgetLineExplicitlySet := raw["budget_line_id"]
+	var targetBudgetLineID int64
+	if budgetLineExplicitlySet {
+		if v, ok, err := alParseFlexInt64(raw["budget_line_id"]); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid budget_line_id")
+			return
+		} else if ok && v > 0 {
+			targetBudgetLineID = v
+		}
+	}
+	createRule, _, _ := alParseFlexBool(raw["create_rule"])
+	rulePattern, _, _ := alParseFlexString(raw["rule_pattern"])
+	rulePattern = strings.TrimSpace(rulePattern)
+
+	if len(updates) == 0 && !budgetLineExplicitlySet && !createRule {
 		writeErr(w, http.StatusBadRequest, "No fields to update")
 		return
 	}
@@ -1382,33 +1429,230 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	cols := make([]string, 0, len(updates))
-	for k := range updates {
-		cols = append(cols, k)
-	}
-	sort.Strings(cols)
+	var updated map[string]any
+	if len(updates) > 0 {
+		cols := make([]string, 0, len(updates))
+		for k := range updates {
+			cols = append(cols, k)
+		}
+		sort.Strings(cols)
 
-	sets := make([]string, 0, len(cols)+1)
-	args := make([]any, 0, len(cols)+1)
-	for _, col := range cols {
-		args = append(args, updates[col])
-		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
-	}
-	sets = append(sets, "updated_at = NOW()")
-	args = append(args, txID)
+		sets := make([]string, 0, len(cols)+1)
+		args := make([]any, 0, len(cols)+1)
+		for _, col := range cols {
+			args = append(args, updates[col])
+			sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+		}
+		sets = append(sets, "updated_at = NOW()")
+		args = append(args, txID)
 
-	query := fmt.Sprintf("UPDATE fin.transactions SET %s WHERE id = $%d RETURNING *", strings.Join(sets, ", "), len(args))
-	updated, err := alTxQueryRowMap(ctx, tx, query, args...)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		query := fmt.Sprintf("UPDATE fin.transactions SET %s WHERE id = $%d RETURNING *", strings.Join(sets, ", "), len(args))
+		updated, err = alTxQueryRowMap(ctx, tx, query, args...)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		updated, err = alTxQueryRowMap(ctx, tx, "SELECT * FROM fin.transactions WHERE id = $1", txID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	// Sync attached monthly budget line (link / switch / unlink) when budget_line_id is specified.
+	if budgetLineExplicitlySet {
+		// Find any currently linked monthly budget lines for this transaction so we can recompute them.
+		prevLines, err := alTxQueryRowsMaps(ctx, tx, `
+			SELECT DISTINCT mbl.id
+			FROM fin.monthly_budget_lines mbl
+			LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = $1
+			WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = $1
+		`, txID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		affectedLines := make(map[int64]bool)
+		for _, pl := range prevLines {
+			lid := toInt64(pl["id"])
+			if lid > 0 && lid != targetBudgetLineID {
+				affectedLines[lid] = true
+			}
+		}
+
+		// Remove previous links to other budget lines
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM fin.monthly_line_transactions
+			WHERE transaction_id = $1 AND monthly_budget_line_id <> $2
+		`, txID, targetBudgetLineID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE fin.monthly_budget_lines
+			SET matched_transaction_id = NULL, updated_at = NOW()
+			WHERE matched_transaction_id = $1 AND id <> $2
+		`, txID, targetBudgetLineID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		if targetBudgetLineID > 0 {
+			var lineExists int64
+			if err := tx.QueryRow(ctx, `SELECT id FROM fin.monthly_budget_lines WHERE id = $1`, targetBudgetLineID).Scan(&lineExists); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					writeErr(w, http.StatusNotFound, "Budget line not found")
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			// Preserve any legacy matched_transaction_id on the target line before adding the new one.
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+				SELECT id, matched_transaction_id FROM fin.monthly_budget_lines
+				WHERE id = $1 AND matched_transaction_id IS NOT NULL
+				ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+			`, targetBudgetLineID)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO fin.monthly_line_transactions (monthly_budget_line_id, transaction_id)
+				VALUES ($1, $2)
+				ON CONFLICT (monthly_budget_line_id, transaction_id) DO NOTHING
+			`, targetBudgetLineID, txID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			affectedLines[targetBudgetLineID] = true
+		}
+
+		// Recompute actual_amount, is_paid, paid_date, matched_transaction_id on all affected budget lines.
+		for lid := range affectedLines {
+			agg, err := alTxQueryRowMap(ctx, tx, `
+				SELECT
+					COUNT(t.id) AS cnt,
+					COALESCE(SUM(ABS(t.amount)), 0) AS total_abs,
+					MAX(t.posted_date) AS latest_date,
+					(SELECT t2.id
+					 FROM fin.monthly_line_transactions m2
+					 JOIN fin.transactions t2 ON t2.id = m2.transaction_id
+					 WHERE m2.monthly_budget_line_id = $1
+					 ORDER BY t2.posted_date DESC, t2.id DESC LIMIT 1) AS latest_tx_id
+				FROM fin.monthly_line_transactions mlt
+				JOIN fin.transactions t ON t.id = mlt.transaction_id
+				WHERE mlt.monthly_budget_line_id = $1
+			`, lid)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			cnt := toInt64(agg["cnt"])
+			if cnt > 0 {
+				if _, err := tx.Exec(ctx, `
+					UPDATE fin.monthly_budget_lines
+					SET actual_amount = $1,
+					    is_paid = TRUE,
+					    paid_date = $2,
+					    matched_transaction_id = $3,
+					    updated_at = NOW()
+					WHERE id = $4
+				`, round2(toFloat(agg["total_abs"])), agg["latest_date"], agg["latest_tx_id"], lid); err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `
+					UPDATE fin.monthly_budget_lines
+					SET actual_amount = NULL,
+					    is_paid = FALSE,
+					    paid_date = NULL,
+					    matched_transaction_id = NULL,
+					    updated_at = NOW()
+					WHERE id = $1
+				`, lid); err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+			}
+		}
+	}
+
+	// Optional "Apply to future transactions / create rule" toggle.
+	ruleCreated := false
+	if createRule && updated["category_id"] != nil {
+		pat := rulePattern
+		if pat == "" {
+			pat = strings.TrimSpace(toString(updated["merchant_name"]))
+		}
+		if pat == "" {
+			pat = strings.TrimSpace(toString(updated["description"]))
+		}
+		if pat != "" {
+			catID := toInt64(updated["category_id"])
+			var existingRuleID int64
+			err := tx.QueryRow(ctx, `
+				SELECT id FROM fin.categorization_rules
+				WHERE LOWER(match_pattern) = LOWER($1) AND is_active = TRUE
+				LIMIT 1
+			`, pat).Scan(&existingRuleID)
+			if err == nil && existingRuleID > 0 {
+				_, _ = tx.Exec(ctx, `
+					UPDATE fin.categorization_rules
+					SET category_id = $1, mark_transfer = $2
+					WHERE id = $3
+				`, catID, toBool(updated["is_transfer"]), existingRuleID)
+				ruleCreated = true
+			} else {
+				_, err = tx.Exec(ctx, `
+					INSERT INTO fin.categorization_rules (name, match_pattern, match_field, category_id, mark_transfer, priority)
+					VALUES ($1, $2, 'any', $3, $4, 50)
+				`, "Auto: "+truncateStr(pat, 70), pat, catID, toBool(updated["is_transfer"]))
+				if err == nil {
+					ruleCreated = true
+				}
+			}
+		}
+	}
+
+	enriched, err := alTxQueryRowMap(ctx, tx, `
+		SELECT
+			t.*,
+			a.code AS account_code, a.name AS account_name, a.account_type,
+			(a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
+			(t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement_effective,
+			COALESCE(c.kind, 'expense') AS category_kind,
+			COALESCE(c.name, 'Uncategorized') AS category_name,
+			COALESCE(c.color, '#94a3b8') AS category_color,
+			(SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id,
+			(SELECT mbl.id
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_id,
+			(SELECT mbl.name
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_name
+		FROM fin.transactions t
+		JOIN fin.accounts a ON a.id = t.account_id
+		LEFT JOIN fin.categories c ON c.id = t.category_id
+		WHERE t.id = $1
+	`, txID)
+	if err == nil {
+		enriched["is_reimbursement"] = toBool(enriched["is_reimbursement_effective"])
+		enriched["is_cashflow_account"] = toBool(enriched["is_cashflow_account"])
+		updated = enriched
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"transaction": updated})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"transaction":  updated,
+		"rule_created": ruleCreated,
+	})
 }
 
 func (d *Domain) handleDeleteTransaction(w http.ResponseWriter, r *http.Request) {
@@ -3508,7 +3752,17 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 			COALESCE(c.name, 'Uncategorized') AS category_name,
 			COALESCE(c.color, '#94a3b8') AS category_color,
 			EXISTS (SELECT 1 FROM fin.receipts r WHERE r.matched_transaction_id = t.id) AS has_receipt,
-			(SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id
+			(SELECT r.id FROM fin.receipts r WHERE r.matched_transaction_id = t.id LIMIT 1) AS receipt_id,
+			(SELECT mbl.id
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_id,
+			(SELECT mbl.name
+			 FROM fin.monthly_budget_lines mbl
+			 LEFT JOIN fin.monthly_line_transactions mlt ON mlt.monthly_budget_line_id = mbl.id AND mlt.transaction_id = t.id
+			 WHERE mlt.transaction_id IS NOT NULL OR mbl.matched_transaction_id = t.id
+			 ORDER BY mbl.id DESC LIMIT 1) AS budget_line_name
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id

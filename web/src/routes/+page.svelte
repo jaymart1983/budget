@@ -14,6 +14,7 @@
 		type Transaction
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
+	import TransactionEditModal from '$lib/components/TransactionEditModal.svelte';
 
 	type DashboardTransaction = Transaction & {
 		account_type?: string;
@@ -59,13 +60,41 @@
 	let loading = $state(true);
 	let errorMsg = $state('');
 
-	// Category drill-down state (Overview tab)
+	// Category drill-down & in-place transaction edit modal state (Overview tab)
 	let expandedCategoryId = $state<number | null>(null);
 	let drillTransactions = $state<DashboardTransaction[]>([]);
 	let drillCategories = $state<Category[]>([]);
 	let drillLoading = $state(false);
 	let drillError = $state('');
 	let drillRequestSeq = 0;
+	let editingTx = $state<DashboardTransaction | null>(null);
+
+	async function openTxEditModal(tx: DashboardTransaction) {
+		editingTx = tx;
+		if (drillCategories.length === 0) {
+			try {
+				const res = await apiFetch<{ items?: Category[]; categories?: Category[] }>('/api/categories');
+				drillCategories = res.items ?? res.categories ?? [];
+			} catch {
+				// Fallback gracefully if categories fail to load
+			}
+		}
+	}
+
+	async function handleTxSaved(updated: Transaction) {
+		if (summary) {
+			summary = {
+				...summary,
+				recent_transactions: summary.recent_transactions.map((row) =>
+					row.id === updated.id ? { ...row, ...updated } : row
+				)
+			};
+		}
+		drillTransactions = drillTransactions.map((row) =>
+			row.id === updated.id ? { ...row, ...updated } : row
+		);
+		await loadDashboard(appState.month, true);
+	}
 
 	async function loadDashboard(month: string, silent = false) {
 		if (!silent) loading = true;
@@ -694,7 +723,7 @@
 					<a href="/ledger">Ledger</a>.
 				</div>
 			{:else}
-				<div class="table-wrap">
+				<div class="table-wrap dash-tx-desktop">
 					<table>
 						<thead>
 							<tr>
@@ -707,7 +736,18 @@
 						<tbody>
 							{#each summary.recent_transactions as tx (tx.id)}
 								{@const isNonCashflow = tx.is_cashflow_account === false}
-								<tr>
+								<tr
+									class="clickable-tx-row"
+									role="button"
+									tabindex="0"
+									onclick={() => void openTxEditModal(tx)}
+									onkeydown={(e) => {
+										if (e.key === 'Enter' || e.key === ' ') {
+											e.preventDefault();
+											void openTxEditModal(tx);
+										}
+									}}
+								>
 									<td class="muted num" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 									<td>
 										<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
@@ -716,6 +756,9 @@
 												<span class="dim" style="font-size: 11.5px;">
 													{tx.account_name || tx.account_code}
 												</span>
+											{/if}
+											{#if tx.budget_line_name}
+												<span class="badge badge-sky">Budget: {tx.budget_line_name}</span>
 											{/if}
 											{#if isNonCashflow}
 												<span class="badge">Non-Cashflow</span>
@@ -732,21 +775,7 @@
 										</div>
 									</td>
 									<td class="muted">
-										{#if tx.category_id}
-											<a
-												class="muted"
-												href="/ledger?month={encodeURIComponent(appState.month)}&category_id={tx.category_id}"
-											>
-												{tx.category_name || 'Uncategorized'}
-											</a>
-										{:else}
-											<a
-												class="muted"
-												href="/ledger?month={encodeURIComponent(appState.month)}&uncategorized=1"
-											>
-												Uncategorized
-											</a>
-										{/if}
+										<span class="badge">{tx.category_name || 'Uncategorized'}</span>
 									</td>
 									<td
 										class="right num"
@@ -761,6 +790,43 @@
 							{/each}
 						</tbody>
 					</table>
+				</div>
+
+				<!-- Mobile 2-line responsive transaction cards (Amount never clipped) -->
+				<div class="dash-tx-mobile">
+					{#each summary.recent_transactions as tx (tx.id)}
+						{@const isNonCashflow = tx.is_cashflow_account === false}
+						<button
+							type="button"
+							class="mobile-tx-card"
+							onclick={() => void openTxEditModal(tx)}
+						>
+							<div class="mobile-tx-top">
+								<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+								<strong
+									class="mobile-tx-amt num"
+									class:dim={isNonCashflow}
+									class:pos={!isNonCashflow && tx.amount > 0}
+									class:neg={!isNonCashflow && tx.amount < 0}
+								>
+									{fmtSignedMoney(tx.amount)}
+								</strong>
+							</div>
+							<div class="mobile-tx-meta">
+								<span class="num">{fmtDate(tx.posted_date)}</span>
+								{#if tx.account_code || tx.account_name}
+									<span>· {tx.account_code || tx.account_name}</span>
+								{/if}
+								<span class="badge">{tx.category_name || 'Uncategorized'}</span>
+								{#if tx.budget_line_name}
+									<span class="badge badge-sky">{tx.budget_line_name}</span>
+								{/if}
+								{#if tx.is_transfer}
+									<span class="badge">Transfer</span>
+								{/if}
+							</div>
+						</button>
+					{/each}
 				</div>
 			{/if}
 		</section>
@@ -1288,4 +1354,77 @@
 		border-color: var(--emerald-border);
 		background: var(--surface-hover);
 	}
+
+	.clickable-tx-row {
+		cursor: pointer;
+	}
+	.clickable-tx-row:hover {
+		background: var(--surface-hover);
+	}
+	.dash-tx-mobile {
+		display: none;
+	}
+	.mobile-tx-card {
+		width: 100%;
+		text-align: left;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: 11px;
+		padding: 10px 12px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		color: inherit;
+		cursor: pointer;
+		font: inherit;
+	}
+	.mobile-tx-card:active {
+		background: var(--surface-hover);
+	}
+	.mobile-tx-top {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 10px;
+		width: 100%;
+	}
+	.mobile-tx-merchant {
+		font-weight: 600;
+		font-size: 13.5px;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mobile-tx-amt {
+		font-weight: 700;
+		font-size: 14px;
+		flex-shrink: 0;
+		white-space: nowrap;
+	}
+	.mobile-tx-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 5px;
+		font-size: 11.5px;
+		color: var(--text-muted);
+	}
+	@media (max-width: 720px) {
+		.dash-tx-desktop {
+			display: none;
+		}
+		.dash-tx-mobile {
+			display: flex;
+			flex-direction: column;
+			gap: 8px;
+		}
+	}
 </style>
+
+<TransactionEditModal
+	transaction={editingTx}
+	categories={drillCategories}
+	onClose={() => (editingTx = null)}
+	onSaved={handleTxSaved}
+/>

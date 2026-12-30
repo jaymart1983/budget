@@ -146,6 +146,7 @@
 		remaining_amount: number | null;
 		projected_variance: number | null;
 		target_label: string;
+		subtitle?: string | null;
 		ytd_pct: number | null;
 		projected_pct: number | null;
 		employer_amount?: number;
@@ -1629,6 +1630,11 @@
 													/ {fmtMoney(dist.target_amount)} Est. Required
 												</span>
 											</div>
+											{#if dist.subtitle}
+												<div class="dim num" style="font-size: 11.5px; line-height: 1.35;">
+													{dist.subtitle}
+												</div>
+											{/if}
 
 											<div
 												class="cap-bar-track tax-bar-track"

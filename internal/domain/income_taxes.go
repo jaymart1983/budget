@@ -191,9 +191,10 @@ var (
 	ytdMatchRe    = regexp.MustCompile(`(?i)\bmatch\b|employer\s*401`)
 	ytdHSARe      = regexp.MustCompile(`(?i)\bhsa\b|health\s*savings`)
 	ytdEmployerRe = regexp.MustCompile(`(?i)\bemployer\b|\ber\b|\bcompany\b`)
-	ytdFSARe      = regexp.MustCompile(`(?i)dep(?:endent)?\s*care|\bdcfsa\b|\bfsa\b`)
-	ytdHealthRe   = regexp.MustCompile(`(?i)\bmedical\b|\bhealth\b|\bdental\b|\bvision\b`)
-	ytdBonusRe    = regexp.MustCompile(`(?i)\bbonus\b|\bmbo\b|\bcommission\b|\bsti\b`)
+	ytdFSARe             = regexp.MustCompile(`(?i)dep(?:endent)?\s*care|\bdcfsa\b|\bfsa\b`)
+	ytdHealthRe          = regexp.MustCompile(`(?i)\bmedical\b|\bhealth\b|\bdental\b|\bvision\b`)
+	ytdSection125ExtraRe = regexp.MustCompile(`(?i)\bcommuter\b|\btransit\b|\bparking\b|cafeteria|sec(?:tion)?\s*125|\bhcfsa\b|health\s*care\s*fsa|medical\s*fsa|limited\s*purpose\s*fsa`)
+	ytdBonusRe           = regexp.MustCompile(`(?i)\bbonus\b|\bmbo\b|\bcommission\b|\bsti\b`)
 )
 
 type ledgerDetectionPattern struct {
@@ -253,6 +254,7 @@ var paystubMetricKeys = []string{
 	"hsa_employer",
 	"fsa_dependent_care",
 	"health_insurance",
+	"section125_other",
 	"bonus_pay",
 }
 
@@ -637,6 +639,8 @@ func extractStubYTDTotals(stub map[string]any) map[string]float64 {
 				out["fsa_dependent_care"] += ytdAmt
 			case ytdHealthRe.MatchString(label):
 				out["health_insurance"] += ytdAmt
+			case ytdSection125ExtraRe.MatchString(label):
+				out["section125_other"] += ytdAmt
 			}
 		case "posttax":
 			if ytd401kRe.MatchString(label) && ytdRothRe.MatchString(label) {
@@ -666,13 +670,140 @@ func extractStubYTDTotals(stub map[string]any) map[string]float64 {
 	out["hsa_employer"] = math.Max(out["hsa_employer"], lineHSAEr)
 	out["pretax"] = math.Max(
 		out["pretax"],
-		out["trad_401k"]+out["hsa_employee"]+out["fsa_dependent_care"]+out["health_insurance"],
+		out["trad_401k"]+out["hsa_employee"]+out["fsa_dependent_care"]+out["health_insurance"]+out["section125_other"],
 	)
 	if out["gross"] > 0 {
 		totalTaxes := out["federal_tax"] + out["state_tax"] + out["local_tax"] + out["social_security"] + out["medicare"]
 		out["net_pay"] = math.Max(0, out["gross"]-out["pretax"]-totalTaxes-out["posttax"])
 	}
 	return out
+}
+
+// extractStubCurrentSection125Other sums current-period Section 125 pre-tax lines not already
+// captured by hsa_employee, fsa_dependent_care, or health_insurance (e.g. commuter/cafeteria).
+func extractStubCurrentSection125Other(stub map[string]any) float64 {
+	if stub == nil {
+		return 0
+	}
+	total := 0.0
+	for _, ln := range asMapSlice(stub["lines"]) {
+		if strings.ToLower(strings.TrimSpace(toString(ln["section"]))) != "pretax" {
+			continue
+		}
+		label := strings.TrimSpace(toString(ln["label"]))
+		if ytd401kRe.MatchString(label) || ytdHSARe.MatchString(label) || ytdFSARe.MatchString(label) || ytdHealthRe.MatchString(label) {
+			continue
+		}
+		if ytdSection125ExtraRe.MatchString(label) {
+			total += math.Max(0, toFloat(ln["current_amount"]))
+		}
+	}
+	return round2(total)
+}
+
+// EarnerFICAInput holds projected annual wages and IRS Section 125 FICA-exempt pre-tax deductions for one earner.
+type EarnerFICAInput struct {
+	Earner           string  `json:"earner"`
+	Gross            float64 `json:"gross"`
+	Section125Exempt float64 `json:"section125_exempt"`
+	Trad401k         float64 `json:"trad_401k"`
+	Roth401k         float64 `json:"roth_401k"`
+}
+
+// FICATargetResult holds IRS-accurate FICA (Social Security + Medicare + Additional Medicare) estimates.
+type FICATargetResult struct {
+	GrossWages                  float64 `json:"gross_wages"`
+	Section125Exempt            float64 `json:"section125_exempt"`
+	FICATaxableWages            float64 `json:"fica_taxable_wages"`
+	SSWageBase                  float64 `json:"ss_wage_base"`
+	SocialSecurityTax           float64 `json:"social_security_tax"`
+	MedicareTax                 float64 `json:"medicare_tax"`
+	AdditionalMedicareThreshold float64 `json:"additional_medicare_threshold"`
+	AdditionalMedicareTax       float64 `json:"additional_medicare_tax"`
+	TotalFICA                   float64 `json:"total_fica"`
+	FilingStatus                string  `json:"filing_status"`
+	EarnerCount                 int     `json:"earner_count"`
+}
+
+// AdditionalMedicareThreshold returns the IRS Form 8959 Additional Medicare 0.9% threshold for the filing status.
+func AdditionalMedicareThreshold(filingStatus string) float64 {
+	switch normalizeFilingStatus(filingStatus) {
+	case "mfj":
+		return 250000.0
+	case "mfs":
+		return 125000.0
+	default: // single, hoh
+		return 200000.0
+	}
+}
+
+// ComputeFICATarget computes IRS-accurate annual FICA target:
+//   - Subtracts Section 125 FICA-exempt pre-tax deductions (HSA employee, Medical/Health, Dental, Vision,
+//     Healthcare/Dependent Care FSA, commuter/cafeteria) from each earner's gross pay.
+//   - Keeps Traditional 401(k) and Roth 401(k) INCLUDED in FICA-taxable wages per IRS rules.
+//   - Applies Social Security 6.2% capped PER EARNER at the tax year's ss_wage_base.
+//   - Applies Medicare 1.45% on total FICA-taxable wages + Additional Medicare 0.9% above filing-status threshold.
+func ComputeFICATarget(year int, filingStatus string, earners []EarnerFICAInput) FICATargetResult {
+	_, rules := getTaxYearRules(year)
+	ssWageBase := rules.irsLimits["ss_wage_base"]
+	fs := normalizeFilingStatus(filingStatus)
+	addlThreshold := AdditionalMedicareThreshold(fs)
+
+	totalGross := 0.0
+	totalSec125 := 0.0
+	totalFicaWages := 0.0
+	totalSS := 0.0
+
+	for _, e := range earners {
+		gross := math.Max(0, e.Gross)
+		sec125 := math.Max(0, math.Min(gross, e.Section125Exempt))
+		ficaWages := math.Max(0, gross-sec125)
+		totalGross += gross
+		totalSec125 += sec125
+		totalFicaWages += ficaWages
+		totalSS += math.Min(ficaWages, ssWageBase) * 0.062
+	}
+
+	medicareBase := totalFicaWages * 0.0145
+	addlMedicare := math.Max(0, totalFicaWages-addlThreshold) * 0.009
+	totalFICA := round2(totalSS + medicareBase + addlMedicare)
+
+	return FICATargetResult{
+		GrossWages:                  round2(totalGross),
+		Section125Exempt:            round2(totalSec125),
+		FICATaxableWages:            round2(totalFicaWages),
+		SSWageBase:                  round2(ssWageBase),
+		SocialSecurityTax:           round2(totalSS),
+		MedicareTax:                 round2(medicareBase),
+		AdditionalMedicareThreshold: round2(addlThreshold),
+		AdditionalMedicareTax:       round2(addlMedicare),
+		TotalFICA:                   totalFICA,
+		FilingStatus:                fs,
+		EarnerCount:                 len(earners),
+	}
+}
+
+func formatWholeMoneyCommas(v float64) string {
+	n := int64(math.Round(math.Abs(v)))
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
 }
 
 func computeIncomeYTDAndProjection(
@@ -689,6 +820,34 @@ func computeIncomeYTDAndProjection(
 	stubsBySource := make(map[int64][]map[string]any)
 	stubsByEarnerGroup := make(map[string][]map[string]any)
 	groupOrder := make([]string, 0)
+	sourceEarnerByID := make(map[int64]string, len(sources))
+	for _, s := range sources {
+		if sid := toInt64(s["id"]); sid > 0 {
+			sourceEarnerByID[sid] = strings.TrimSpace(toString(s["earner_name"]))
+		}
+	}
+	earnerFICA := make(map[string]*EarnerFICAInput)
+	earnerOrder := make([]string, 0)
+	addEarnerFICA := func(earnerLabel string, gross, sec125, trad401k, roth401k float64) {
+		norm := strings.ToLower(strings.TrimSpace(earnerLabel))
+		if norm == "" {
+			norm = "primary"
+		}
+		entry, ok := earnerFICA[norm]
+		if !ok {
+			disp := strings.TrimSpace(earnerLabel)
+			if disp == "" {
+				disp = "Primary"
+			}
+			entry = &EarnerFICAInput{Earner: disp}
+			earnerFICA[norm] = entry
+			earnerOrder = append(earnerOrder, norm)
+		}
+		entry.Gross += gross
+		entry.Section125Exempt += sec125
+		entry.Trad401k += trad401k
+		entry.Roth401k += roth401k
+	}
 
 	for _, p := range paystubs {
 		var grpKey string
@@ -736,6 +895,7 @@ func computeIncomeYTDAndProjection(
 			grpSum["hsa_employer"] += toFloat(p["hsa_employer"])
 			grpSum["fsa_dependent_care"] += toFloat(p["fsa_dependent_care"])
 			grpSum["health_insurance"] += toFloat(p["health_insurance"])
+			grpSum["section125_other"] += extractStubCurrentSection125Other(p)
 			grpSum["bonus_pay"] += toFloat(p["bonus_pay"])
 
 			if stTax > 0 {
@@ -746,9 +906,20 @@ func computeIncomeYTDAndProjection(
 		// Paystubs are ordered pay_date DESC, id DESC -> grpStubs[0] is the latest stub for this earner.
 		latestStub := grpStubs[0]
 		stubYTD := extractStubYTDTotals(latestStub)
+		grpEff := make(map[string]float64, len(paystubMetricKeys))
 		for _, k := range paystubMetricKeys {
-			ytd[k] += math.Max(grpSum[k], stubYTD[k])
+			grpEff[k] = math.Max(grpSum[k], stubYTD[k])
+			ytd[k] += grpEff[k]
 		}
+		earnerLbl := strings.TrimSpace(toString(latestStub["earner_name"]))
+		if earnerLbl == "" && latestStub["income_source_id"] != nil {
+			earnerLbl = sourceEarnerByID[toInt64(latestStub["income_source_id"])]
+		}
+		if earnerLbl == "" {
+			earnerLbl = grpKey
+		}
+		grpSec125 := grpEff["hsa_employee"] + grpEff["health_insurance"] + grpEff["fsa_dependent_care"] + grpEff["section125_other"]
+		addEarnerFICA(earnerLbl, grpEff["gross"], grpSec125, grpEff["trad_401k"], grpEff["roth_401k"])
 
 		latestStateCode := strings.ToUpper(strings.TrimSpace(toString(latestStub["state_code"])))
 		if latestStateCode == "" {
@@ -828,6 +999,7 @@ func computeIncomeYTDAndProjection(
 					if bonusAmt > 0 {
 						proj["gross"] += bonusAmt
 						proj["bonus_pay"] += bonusAmt
+						addEarnerFICA(toString(src["earner_name"]), bonusAmt, 0, 0, 0)
 						netPer := toFloat(src["net_per_paycheck"])
 						if netPer > 0 {
 							proj["net_pay"] += netPer
@@ -926,10 +1098,11 @@ func computeIncomeYTDAndProjection(
 				perHSAEr := getTpl("hsa_employer", "hsa_employer", 0)
 				perFSA := getTpl("fsa_dependent_care", "fsa_dependent_care", 0)
 				perHealth := getTpl("health_insurance", "health_insurance", 0)
+				perSec125Other := extractStubCurrentSection125Other(tpl)
 				explicitPretax := getTpl("pretax_deductions", "pretax", 0)
 				perPretax := explicitPretax
 				if perPretax <= 0 {
-					perPretax = perTrad401k + perHSAEmp + perFSA + perHealth
+					perPretax = perTrad401k + perHSAEmp + perFSA + perHealth + perSec125Other
 				}
 				perFed := getTpl("federal_tax_withheld", "federal_tax", 0)
 				perSt := getTpl("state_tax_withheld", "state_tax", 0)
@@ -967,6 +1140,14 @@ func computeIncomeYTDAndProjection(
 				proj["hsa_employer"] += perHSAEr * remF
 				proj["fsa_dependent_care"] += perFSA * remF
 				proj["health_insurance"] += perHealth * remF
+				proj["section125_other"] += perSec125Other * remF
+
+				srcEarner := strings.TrimSpace(toString(src["earner_name"]))
+				if srcEarner == "" {
+					srcEarner = fmt.Sprintf("src:%d", srcID)
+				}
+				perSec125 := perHSAEmp + perHealth + perFSA + perSec125Other
+				addEarnerFICA(srcEarner, perGross*remF, perSec125*remF, perTrad401k*remF, perRoth401k*remF)
 
 				if perSt > 0 {
 					projStateTaxByState[stCode] += perSt * remF
@@ -982,6 +1163,11 @@ func computeIncomeYTDAndProjection(
 				remBonusNet := round2(toFloat(bonusEst["net_annual"]) * ratio)
 				proj["gross"] += remBonus
 				proj["bonus_pay"] += remBonus
+				srcEarner := strings.TrimSpace(toString(src["earner_name"]))
+				if srcEarner == "" {
+					srcEarner = fmt.Sprintf("src:%d", srcID)
+				}
+				addEarnerFICA(srcEarner, remBonus, 0, remBonus401k, 0)
 				if remBonus401k > 0 {
 					proj["trad_401k"] += remBonus401k
 					proj["pretax"] += remBonus401k
@@ -1062,11 +1248,26 @@ func computeIncomeYTDAndProjection(
 	}
 	ytdOut["state_tax_by_state"] = ytdStateOut
 
-	projOut := make(map[string]any, len(paystubMetricKeys)+3)
+	projOut := make(map[string]any, len(paystubMetricKeys)+6)
 	for _, k := range paystubMetricKeys {
 		projOut[k] = round2(proj[k])
 	}
 	projOut["w2_taxable_wages"] = round2(math.Max(0, proj["gross"]-proj["pretax"]))
+	totalSec125Proj := round2(proj["hsa_employee"] + proj["health_insurance"] + proj["fsa_dependent_care"] + proj["section125_other"])
+	projOut["section125_exempt"] = totalSec125Proj
+	projOut["fica_taxable_wages"] = round2(math.Max(0, proj["gross"]-totalSec125Proj))
+	earnerFICAList := make([]EarnerFICAInput, 0, len(earnerOrder))
+	for _, ek := range earnerOrder {
+		e := earnerFICA[ek]
+		earnerFICAList = append(earnerFICAList, EarnerFICAInput{
+			Earner:           e.Earner,
+			Gross:            round2(e.Gross),
+			Section125Exempt: round2(e.Section125Exempt),
+			Trad401k:         round2(e.Trad401k),
+			Roth401k:         round2(e.Roth401k),
+		})
+	}
+	projOut["earner_fica_projections"] = earnerFICAList
 	projOut["remaining_pay_periods"] = maxRemainingPeriods
 	projStateOut := make(map[string]float64, len(projStateTaxByState))
 	for k, v := range projStateTaxByState {
@@ -1278,15 +1479,44 @@ func buildAnnualDistributions(
 
 	ficaYTD := toFloat(ytdSummary["social_security"]) + toFloat(ytdSummary["medicare"])
 	ficaProj := toFloat(projectedAnnual["social_security"]) + toFloat(projectedAnnual["medicare"])
-	projGross := math.Max(0, toFloat(projectedAnnual["gross"]))
-	ssWageBase := limitsCfg["ss_wage_base"]
-	ficaTarget := round2(
-		math.Min(projGross, ssWageBase)*0.062 +
-			projGross*0.0145 +
-			math.Max(0, projGross-250000.0)*0.009,
-	)
+	filingStatus := normalizeFilingStatus(taxEstimate["filing_status"])
+	var earners []EarnerFICAInput
+	switch rawEarns := projectedAnnual["earner_fica_projections"].(type) {
+	case []EarnerFICAInput:
+		earners = rawEarns
+	case []any:
+		for _, item := range rawEarns {
+			if m, ok := item.(map[string]any); ok {
+				earners = append(earners, EarnerFICAInput{
+					Earner:           toString(m["earner"]),
+					Gross:            toFloat(m["gross"]),
+					Section125Exempt: toFloat(m["section125_exempt"]),
+					Trad401k:         toFloat(m["trad_401k"]),
+					Roth401k:         toFloat(m["roth_401k"]),
+				})
+			}
+		}
+	}
+	if len(earners) == 0 {
+		projGross := math.Max(0, toFloat(projectedAnnual["gross"]))
+		sec125 := toFloat(projectedAnnual["hsa_employee"]) +
+			toFloat(projectedAnnual["health_insurance"]) +
+			toFloat(projectedAnnual["fsa_dependent_care"]) +
+			toFloat(projectedAnnual["section125_other"])
+		if projGross > 0 {
+			earners = []EarnerFICAInput{{
+				Earner:           "Household",
+				Gross:            projGross,
+				Section125Exempt: sec125,
+				Trad401k:         toFloat(projectedAnnual["trad_401k"]),
+				Roth401k:         toFloat(projectedAnnual["roth_401k"]),
+			}}
+		}
+	}
+	ficaRes := ComputeFICATarget(year, filingStatus, earners)
+	ficaTarget := ficaRes.TotalFICA
 	if ficaYTD > 0 || ficaTarget > 0 {
-		distributions = append(distributions, makeEntry(
+		ficaEntry := makeEntry(
 			"fica_tax",
 			"FICA (Social Security & Medicare)",
 			"tax",
@@ -1295,7 +1525,20 @@ func buildAnnualDistributions(
 			&ficaTarget,
 			"Est. FICA Required",
 			nil, nil, nil, nil,
-		))
+		)
+		if ficaRes.Section125Exempt > 0 {
+			ficaEntry["subtitle"] = fmt.Sprintf(
+				"FICA-taxable wages: $%s (Gross − Section 125 HSA/Health/Dental/Vision/FSA)",
+				formatWholeMoneyCommas(ficaRes.FICATaxableWages),
+			)
+		} else {
+			ficaEntry["subtitle"] = fmt.Sprintf(
+				"FICA-taxable wages: $%s (401(k) included per IRS rules)",
+				formatWholeMoneyCommas(ficaRes.FICATaxableWages),
+			)
+		}
+		ficaEntry["fica_breakdown"] = ficaRes
+		distributions = append(distributions, ficaEntry)
 	}
 
 	// 2. Contribution & Benefit Distributions (category = 'contribution', ONLY when YTD > 0)

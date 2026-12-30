@@ -22,6 +22,8 @@ x-logging: &logging
 services:
   db:
     image: ${BUDGET_DB_IMAGE:-postgres:16-bookworm}
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
     environment:
       POSTGRES_DB: ${BUDGET_DB_NAME:-budget}
       POSTGRES_USER: ${BUDGET_DB_SUPERUSER:-postgres}
@@ -43,6 +45,9 @@ services:
 
   app:
     image: ${BUDGET_APP_IMAGE:-ghcr.io/jaymart1983/budget:main}
+    labels:
+      net.unraid.docker.icon: "${BUDGET_APP_URL:?}/icons/icon-192.png"
+      net.unraid.docker.webui: "${BUDGET_APP_URL:?}"
     build:
       context: ..
       dockerfile: Dockerfile
@@ -102,6 +107,8 @@ services:
 
   cloudflared:
     image: ${BUDGET_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
     command: ["tunnel", "--no-autoupdate", "run"]
     network_mode: "service:app"
     environment:

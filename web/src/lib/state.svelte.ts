@@ -88,7 +88,7 @@ class AppState {
 	dataVersion = $state(0);
 
 	// Theme state
-	theme = $state<ThemeId>('midnight-emerald');
+	theme = $state<ThemeId>('warm-parchment');
 
 	// Global Camera / PDF AI Intake modal state
 	intakeOpen = $state(false);
@@ -103,28 +103,32 @@ class AppState {
 		if (typeof window === 'undefined') return;
 		const saved = window.localStorage.getItem('budget_theme') as ThemeId | null;
 		const valid = THEMES.find((t) => t.id === saved);
-		this.applyTheme(valid ? valid.id : 'midnight-emerald');
+		this.applyTheme(valid ? valid.id : 'warm-parchment', Boolean(valid));
 		if (!this.storageBound) {
 			this.storageBound = true;
 			window.addEventListener('storage', (ev) => {
 				if (ev.key === 'budget_theme' && ev.newValue) {
 					const hit = THEMES.find((t) => t.id === ev.newValue);
 					if (hit && hit.id !== this.theme) {
-						this.applyTheme(hit.id);
+						this.applyTheme(hit.id, false);
 					}
 				}
 			});
 		}
 	}
 
-	applyTheme(id: ThemeId) {
+	applyTheme(id: ThemeId, persist = true) {
 		this.theme = id;
 		if (typeof window === 'undefined') return;
 		document.documentElement.setAttribute('data-theme', id);
-		window.localStorage.setItem('budget_theme', id);
+		if (persist) {
+			window.localStorage.setItem('budget_theme', id);
+		}
 		const meta = THEMES.find((t) => t.id === id);
 		if (meta) {
-			window.localStorage.setItem('color-scheme', meta.mode);
+			if (persist) {
+				window.localStorage.setItem('color-scheme', meta.mode);
+			}
 			const schemeMeta = document.querySelector('meta[name="color-scheme"]');
 			if (schemeMeta) {
 				schemeMeta.setAttribute('content', meta.mode);

@@ -302,7 +302,7 @@
 				</div>
 			</header>
 
-			<PwaInstallBanner appName="Household Budget" logoSrc="/icons/icon-192.png" />
+			<PwaInstallBanner appName="Finance" logoSrc="/icon-192.png" />
 
 			<main class="content">
 				{#if showMonthPicker}

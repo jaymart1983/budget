@@ -195,7 +195,7 @@ export interface Category {
 	id: number;
 	name: string;
 	group_name: string;
-	kind: 'income' | 'expense' | 'transfer' | 'savings' | 'debt';
+	kind: 'income' | 'expense' | 'transfer' | 'savings' | 'debt' | 'reimbursement';
 	monthly_target: number;
 	rollover_enabled: boolean;
 	rollover_balance: number;

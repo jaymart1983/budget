@@ -1359,6 +1359,94 @@ func TestPostgresE2E(t *testing.T) {
 			}
 		}
 	}
+
+	// 10. Verify PR #17 features: Category CRUD edge cases
+	//     (create, duplicate 409, invalid kind 400, inline edit PATCH, archive DELETE,
+	//      include_inactive=1 listing, case-insensitive reactivation on POST, hard delete, Uncategorized protection)
+	recBadKind := doReq(http.MethodPost, "/api/categories", `{"name":"Invalid Kind Cat","kind":"bogus"}`)
+	if recBadKind.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid category kind, got %d %s", recBadKind.Code, recBadKind.Body.String())
+	}
+
+	recNewCat := doReq(http.MethodPost, "/api/categories",
+		`{"name":"Sample Pet Care","group_name":"Family","kind":"expense","color":"#14b8a6","monthly_target":125}`)
+	if recNewCat.Code != http.StatusCreated {
+		t.Fatalf("POST /api/categories failed: %d %s", recNewCat.Code, recNewCat.Body.String())
+	}
+	var newCatResp struct {
+		Category    map[string]any `json:"category"`
+		Reactivated bool           `json:"reactivated"`
+	}
+	_ = json.NewDecoder(recNewCat.Body).Decode(&newCatResp)
+	catID := toInt64(newCatResp.Category["id"])
+	if catID == 0 || newCatResp.Reactivated || toString(newCatResp.Category["name"]) != "Sample Pet Care" {
+		t.Fatalf("unexpected created category response: %+v", newCatResp)
+	}
+
+	// Case-insensitive duplicate active category -> 409 Conflict
+	recDupCat := doReq(http.MethodPost, "/api/categories", `{"name":"sample pet care","group_name":"Family","kind":"expense"}`)
+	if recDupCat.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate active category, got %d %s", recDupCat.Code, recDupCat.Body.String())
+	}
+
+	// Rename & update target via PATCH /api/categories/{id}
+	recPatchCat := doReq(http.MethodPatch, "/api/categories/"+itoa(catID),
+		`{"name":"Sample Pets & Vet","group_name":"Household","kind":"expense","monthly_target":175,"color":"#22c55e"}`)
+	if recPatchCat.Code != http.StatusOK || !strings.Contains(recPatchCat.Body.String(), `"Sample Pets & Vet"`) {
+		t.Fatalf("PATCH /api/categories failed: %d %s", recPatchCat.Code, recPatchCat.Body.String())
+	}
+
+	// Archive via DELETE /api/categories/{id} (default soft-archive preserves history)
+	recArchCat := doReq(http.MethodDelete, "/api/categories/"+itoa(catID), "")
+	if recArchCat.Code != http.StatusOK || !strings.Contains(recArchCat.Body.String(), `"archived":true`) {
+		t.Fatalf("DELETE (archive) /api/categories failed: %d %s", recArchCat.Code, recArchCat.Body.String())
+	}
+
+	// Active-only GET hides archived category; include_inactive=1 includes it
+	recActiveCats := doReq(http.MethodGet, "/api/categories", "")
+	if strings.Contains(recActiveCats.Body.String(), `"Sample Pets & Vet"`) {
+		t.Fatalf("expected archived category to be excluded from default GET /api/categories")
+	}
+	recAllCats := doReq(http.MethodGet, "/api/categories?include_inactive=1", "")
+	if !strings.Contains(recAllCats.Body.String(), `"Sample Pets & Vet"`) {
+		t.Fatalf("expected archived category to appear in GET /api/categories?include_inactive=1")
+	}
+
+	// Case-insensitive POST on archived category reactivates it cleanly
+	recReact := doReq(http.MethodPost, "/api/categories",
+		`{"name":"sample pets & vet","group_name":"Family","kind":"expense","monthly_target":200}`)
+	if recReact.Code != http.StatusCreated {
+		t.Fatalf("POST reactivate archived category failed: %d %s", recReact.Code, recReact.Body.String())
+	}
+	var reactResp struct {
+		Category    map[string]any `json:"category"`
+		Reactivated bool           `json:"reactivated"`
+	}
+	_ = json.NewDecoder(recReact.Body).Decode(&reactResp)
+	if !reactResp.Reactivated || toInt64(reactResp.Category["id"]) != catID || !toBool(reactResp.Category["is_active"]) {
+		t.Fatalf("expected archived category %d to reactivate cleanly, got %+v", catID, reactResp)
+	}
+
+	// Permanent hard delete via DELETE /api/categories/{id}?hard=1
+	recHardDel := doReq(http.MethodDelete, "/api/categories/"+itoa(catID)+"?hard=1", "")
+	if recHardDel.Code != http.StatusOK || !strings.Contains(recHardDel.Body.String(), `"deleted":true`) {
+		t.Fatalf("DELETE ?hard=1 /api/categories failed: %d %s", recHardDel.Code, recHardDel.Body.String())
+	}
+
+	// System category Uncategorized protection (create if absent in test DB, then verify DELETE returns 400)
+	var uncatID int64
+	_ = pool.QueryRow(ctx, `
+		INSERT INTO fin.categories (name, group_name, kind, sort_order)
+		VALUES ('Uncategorized', 'Living', 'expense', 999)
+		ON CONFLICT (name) DO UPDATE SET is_active = TRUE
+		RETURNING id
+	`).Scan(&uncatID)
+	if uncatID > 0 {
+		recDelUncat := doReq(http.MethodDelete, "/api/categories/"+itoa(uncatID), "")
+		if recDelUncat.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 protecting Uncategorized category, got %d %s", recDelUncat.Code, recDelUncat.Body.String())
+		}
+	}
 }
 
 func extractID(m map[string]any) int64 {

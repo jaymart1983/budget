@@ -16,6 +16,8 @@
 		type Transaction
 	} from '$lib/api';
 	import MoneyInput from '$lib/components/MoneyInput.svelte';
+	import CategoryQuickAdd from '$lib/components/CategoryQuickAdd.svelte';
+	import CategoryManager from '$lib/components/CategoryManager.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	// ---------------------------------------------------------------------------
@@ -474,6 +476,14 @@
 	let savingCcSplit = $state(false);
 	let expandedAccountKeys = $state<Record<string, boolean>>({});
 	let updatingFundingLineId = $state<number | null>(null);
+	let showCategoryManager = $state(false);
+
+	function handleCategoryCreated(cat: Category) {
+		const next = categories.filter((c) => c.id !== cat.id);
+		next.push(cat);
+		next.sort((a, b) => a.name.localeCompare(b.name));
+		categories = next;
+	}
 
 	// Tab 2: Main Budget
 	let mainData = $state<MainBudgetResponse | null>(null);
@@ -1930,6 +1940,9 @@
 					Duplicate as Alternate
 				</button>
 			{/if}
+			<button type="button" class="btn btn-sm" onclick={() => (showCategoryManager = true)}>
+				Manage Categories
+			</button>
 		</div>
 	</div>
 
@@ -3236,6 +3249,9 @@
 			>
 				Clone to Alternate
 			</button>
+			<button type="button" class="btn btn-sm" onclick={() => (showCategoryManager = true)}>
+				Manage Categories
+			</button>
 			<button type="button" class="btn btn-primary btn-sm" onclick={() => openAddMainModal('bill')}>
 				+ Add Main Budget Item
 			</button>
@@ -4153,7 +4169,17 @@
 					</select>
 				</div>
 				<div class="field">
-					<label for="line-cat">Category</label>
+					<div class="row-between" style="gap: 6px;">
+						<label for="line-cat">Category</label>
+						<CategoryQuickAdd
+							{categories}
+							compact={true}
+							onCreated={(cat) => {
+								handleCategoryCreated(cat);
+								lineCategoryId = String(cat.id);
+							}}
+						/>
+					</div>
 					<select id="line-cat" bind:value={lineCategoryId}>
 						<option value="">None</option>
 						{#each categories as c (c.id)}
@@ -4303,7 +4329,17 @@
 					</select>
 				</div>
 				<div class="field">
-					<label for="bill-cat">Category</label>
+					<div class="row-between" style="gap: 6px;">
+						<label for="bill-cat">Category</label>
+						<CategoryQuickAdd
+							{categories}
+							compact={true}
+							onCreated={(cat) => {
+								handleCategoryCreated(cat);
+								billCategoryId = String(cat.id);
+							}}
+						/>
+					</div>
 					<select id="bill-cat" bind:value={billCategoryId}>
 						<option value="">None</option>
 						{#each categories as c (c.id)}
@@ -4903,6 +4939,16 @@
 			</div>
 		</div>
 	</div>
+{/if}
+
+{#if showCategoryManager}
+	<CategoryManager
+		asModal={true}
+		onClose={() => (showCategoryManager = false)}
+		onChanged={(active) => {
+			categories = active;
+		}}
+	/>
 {/if}
 
 <style>

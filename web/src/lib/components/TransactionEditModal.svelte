@@ -9,6 +9,7 @@
 		type Transaction
 	} from '$lib/api';
 	import { appState } from '$lib/state.svelte';
+	import CategoryQuickAdd from '$lib/components/CategoryQuickAdd.svelte';
 
 	interface BudgetLineOption {
 		id: number;
@@ -24,9 +25,24 @@
 		categories: Category[];
 		onClose: () => void;
 		onSaved: (updated: Transaction) => void | Promise<void>;
+		onCategoryCreated?: (category: Category) => void;
 	}
 
-	let { transaction, categories, onClose, onSaved }: Props = $props();
+	let { transaction, categories, onClose, onSaved, onCategoryCreated }: Props = $props();
+
+	let createdCategories = $state<Category[]>([]);
+	let allCategories = $derived.by(() => {
+		const byId = new Map<number, Category>();
+		for (const c of categories) byId.set(c.id, c);
+		for (const c of createdCategories) byId.set(c.id, c);
+		return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+	});
+
+	function handleCategoryCreated(cat: Category) {
+		createdCategories = [...createdCategories.filter((c) => c.id !== cat.id), cat];
+		categoryId = String(cat.id);
+		onCategoryCreated?.(cat);
+	}
 
 	let merchantName = $state('');
 	let categoryId = $state('');
@@ -129,7 +145,7 @@
 				merchant_name: merchantName.trim(),
 				category_id: categoryId ? Number(categoryId) : null,
 				category_name:
-					categories.find((c) => String(c.id) === categoryId)?.name ?? 'Uncategorized',
+					allCategories.find((c) => String(c.id) === categoryId)?.name ?? 'Uncategorized',
 				budget_line_id: budgetLineId ? Number(budgetLineId) : null,
 				budget_line_name:
 					budgetLines.find((b) => String(b.id) === budgetLineId)?.name ?? null,
@@ -220,15 +236,22 @@
 					/>
 				</label>
 
-				<label class="stack" style="gap: 4px;">
-					<span class="muted" style="font-size: 12px; font-weight: 600;">Category</span>
-					<select class="input" bind:value={categoryId}>
+				<div class="stack" style="gap: 4px;">
+					<div class="row-between" style="gap: 8px;">
+						<label for="tx-edit-cat" class="muted" style="font-size: 12px; font-weight: 600;">Category</label>
+						<CategoryQuickAdd
+							categories={allCategories}
+							compact={true}
+							onCreated={handleCategoryCreated}
+						/>
+					</div>
+					<select id="tx-edit-cat" class="input" bind:value={categoryId}>
 						<option value="">Uncategorized</option>
-						{#each categories as cat (cat.id)}
+						{#each allCategories as cat (cat.id)}
 							<option value={String(cat.id)}>{cat.name} ({cat.group_name})</option>
 						{/each}
 					</select>
-				</label>
+				</div>
 
 				{#if categoryId}
 					<div class="rule-box stack" style="gap: 6px;">

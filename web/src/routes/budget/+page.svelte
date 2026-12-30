@@ -77,6 +77,7 @@
 		account_name: string;
 		account_code: string;
 		funding_account_id?: number | null;
+		effective_funding_account_id?: number | null;
 		funding_account_name?: string;
 		funding_account_code?: string;
 		funding_account_type?: string;
@@ -272,6 +273,7 @@
 		account_name: string;
 		account_code: string;
 		funding_account_id?: number | null;
+		effective_funding_account_id?: number | null;
 		funding_account_name?: string;
 		category_id: number | null;
 		category_name: string | null;
@@ -468,9 +470,10 @@
 	let savingManualPaidId = $state<number | null>(null);
 
 	// Smart CC Surplus Split & Account Breakdown UI state
-	let ccSplitDraft = $state(50);
+	let ccSplitDraft = $state(100);
 	let savingCcSplit = $state(false);
 	let expandedAccountKeys = $state<Record<string, boolean>>({});
+	let updatingFundingLineId = $state<number | null>(null);
 
 	// Tab 2: Main Budget
 	let mainData = $state<MainBudgetResponse | null>(null);
@@ -653,7 +656,7 @@
 			);
 			monthData = res;
 			if (res.credit_card_plan) {
-				ccSplitDraft = Number(res.credit_card_plan.cc_surplus_split_pct ?? 50);
+				ccSplitDraft = Number(res.credit_card_plan.cc_surplus_split_pct ?? 100);
 			}
 		} catch (err) {
 			monthError = err instanceof ApiError ? err.detail : 'Failed to load monthly budget.';
@@ -1056,6 +1059,37 @@
 			...expandedAccountKeys,
 			[key]: !expandedAccountKeys[key]
 		};
+	}
+
+	function lineFundingValue(line: MonthLine): string {
+		const id = line.funding_account_id ?? line.effective_funding_account_id ?? line.account_id;
+		return id != null && id > 0 ? String(id) : '';
+	}
+
+	async function quickSetFundingAccount(line: MonthLine, accountIdStr: string) {
+		updatingFundingLineId = line.id;
+		try {
+			const acctId = accountIdStr ? Number(accountIdStr) : null;
+			const selectedAcct = accounts.find((a) => String(a.id) === accountIdStr);
+			await apiFetch(`/api/budget/month/lines/${line.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({
+					funding_account_id: acctId,
+					account_id: acctId,
+					account_label: selectedAcct ? selectedAcct.name : ''
+				})
+			});
+			appState.notify(
+				selectedAcct
+					? `Funded "${line.name}" via ${selectedAcct.name}`
+					: `Reset "${line.name}" to Primary Checking`
+			);
+			await loadMonthBudget(appState.month, true);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update funding account', 'err');
+		} finally {
+			updatingFundingLineId = null;
+		}
 	}
 
 	async function deleteMonthLine(line: MonthLine) {
@@ -1979,11 +2013,12 @@
 			{/if}
 		</section>
 	{:else if monthData}
-		<!-- End-of-Month Projected Surplus Hero Card -->
+		{@const heroSurplus = monthData.raw_projected_surplus ?? monthData.projected_surplus}
+		<!-- End-of-Month Projected Surplus Hero Card (Always True Raw Checking Surplus) -->
 		<section
 			class="surplus-hero"
-			class:positive={monthData.projected_surplus >= 0}
-			class:negative={monthData.projected_surplus < 0}
+			class:positive={heroSurplus >= 0}
+			class:negative={heroSurplus < 0}
 			aria-label="End-of-Month Projected Surplus"
 		>
 			<div class="surplus-top">
@@ -1991,10 +2026,10 @@
 					<div class="surplus-kicker">End-of-Month Projected Surplus · {monthLabel(appState.month)}</div>
 					<div
 						class="surplus-figure num"
-						class:pos={monthData.projected_surplus >= 0}
-						class:neg={monthData.projected_surplus < 0}
+						class:pos={heroSurplus >= 0}
+						class:neg={heroSurplus < 0}
 					>
-						{fmtSignedMoney(monthData.projected_surplus)}
+						{fmtSignedMoney(heroSurplus)}
 					</div>
 					<p class="surplus-caption">
 						Checking-only 1-month-ahead math: cash in checking minus everything left to pay this month,
@@ -2150,20 +2185,6 @@
 						<strong class="num neg">−{fmtMoney(monthData.next_month_budget_total)}</strong>
 					</div>
 				</div>
-
-				{#if monthData.credit_card_plan?.visible && monthData.credit_card_plan.surplus_to_cc > 0}
-					<div class="breakdown-row">
-						<div class="breakdown-left">
-							<span class="breakdown-label">− Surplus Allocated to Credit Card</span>
-							<span class="dim num" style="font-size: 12px;">
-								Raw surplus {fmtSignedMoney(monthData.credit_card_plan.raw_surplus)} → Net Snowball Surplus
-							</span>
-						</div>
-						<div class="breakdown-right">
-							<strong class="num warn">−{fmtMoney(monthData.credit_card_plan.surplus_to_cc)}</strong>
-						</div>
-					</div>
-				{/if}
 			</div>
 		</section>
 
@@ -2176,11 +2197,15 @@
 						<h3 class="card-title">
 							Estimated Credit Card Payment
 							<span class="badge" class:badge-green={cc.can_pay_in_full} class:badge-amber={!cc.can_pay_in_full}>
-								{cc.can_pay_in_full ? 'Can Pay in Full' : `Partial Split (${cc.cc_surplus_split_pct}% to CC)`}
+								{cc.can_pay_in_full
+									? 'Can Pay in Full'
+									: cc.cc_surplus_split_pct >= 100
+										? '100% Surplus to CC'
+										: `${cc.cc_surplus_split_pct}% Surplus to CC`}
 							</span>
 						</h3>
 						<p class="card-subtitle">
-							Smart balance paydown combining CC-funded budget items with your EOM surplus
+							Projected surplus + Credit Card-funded budget items applied toward your CC balance (capped at balance)
 						</p>
 					</div>
 					<a class="btn btn-ghost btn-xs" href="/net-worth">
@@ -2195,26 +2220,59 @@
 							{fmtMoney(cc.est_cc_payment)}
 						</strong>
 						<div class="dim num" style="font-size: 12px; margin-top: 4px;">
-							{fmtMoney(cc.cc_budget_total)} CC budget + {fmtMoney(cc.surplus_to_cc)} from surplus
-							· Balance {fmtMoney(cc.total_cc_balance)}
+							Current CC Balance: {fmtMoney(cc.total_cc_balance)}
+							{#if cc.total_cc_balance > cc.est_cc_payment}
+								· Est. After Payment: {fmtMoney(cc.total_cc_balance - cc.est_cc_payment)}
+							{/if}
 						</div>
 					</div>
 
 					<div class="cc-plan-stat">
-						<span class="kpi-label">Surplus Total (Available for Debt Snowball)</span>
+						<span class="kpi-label">Surplus Left for Debt Snowball</span>
 						<strong
 							class="num"
-							class:pos={cc.net_surplus >= 0}
+							class:pos={cc.net_surplus > 0}
 							class:neg={cc.net_surplus < 0}
 							style="font-size: 24px;"
 						>
-							{fmtSignedMoney(cc.net_surplus)}
+							{fmtMoney(Math.max(0, cc.net_surplus))}
 						</strong>
 						<div class="dim num" style="font-size: 12px; margin-top: 4px;">
 							{cc.can_pay_in_full
-								? 'Remaining surplus after paying CC balance in full'
-								: `${100 - cc.cc_surplus_split_pct}% of raw surplus (${fmtMoney(Math.max(0, cc.raw_surplus))})`}
+								? 'Remaining surplus after paying Credit Card balance in full'
+								: cc.cc_surplus_split_pct >= 100
+									? 'All positive surplus goes to Credit Card first (adjust slider below to split)'
+									: `${100 - cc.cc_surplus_split_pct}% of raw surplus (${fmtMoney(Math.max(0, cc.raw_surplus))})`}
 						</div>
+					</div>
+				</div>
+
+				<div class="cc-math-rows num">
+					<div class="cc-math-row">
+						<span>
+							Projected Surplus
+							<span class="dim">
+								({cc.can_pay_in_full
+									? `needed from ${fmtSignedMoney(cc.raw_surplus)}`
+									: `${cc.cc_surplus_split_pct}% of ${fmtMoney(Math.max(0, cc.raw_surplus))}`})
+							</span>
+						</span>
+						<strong class="pos">+{fmtMoney(cc.surplus_to_cc)}</strong>
+					</div>
+					<div class="cc-math-row">
+						<span>
+							+ Credit Card Budget Items
+							<span class="dim">(budget lines funded by a Credit Card)</span>
+						</span>
+						<strong class="pos">+{fmtMoney(cc.cc_budget_total)}</strong>
+					</div>
+					<div class="cc-math-row total">
+						<span>= Estimated Credit Card Payment</span>
+						<strong style="color: var(--sky);">{fmtMoney(cc.est_cc_payment)}</strong>
+					</div>
+					<div class="cc-math-row">
+						<span>Surplus Left for Debt Snowball</span>
+						<strong class:pos={cc.net_surplus > 0}>{fmtMoney(Math.max(0, cc.net_surplus))}</strong>
 					</div>
 				</div>
 
@@ -2222,7 +2280,7 @@
 					<div class="cc-split-bar">
 						<div class="row-between" style="gap: 10px; margin-bottom: 6px;">
 							<label for="cc-split-slider" style="font-size: 13px; font-weight: 600;">
-								Surplus Split to Credit Card vs. Debt Snowball
+								Optional Surplus Split: Credit Card vs. Debt Snowball
 							</label>
 							<span class="num" style="font-size: 12.5px;">
 								<strong>{ccSplitDraft}%</strong> to CC · <strong>{100 - ccSplitDraft}%</strong> to Snowball
@@ -2305,14 +2363,22 @@
 									<div class="row" style="gap: 6px;">
 										<strong style="font-size: 14.5px;">{prog.name}</strong>
 										<span class="badge badge-sky">Progressive</span>
-										{#if prog.funding_account_name}
-											<span
-												class="badge"
-												class:badge-amber={prog.funding_account_type === 'credit_card'}
-											>
-												{prog.funding_account_name}
-											</span>
-										{/if}
+										<select
+											class="inline-acct-select"
+											class:is-cc={prog.funding_account_type === 'credit_card'}
+											aria-label="Funding account for {prog.name}"
+											value={lineFundingValue(prog)}
+											disabled={updatingFundingLineId === prog.id}
+											onchange={(e) =>
+												quickSetFundingAccount(prog, (e.currentTarget as HTMLSelectElement).value)}
+										>
+											<option value="">Primary Checking</option>
+											{#each accounts as a (a.id)}
+												<option value={String(a.id)}>
+													{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
+												</option>
+											{/each}
+										</select>
 										{#if prog.has_remaining_override}
 											<span class="badge badge-amber">Manual Est.</span>
 										{/if}
@@ -2534,6 +2600,14 @@
 										<span class="dim num" style="font-size: 12px;">
 											({bucket.tx_count} {bucket.tx_count === 1 ? 'tx' : 'txs'})
 										</span>
+										{#if bucket.funding_account_name}
+											<span
+												class="badge"
+												class:badge-amber={bucket.funding_account_type === 'credit_card'}
+											>
+												{bucket.funding_account_name}
+											</span>
+										{/if}
 										{#if bucket.has_remaining_override}
 											<span class="badge badge-amber">Manual Est.</span>
 										{/if}
@@ -2589,6 +2663,25 @@
 
 							{#if isExpanded}
 								<div class="bucket-drill">
+									<div class="row-between" style="gap: 8px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border);">
+										<span class="dim" style="font-size: 12px;">Funding Account</span>
+										<select
+											class="inline-acct-select"
+											class:is-cc={bucket.funding_account_type === 'credit_card'}
+											aria-label="Funding account for {bucket.name}"
+											value={lineFundingValue(bucket)}
+											disabled={updatingFundingLineId === bucket.id}
+											onchange={(e) =>
+												quickSetFundingAccount(bucket, (e.currentTarget as HTMLSelectElement).value)}
+										>
+											<option value="">Primary Checking</option>
+											{#each accounts as a (a.id)}
+												<option value={String(a.id)}>
+													{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
+												</option>
+											{/each}
+										</select>
+									</div>
 									{#if bucketTxLoading}
 										<p class="muted" style="margin: 0; font-size: 12.5px;">Loading transactions…</p>
 									{:else if bucketTxError}
@@ -2806,7 +2899,22 @@
 									{/if}
 								</div>
 								<div class="bill-meta">
-									<span class="acct-pill">{bill.account_name || bill.account_label || 'Unassigned'}</span>
+									<select
+										class="inline-acct-select"
+										class:is-cc={bill.funding_account_type === 'credit_card'}
+										aria-label="Funding account for {bill.name}"
+										value={lineFundingValue(bill)}
+										disabled={updatingFundingLineId === bill.id}
+										onchange={(e) =>
+											quickSetFundingAccount(bill, (e.currentTarget as HTMLSelectElement).value)}
+									>
+										<option value="">Primary Checking</option>
+										{#each accounts as a (a.id)}
+											<option value={String(a.id)}>
+												{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
+											</option>
+										{/each}
+									</select>
 									{#if bill.due_day != null}
 										<span class="dim num">Due day {bill.due_day}</span>
 									{/if}
@@ -5626,6 +5734,50 @@
 		border-radius: 12px;
 		background: var(--surface-2);
 		border: 1px solid var(--border);
+	}
+
+	.cc-math-rows {
+		margin-top: 10px;
+		padding: 10px 14px;
+		border-radius: 12px;
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		font-size: 13px;
+	}
+
+	.cc-math-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+	}
+
+	.cc-math-row.total {
+		padding-top: 6px;
+		border-top: 1px solid var(--border);
+		font-size: 14px;
+	}
+
+	.inline-acct-select {
+		font-size: 11.5px;
+		font-weight: 600;
+		padding: 3px 8px;
+		border-radius: 999px;
+		border: 1px solid var(--border-strong);
+		background: var(--surface-2);
+		color: var(--text);
+		max-width: 195px;
+		cursor: pointer;
+	}
+
+	.inline-acct-select.is-cc {
+		border-color: var(--amber-border, rgba(245, 158, 11, 0.45));
+		background: var(--amber-bg, rgba(245, 158, 11, 0.14));
+		color: var(--amber);
 	}
 
 	/* Progressive Budget Cards */

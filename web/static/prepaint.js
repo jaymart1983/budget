@@ -8,9 +8,9 @@
       'daylight-clean': { mode: 'light', color: '#ffffff' },
       'warm-parchment': { mode: 'light', color: '#fbf8f2' }
     };
-    var savedTheme = localStorage.getItem('budget_theme') || 'midnight-emerald';
+    var savedTheme = localStorage.getItem('budget_theme') || 'warm-parchment';
     if (!Object.prototype.hasOwnProperty.call(themes, savedTheme)) {
-      savedTheme = 'midnight-emerald';
+      savedTheme = 'warm-parchment';
     }
     document.documentElement.setAttribute('data-theme', savedTheme);
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-pwa-v3';
+const CACHE_NAME = 'budget-pwa-v4';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -6,6 +6,8 @@ const SHELL_ASSETS = [
   '/favicon.svg',
   '/logo.svg',
   '/mcp-icon.png',
+  '/icon-192.png',
+  '/apple-touch-icon.png',
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png'

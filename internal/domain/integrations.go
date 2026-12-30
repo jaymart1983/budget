@@ -5117,7 +5117,7 @@ func (d *Domain) handleTriggerSimpleFINSync(w http.ResponseWriter, r *http.Reque
 func (d *Domain) loadPreferences(ctx context.Context) map[string]any {
 	prefs := map[string]any{
 		"primary_checking_account_ids": []int64{},
-		"default_theme":                "system",
+		"default_theme":                "warm-parchment",
 		"auto_create_monthly_budget":   true,
 	}
 	if raw, ok := d.getKVSetting(ctx, "household_preferences"); ok && strings.TrimSpace(raw) != "" {

@@ -300,6 +300,9 @@
 	// -------------------------------------------------------------------------
 	let plannerDebts = $state<PlannerDebtEntry[]>([]);
 	let debtStartingSnowball = $state(0);
+	let budgetSnowballSurplus = $state<number | null>(null);
+	let budgetEstCcPayment = $state(0);
+	let budgetSurplusSeeded = $state(false);
 	let debtExtraMonthly = $state(400);
 	let debtLumpSum = $state(0);
 	let savingAprAccountId = $state<number | null>(null);
@@ -436,7 +439,7 @@
 		loading = true;
 		errorMsg = '';
 		try {
-			const [assetsRes, debtsRes] = await Promise.all([
+			const [assetsRes, debtsRes, budgetRes] = await Promise.all([
 				apiFetch<{
 					items?: WealthAssetAccount[];
 					hidden_accounts?: Account[];
@@ -446,8 +449,34 @@
 				apiFetch<{
 					items?: WealthDebtAccount[];
 					summary?: DebtSummary;
-				}>('/api/wealth/debts')
+				}>('/api/wealth/debts'),
+				apiFetch<{
+					projected_surplus?: number;
+					net_surplus?: number;
+					credit_card_plan?: {
+						visible?: boolean;
+						est_cc_payment?: number;
+						net_surplus?: number;
+						snowball_surplus?: number;
+					};
+				}>(`/api/budget/month?month=${encodeURIComponent(appState.month)}`).catch(() => null)
 			]);
+
+			if (budgetRes) {
+				const rawSnowball =
+					budgetRes.credit_card_plan?.snowball_surplus ??
+					Math.max(0, Number(budgetRes.net_surplus ?? budgetRes.projected_surplus ?? 0));
+				const roundedSnowball = Math.max(0, Math.round(Number(rawSnowball || 0) * 100) / 100);
+				budgetSnowballSurplus = roundedSnowball;
+				budgetEstCcPayment = Math.max(
+					0,
+					Math.round(Number(budgetRes.credit_card_plan?.est_cc_payment ?? 0) * 100) / 100
+				);
+				if (!budgetSurplusSeeded && roundedSnowball > 0 && debtStartingSnowball === 0) {
+					debtStartingSnowball = roundedSnowball;
+					budgetSurplusSeeded = true;
+				}
+			}
 
 			assets = assetsRes.items ?? [];
 			availableLoanAccounts = assetsRes.available_loan_accounts ?? [];
@@ -2443,6 +2472,31 @@
 								</div>
 							</div>
 						{/each}
+					</div>
+				{/if}
+
+				{#if budgetSnowballSurplus != null}
+					<div class="row-between" style="gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--emerald-border);">
+						<div style="min-width: 0;">
+							<div style="font-size: 12.5px; font-weight: 600;">
+								Budget Snowball Surplus: <span class="num pos">{fmtMoney(budgetSnowballSurplus)}/mo</span>
+							</div>
+							<div class="dim" style="font-size: 11.5px;">
+								From Budget Surplus{budgetEstCcPayment > 0
+									? ` after Estimated CC Payment (${fmtMoney(budgetEstCcPayment)})`
+									: ''}
+							</div>
+						</div>
+						<button
+							type="button"
+							class="btn btn-sm"
+							onclick={() => {
+								debtStartingSnowball = budgetSnowballSurplus ?? 0;
+								appState.notify(`Applied ${fmtMoney(budgetSnowballSurplus ?? 0)}/mo budget surplus to Starting Snowball`);
+							}}
+						>
+							Use Budget Surplus ({fmtMoney(budgetSnowballSurplus)}/mo)
+						</button>
 					</div>
 				{/if}
 

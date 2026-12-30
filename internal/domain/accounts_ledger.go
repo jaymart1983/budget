@@ -1528,6 +1528,13 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 
 		// Recompute actual_amount, is_paid, paid_date, matched_transaction_id on all affected budget lines.
 		for lid := range affectedLines {
+			var lineKind string
+			var lineExpected, lineManualPaid float64
+			_ = tx.QueryRow(ctx, `
+				SELECT COALESCE(item_kind, 'bill'), COALESCE(expected_amount, 0), COALESCE(manual_paid_amount, 0)
+				FROM fin.monthly_budget_lines WHERE id = $1
+			`, lid).Scan(&lineKind, &lineExpected, &lineManualPaid)
+
 			agg, err := alTxQueryRowMap(ctx, tx, `
 				SELECT
 					COUNT(t.id) AS cnt,
@@ -1548,28 +1555,37 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 			}
 			cnt := toInt64(agg["cnt"])
 			if cnt > 0 {
+				totalAbs := round2(toFloat(agg["total_abs"]))
+				paidFlag := true
+				if lineKind == "progressive" || lineKind == "variable_bucket" {
+					paidFlag = lineExpected > 0 && round2(totalAbs+lineManualPaid) >= lineExpected
+				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE fin.monthly_budget_lines
 					SET actual_amount = $1,
-					    is_paid = TRUE,
-					    paid_date = $2,
-					    matched_transaction_id = $3,
+					    is_paid = $2,
+					    paid_date = $3,
+					    matched_transaction_id = $4,
 					    updated_at = NOW()
-					WHERE id = $4
-				`, round2(toFloat(agg["total_abs"])), agg["latest_date"], agg["latest_tx_id"], lid); err != nil {
+					WHERE id = $5
+				`, totalAbs, paidFlag, agg["latest_date"], agg["latest_tx_id"], lid); err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())
 					return
 				}
 			} else {
+				paidFlag := false
+				if lineKind == "progressive" || lineKind == "variable_bucket" {
+					paidFlag = lineExpected > 0 && round2(lineManualPaid) >= lineExpected
+				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE fin.monthly_budget_lines
 					SET actual_amount = NULL,
-					    is_paid = FALSE,
+					    is_paid = $1,
 					    paid_date = NULL,
 					    matched_transaction_id = NULL,
 					    updated_at = NOW()
-					WHERE id = $1
-				`, lid); err != nil {
+					WHERE id = $2
+				`, paidFlag, lid); err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())
 					return
 				}
@@ -3936,7 +3952,10 @@ func (d *Domain) computeCheckingEOMSurplus(
 		if lineRow, err := queryRowMap(ctx, d.db, `
 			SELECT COALESCE(SUM(
 				CASE
-					WHEN item_kind = 'variable_bucket' THEN GREATEST(0, expected_amount - COALESCE(actual_amount, 0))
+					WHEN item_kind IN ('variable_bucket', 'progressive') AND estimated_remaining_override IS NOT NULL
+						THEN GREATEST(0, estimated_remaining_override)
+					WHEN item_kind IN ('variable_bucket', 'progressive')
+						THEN GREATEST(0, expected_amount - (COALESCE(actual_amount, 0) + COALESCE(manual_paid_amount, 0)))
 					WHEN is_paid = TRUE THEN 0
 					ELSE expected_amount
 				END

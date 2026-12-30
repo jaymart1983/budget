@@ -46,7 +46,7 @@ services:
   app:
     image: ${BUDGET_APP_IMAGE:-ghcr.io/jaymart1983/budget:main}
     labels:
-      net.unraid.docker.icon: "${BUDGET_APP_URL:?}/icons/icon-192.png"
+      net.unraid.docker.icon: "${BUDGET_APP_URL:?}/icon-192.png"
       net.unraid.docker.webui: "${BUDGET_APP_URL:?}"
     build:
       context: ..

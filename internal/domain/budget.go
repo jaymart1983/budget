@@ -24,6 +24,7 @@ var (
 		"bill":            true,
 		"variable_bucket": true,
 		"sinking_fund":    true,
+		"progressive":     true,
 	}
 	validCutFlexibilities = map[string]bool{
 		"essential":   true,
@@ -578,10 +579,10 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 			INSERT INTO fin.monthly_budget_lines (
 				monthly_budget_id, recurring_bill_id, name, item_kind, cut_flexibility,
 				expected_amount, actual_amount, is_paid, paid_date, due_day,
-				account_id, account_label, category_id, matched_transaction_id,
+				account_id, funding_account_id, account_label, category_id, matched_transaction_id,
 				price_changed, previous_amount, sort_order, notes
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 			RETURNING id
 		`,
 			mbID,
@@ -595,6 +596,7 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 			paidDate,
 			rb["due_day"],
 			rb["account_id"],
+			rb["funding_account_id"],
 			toString(rb["account_label"]),
 			rb["category_id"],
 			matchedTxID,
@@ -665,6 +667,13 @@ func recalculateLineFromLinks(
 		return nil, nil, nil, nil, false, err
 	}
 
+	var lineKind string
+	var lineExpected, lineManualPaid float64
+	_ = tx.QueryRow(ctx, `
+		SELECT COALESCE(item_kind, 'bill'), COALESCE(expected_amount, 0), COALESCE(manual_paid_amount, 0)
+		FROM fin.monthly_budget_lines WHERE id = $1
+	`, lineID).Scan(&lineKind, &lineExpected, &lineManualPaid)
+
 	var paidDate any
 	var actualArg any
 	var latestTxArg any
@@ -688,9 +697,17 @@ func recalculateLineFromLinks(
 		lt := toInt64(linkedTxs[0]["id"])
 		latestTxID = &lt
 		latestTxArg = lt
-		isPaid = true
+		if lineKind == "progressive" || lineKind == "variable_bucket" {
+			isPaid = lineExpected > 0 && round2(v+lineManualPaid) >= lineExpected
+		} else {
+			isPaid = true
+		}
 	} else {
-		isPaid = false
+		if lineKind == "progressive" || lineKind == "variable_bucket" {
+			isPaid = lineExpected > 0 && round2(lineManualPaid) >= lineExpected
+		} else {
+			isPaid = false
+		}
 	}
 
 	updatedLine, err = budgetQueryMap(ctx, tx, `
@@ -1089,6 +1106,10 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 	if p := mapOptInt64(body, "account_id"); p != nil {
 		accountID = *p
 	}
+	var fundingAccountID any
+	if p := mapOptInt64(body, "funding_account_id"); p != nil {
+		fundingAccountID = *p
+	}
 	var categoryID any
 	if p := mapOptInt64(body, "category_id"); p != nil {
 		categoryID = *p
@@ -1102,10 +1123,10 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 	bill, err := queryRowMap(r.Context(), d.db, `
 		INSERT INTO fin.recurring_bills (
 			name, cadence, item_kind, cut_flexibility, expected_amount, due_day, renewal_date,
-			account_id, account_label, category_id, match_pattern, group_all_matches,
+			account_id, funding_account_id, account_label, category_id, match_pattern, group_all_matches,
 			is_variable, is_autopay, sort_order, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		RETURNING *
 	`,
 		name,
@@ -1116,6 +1137,7 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		dueDay,
 		mapOptDate(body, "renewal_date"),
 		accountID,
+		fundingAccountID,
 		mapString(body, "account_label", ""),
 		categoryID,
 		matchPattern,
@@ -1160,6 +1182,7 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 		"due_day",
 		"renewal_date",
 		"account_id",
+		"funding_account_id",
 		"account_label",
 		"category_id",
 		"match_pattern",
@@ -1235,7 +1258,7 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 			}
 		case "renewal_date":
 			val = mapOptDate(body, "renewal_date")
-		case "account_id", "category_id":
+		case "account_id", "funding_account_id", "category_id":
 			if p := mapOptInt64(body, col); p != nil {
 				val = *p
 			} else {
@@ -1381,8 +1404,9 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 
 		previewBills := make([]map[string]any, 0)
 		previewBuckets := make([]map[string]any, 0)
+		previewProgressive := make([]map[string]any, 0)
 		previewSinking := make([]map[string]any, 0)
-		var unpaidPreview, bucketsPreview, sinkingPreview float64
+		var unpaidPreview, bucketsPreview, progressivePreview, sinkingPreview float64
 
 		for _, item := range previewRows {
 			cadence := toString(item["cadence"])
@@ -1398,6 +1422,9 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			} else if kind == "variable_bucket" {
 				bucketsPreview += toFloat(item["expected_amount"])
 				previewBuckets = append(previewBuckets, item)
+			} else if kind == "progressive" {
+				progressivePreview += toFloat(item["expected_amount"])
+				previewProgressive = append(previewProgressive, item)
 			} else {
 				unpaidPreview += toFloat(item["expected_amount"])
 				previewBills = append(previewBills, item)
@@ -1406,8 +1433,9 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 
 		unpaidPreview = round2(unpaidPreview)
 		bucketsPreview = round2(bucketsPreview)
+		progressivePreview = round2(progressivePreview)
 		sinkingPreview = round2(sinkingPreview)
-		remainingPreview := round2(unpaidPreview + bucketsPreview)
+		remainingPreview := round2(unpaidPreview + bucketsPreview + progressivePreview)
 		projectedSurplusPreview := round2(checkingBalance - remainingPreview + expectedFirst - nextMonthTotal)
 
 		return map[string]any{
@@ -1423,16 +1451,22 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			"next_month_budget_total":         nextMonthTotal,
 			"next_month_source":               nextMonthSource,
 			"remaining_this_month":            remainingPreview,
+			"raw_projected_surplus":           projectedSurplusPreview,
+			"net_surplus":                     projectedSurplusPreview,
 			"projected_surplus":               projectedSurplusPreview,
 			"preview": map[string]any{
-				"recurring_bills":  previewBills,
-				"variable_buckets": previewBuckets,
-				"sinking_funds":    previewSinking,
-				"total_expected":   round2(unpaidPreview + bucketsPreview + sinkingPreview),
+				"recurring_bills":   previewBills,
+				"variable_buckets":  previewBuckets,
+				"progressive_items": previewProgressive,
+				"sinking_funds":     previewSinking,
+				"total_expected":    round2(unpaidPreview + bucketsPreview + progressivePreview + sinkingPreview),
 			},
 			"recurring_bills":        []map[string]any{},
 			"variable_buckets":       []map[string]any{},
+			"progressive_items":      []map[string]any{},
 			"sinking_funds":          []map[string]any{},
+			"account_breakdown":      []AccountBreakdownGroup{},
+			"credit_card_plan":       ComputeSmartCCPaymentAndSurplus(0, 0, projectedSurplusPreview, 50),
 			"discretionary_spending": map[string]any{"total": 0.0, "count": 0, "transactions": []map[string]any{}},
 			"latest_ai_review":       latestAIReview,
 		}, nil
@@ -1440,12 +1474,16 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 
 	mbID := toInt64(mb["id"])
 
-	// Load lines for this month
+	// Load lines for this month (including resolved funding account for per-account breakdown & CC planning)
 	lines, err := queryRowsMaps(ctx, d.db, `
 		SELECT
 			l.*,
 			COALESCE(a.name, NULLIF(l.account_label, ''), 'Unassigned') AS account_name,
 			COALESCE(a.code, l.account_label, '') AS account_code,
+			COALESCE(l.funding_account_id, l.account_id, rb.funding_account_id, rb.account_id) AS resolved_funding_account_id,
+			fa.code AS funding_account_code,
+			fa.name AS funding_account_name,
+			fa.account_type AS funding_account_type,
 			c.name AS category_name,
 			c.color AS category_color,
 			rb.is_autopay,
@@ -1454,8 +1492,9 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			COALESCE(rb.group_all_matches, FALSE) AS group_all_matches
 		FROM fin.monthly_budget_lines l
 		LEFT JOIN fin.accounts a ON a.id = l.account_id
-		LEFT JOIN fin.categories c ON c.id = l.category_id
 		LEFT JOIN fin.recurring_bills rb ON rb.id = l.recurring_bill_id
+		LEFT JOIN fin.accounts fa ON fa.id = COALESCE(l.funding_account_id, l.account_id, rb.funding_account_id, rb.account_id)
+		LEFT JOIN fin.categories c ON c.id = l.category_id
 		WHERE l.monthly_budget_id = $1
 		ORDER BY l.sort_order ASC, l.due_day ASC NULLS LAST, l.name ASC
 	`, mbID)
@@ -1502,6 +1541,8 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 	mltRows, err := queryRowsMaps(ctx, d.db, `
 		SELECT
 			mlt.monthly_budget_line_id,
+			mlt.amount_override,
+			mlt.linked_at,
 			t.id, t.posted_date, t.merchant_name, t.description, t.amount,
 			a.code AS account_code, a.name AS account_name
 		FROM fin.monthly_line_transactions mlt
@@ -1523,13 +1564,15 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		lid := toInt64(r["monthly_budget_line_id"])
 		tid := toInt64(r["id"])
 		txObj := map[string]any{
-			"id":            tid,
-			"posted_date":   r["posted_date"],
-			"merchant_name": r["merchant_name"],
-			"description":   r["description"],
-			"amount":        r["amount"],
-			"account_code":  r["account_code"],
-			"account_name":  r["account_name"],
+			"id":              tid,
+			"posted_date":     r["posted_date"],
+			"merchant_name":   r["merchant_name"],
+			"description":     r["description"],
+			"amount":          r["amount"],
+			"amount_override": r["amount_override"],
+			"linked_at":       r["linked_at"],
+			"account_code":    r["account_code"],
+			"account_name":    r["account_name"],
 		}
 		linkedByLine[lid] = append(linkedByLine[lid], txObj)
 		if linkedTxIDsByLine[lid] == nil {
@@ -1602,22 +1645,57 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		matchedTxIDs[toInt64(r["matched_transaction_id"])] = true
 	}
 
-	// Partition lines
+	// Resolve checking balance & primary checking account BEFORE partitioning so unassigned lines default to Primary Checking
+	checkingBalance, checkingSource, checkingAccounts, err := d.resolveCheckingBalance(
+		ctx, d.db, mb["checking_balance_override"],
+	)
+	if err != nil {
+		return nil, err
+	}
+	var defaultCheckID int64
+	defaultCheckCode := ""
+	defaultCheckName := "Primary Checking"
+	if len(checkingAccounts) > 0 {
+		defaultCheckID = toInt64(checkingAccounts[0]["id"])
+		defaultCheckCode = toString(checkingAccounts[0]["code"])
+		if nm := strings.TrimSpace(toString(checkingAccounts[0]["name"])); nm != "" {
+			defaultCheckName = nm
+		}
+	}
+
+	// Partition lines (fixed bills, progressive lines, variable buckets, sinking funds)
 	recurringBills := make([]map[string]any, 0)
+	progressiveItems := make([]map[string]any, 0)
 	variableBuckets := make([]map[string]any, 0)
 	sinkingFunds := make([]map[string]any, 0)
 	allBucketCategoryIDs := make(map[int64]bool)
+	breakdownInputs := make([]AccountBreakdownLineInput, 0, len(lines))
 
 	var (
-		unpaidBillsTotal      float64
-		paidBillsTotal        float64
-		billsExpectedTotal    float64
-		bucketsExpectedTotal  float64
-		bucketsSpentTotal     float64
-		bucketsRemainingTotal float64
-		bucketOverageTotal    float64
-		sinkingFundsTotal     float64
+		unpaidBillsTotal          float64
+		paidBillsTotal            float64
+		billsExpectedTotal        float64
+		progressiveExpectedTotal  float64
+		progressivePaidTotal      float64
+		progressiveRemainingTotal float64
+		bucketsExpectedTotal      float64
+		bucketsSpentTotal         float64
+		bucketsRemainingTotal     float64
+		bucketOverageTotal        float64
+		sinkingFundsTotal         float64
 	)
+
+	sumLinkedPaid := func(links []map[string]any) float64 {
+		sum := 0.0
+		for _, txObj := range links {
+			if txObj["amount_override"] != nil {
+				sum += math.Abs(toFloat(txObj["amount_override"]))
+			} else {
+				sum += math.Abs(toFloat(txObj["amount"]))
+			}
+		}
+		return round2(sum)
+	}
 
 	for _, item := range lines {
 		lid := toInt64(item["id"])
@@ -1631,8 +1709,68 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 
 		kind := toString(item["item_kind"])
 		expected := round2(toFloat(item["expected_amount"]))
+		linkedPaid := sumLinkedPaid(lineLinks)
+		manualPaid := round2(math.Max(0, toFloat(item["manual_paid_amount"])))
+		var estRemOverride *float64
+		if item["estimated_remaining_override"] != nil {
+			v := round2(math.Max(0, toFloat(item["estimated_remaining_override"])))
+			estRemOverride = &v
+		}
+
+		// Resolve funding account metadata (fallback -> Primary Checking)
+		fundID := toInt64(item["resolved_funding_account_id"])
+		fundCode := strings.TrimSpace(toString(item["funding_account_code"]))
+		fundName := strings.TrimSpace(toString(item["funding_account_name"]))
+		fundType := strings.ToLower(strings.TrimSpace(toString(item["funding_account_type"])))
+		if fundID <= 0 || fundName == "" {
+			fundID = defaultCheckID
+			fundCode = defaultCheckCode
+			fundName = defaultCheckName
+			fundType = "checking"
+		}
+		item["effective_funding_account_id"] = fundID
+		item["funding_account_code"] = fundCode
+		item["funding_account_name"] = fundName
+		item["funding_account_type"] = fundType
 
 		switch kind {
+		case "progressive":
+			metrics := ComputeProgressiveLineMetrics(ProgressiveLineInput{
+				ExpectedAmount:             expected,
+				LinkedPaidTotal:            linkedPaid,
+				ManualPaidAmount:           manualPaid,
+				EstimatedRemainingOverride: estRemOverride,
+			})
+			progressiveExpectedTotal += metrics.EffectiveBudget
+			progressivePaidTotal += metrics.TotalPaid
+			progressiveRemainingTotal += metrics.Remaining
+
+			item["linked_paid_total"] = metrics.LinkedPaidTotal
+			item["manual_paid_amount"] = metrics.ManualPaidAmount
+			item["total_paid"] = metrics.TotalPaid
+			item["spent"] = metrics.TotalPaid
+			item["remaining"] = metrics.Remaining
+			item["overage"] = metrics.Overage
+			item["effective_budget"] = metrics.EffectiveBudget
+			item["pct_used"] = metrics.PctUsed
+			item["has_remaining_override"] = metrics.HasRemainingOverride
+			progressiveItems = append(progressiveItems, item)
+
+			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
+				ID:                   lid,
+				Name:                 toString(item["name"]),
+				ItemKind:             kind,
+				FundingAccountID:     fundID,
+				AccountCode:          fundCode,
+				AccountName:          fundName,
+				AccountType:          fundType,
+				Budgeted:             metrics.EffectiveBudget,
+				Paid:                 metrics.TotalPaid,
+				Remaining:            metrics.Remaining,
+				IsPaid:               metrics.Remaining <= 0.005,
+				HasRemainingOverride: metrics.HasRemainingOverride,
+			})
+
 		case "variable_bucket":
 			catIDs := resolveBucketCategoryIDs(toString(item["name"]), item["category_id"], catByLowerName)
 			sortedCatIDs := make([]int64, 0, len(catIDs))
@@ -1642,22 +1780,33 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			}
 			sort.Slice(sortedCatIDs, func(i, j int) bool { return sortedCatIDs[i] < sortedCatIDs[j] })
 
-			var spent float64
+			var catSpent float64
 			txCount := 0
+			countedTx := make(map[int64]bool)
 			for _, txRow := range monthExpenses {
 				if txRow["category_id"] != nil && catIDs[toInt64(txRow["category_id"])] {
-					spent += math.Abs(toFloat(txRow["amount"]))
+					catSpent += math.Abs(toFloat(txRow["amount"]))
+					countedTx[toInt64(txRow["id"])] = true
 					txCount++
 				}
 			}
-			spent = round2(spent)
-			remaining := round2(math.Max(0, expected-spent))
-			overage := round2(math.Max(0, spent-expected))
-			effectiveBudget := round2(math.Max(expected, spent))
-			var pctUsed float64
-			if expected > 0 {
-				pctUsed = round2((spent / expected) * 100.0)
+			for _, txObj := range lineLinks {
+				tid := toInt64(txObj["id"])
+				if !countedTx[tid] {
+					if txObj["amount_override"] != nil {
+						catSpent += math.Abs(toFloat(txObj["amount_override"]))
+					} else {
+						catSpent += math.Abs(toFloat(txObj["amount"]))
+					}
+					txCount++
+				}
 			}
+			metrics := ComputeProgressiveLineMetrics(ProgressiveLineInput{
+				ExpectedAmount:             expected,
+				LinkedPaidTotal:            round2(catSpent),
+				ManualPaidAmount:           manualPaid,
+				EstimatedRemainingOverride: estRemOverride,
+			})
 
 			var pace float64
 			if monthStart.Equal(currentMonth) {
@@ -1665,63 +1814,133 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 				if dayOfMonth < 1 {
 					dayOfMonth = 1
 				}
-				pace = round2((spent / float64(dayOfMonth)) * float64(dim))
+				pace = round2((metrics.TotalPaid / float64(dayOfMonth)) * float64(dim))
 			} else if monthStart.Before(currentMonth) {
-				pace = spent
+				pace = metrics.TotalPaid
 			} else {
 				pace = 0
 			}
 
-			bucketsExpectedTotal += expected
-			bucketsSpentTotal += spent
-			bucketsRemainingTotal += remaining
-			bucketOverageTotal += overage
+			bucketsExpectedTotal += metrics.EffectiveBudget
+			bucketsSpentTotal += metrics.TotalPaid
+			bucketsRemainingTotal += metrics.Remaining
+			bucketOverageTotal += metrics.Overage
 
 			item["category_ids"] = sortedCatIDs
-			item["spent"] = spent
+			item["linked_paid_total"] = linkedPaid
+			item["manual_paid_amount"] = metrics.ManualPaidAmount
+			item["total_paid"] = metrics.TotalPaid
+			item["spent"] = metrics.TotalPaid
 			item["tx_count"] = txCount
-			item["remaining"] = remaining
-			item["overage"] = overage
-			item["effective_budget"] = effectiveBudget
-			item["pct_used"] = pctUsed
+			item["remaining"] = metrics.Remaining
+			item["overage"] = metrics.Overage
+			item["effective_budget"] = metrics.EffectiveBudget
+			item["pct_used"] = metrics.PctUsed
+			item["has_remaining_override"] = metrics.HasRemainingOverride
 			item["projected_month_end_pace"] = pace
 			variableBuckets = append(variableBuckets, item)
+
+			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
+				ID:                   lid,
+				Name:                 toString(item["name"]),
+				ItemKind:             kind,
+				FundingAccountID:     fundID,
+				AccountCode:          fundCode,
+				AccountName:          fundName,
+				AccountType:          fundType,
+				Budgeted:             metrics.EffectiveBudget,
+				Paid:                 metrics.TotalPaid,
+				Remaining:            metrics.Remaining,
+				IsPaid:               metrics.Remaining <= 0.005,
+				HasRemainingOverride: metrics.HasRemainingOverride,
+			})
 
 		case "sinking_fund":
 			sinkingFundsTotal += expected
 			sinkingFunds = append(sinkingFunds, item)
+			sfPaid := 0.0
+			sfRem := expected
+			if toBool(item["is_paid"]) {
+				sfPaid = expected
+				if item["actual_amount"] != nil {
+					sfPaid = round2(toFloat(item["actual_amount"]))
+				}
+				sfRem = 0
+			}
+			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
+				ID:               lid,
+				Name:             toString(item["name"]),
+				ItemKind:         kind,
+				FundingAccountID: fundID,
+				AccountCode:      fundCode,
+				AccountName:      fundName,
+				AccountType:      fundType,
+				Budgeted:         expected,
+				Paid:             sfPaid,
+				Remaining:        sfRem,
+				IsPaid:           toBool(item["is_paid"]),
+			})
 
 		default:
 			billsExpectedTotal += expected
+			billPaid := 0.0
+			billRem := expected
 			if toBool(item["is_paid"]) {
 				actualVal := expected
 				if item["actual_amount"] != nil {
 					actualVal = toFloat(item["actual_amount"])
 				}
-				paidBillsTotal += round2(actualVal)
+				billPaid = round2(actualVal)
+				billRem = 0
+				paidBillsTotal += billPaid
 			} else {
 				unpaidBillsTotal += expected
 			}
+			item["linked_paid_total"] = linkedPaid
+			item["manual_paid_amount"] = manualPaid
+			item["total_paid"] = round2(math.Max(billPaid, linkedPaid+manualPaid))
+			item["remaining"] = billRem
 			recurringBills = append(recurringBills, item)
+
+			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
+				ID:               lid,
+				Name:             toString(item["name"]),
+				ItemKind:         "bill",
+				FundingAccountID: fundID,
+				AccountCode:      fundCode,
+				AccountName:      fundName,
+				AccountType:      fundType,
+				Budgeted:         round2(math.Max(expected, billPaid)),
+				Paid:             billPaid,
+				Remaining:        billRem,
+				IsPaid:           toBool(item["is_paid"]),
+			})
 		}
 	}
 
 	unpaidBillsTotal = round2(unpaidBillsTotal)
 	paidBillsTotal = round2(paidBillsTotal)
 	billsExpectedTotal = round2(billsExpectedTotal)
+	progressiveExpectedTotal = round2(progressiveExpectedTotal)
+	progressivePaidTotal = round2(progressivePaidTotal)
+	progressiveRemainingTotal = round2(progressiveRemainingTotal)
 	bucketsExpectedTotal = round2(bucketsExpectedTotal)
 	bucketsSpentTotal = round2(bucketsSpentTotal)
 	bucketsRemainingTotal = round2(bucketsRemainingTotal)
 	bucketOverageTotal = round2(bucketOverageTotal)
 	sinkingFundsTotal = round2(sinkingFundsTotal)
 
-	// Checking balance
-	checkingBalance, checkingSource, checkingAccounts, err := d.resolveCheckingBalance(
-		ctx, d.db, mb["checking_balance_override"],
-	)
-	if err != nil {
-		return nil, err
-	}
+	// Per-account breakdown & CC-funded budget total
+	accountBreakdown, ccBudgetTotal := BuildAccountBreakdown(breakdownInputs)
+
+	// Total active Credit Card debt balance across all active credit_card accounts
+	var totalCCBalance float64
+	_ = d.db.QueryRow(ctx, `
+		SELECT COALESCE(SUM(ABS(current_balance)), 0)
+		FROM fin.accounts
+		WHERE is_active = TRUE AND account_type = 'credit_card'
+	`).Scan(&totalCCBalance)
+	totalCCBalance = round2(totalCCBalance)
 
 	// Expected 1st-of-month paychecks
 	_, _, defaultFirstPaychecks, err := resolveIncomeBaseline(ctx, d.db)
@@ -1743,11 +1962,18 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		return nil, err
 	}
 
-	// Exact End-of-Month Projected Surplus formula (checking-only)
-	remainingThisMonth := round2(unpaidBillsTotal + bucketsRemainingTotal)
-	projectedSurplus := round2(
+	// End-of-Month Projected Surplus (raw checking surplus before extra CC prepayment)
+	remainingThisMonth := round2(unpaidBillsTotal + progressiveRemainingTotal + bucketsRemainingTotal)
+	rawSurplus := round2(
 		checkingBalance - remainingThisMonth + expectedFirstPaychecks - nextMonthBudgetTotal,
 	)
+
+	ccSplitPct := 50.0
+	if mb["cc_surplus_split_pct"] != nil {
+		ccSplitPct = toFloat(mb["cc_surplus_split_pct"])
+	}
+	ccPlan := ComputeSmartCCPaymentAndSurplus(totalCCBalance, ccBudgetTotal, rawSurplus, ccSplitPct)
+	projectedSurplus := ccPlan.NetSurplus
 
 	// Persist cached projected_surplus if changed
 	needsUpdate := mb["projected_surplus"] == nil || round2(toFloat(mb["projected_surplus"])) != projectedSurplus
@@ -1761,7 +1987,7 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		}
 	}
 
-	// Discretionary spending (expenses not matched to bills and not in variable bucket categories)
+	// Discretionary spending (expenses not matched to bills/progressive lines and not in variable bucket categories)
 	discTxs := make([]map[string]any, 0)
 	var discTotal float64
 	for _, txRow := range monthExpenses {
@@ -1801,11 +2027,15 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		"checking_balance_source":         checkingSource,
 		"checking_accounts":               checkingAccounts,
 		"recurring_bills":                 recurringBills,
+		"progressive_items":               progressiveItems,
 		"variable_buckets":                variableBuckets,
 		"sinking_funds":                   sinkingFunds,
 		"unpaid_bills_total":              unpaidBillsTotal,
 		"paid_bills_total":                paidBillsTotal,
 		"bills_expected_total":            billsExpectedTotal,
+		"progressive_expected_total":      progressiveExpectedTotal,
+		"progressive_paid_total":          progressivePaidTotal,
+		"progressive_remaining_total":     progressiveRemainingTotal,
 		"buckets_expected_total":          bucketsExpectedTotal,
 		"buckets_spent_total":             bucketsSpentTotal,
 		"buckets_remaining_total":         bucketsRemainingTotal,
@@ -1816,7 +2046,11 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		"expected_first_paychecks_source": firstPaychecksSource,
 		"next_month_budget_total":         nextMonthBudgetTotal,
 		"next_month_source":               nextMonthSource,
+		"raw_projected_surplus":           rawSurplus,
 		"projected_surplus":               projectedSurplus,
+		"net_surplus":                     ccPlan.NetSurplus,
+		"account_breakdown":               accountBreakdown,
+		"credit_card_plan":                ccPlan,
 		"discretionary_spending": map[string]any{
 			"total":        discTotal,
 			"count":        len(discTxs),
@@ -1915,7 +2149,7 @@ func (d *Domain) handleUpdateBudgetMonth(w http.ResponseWriter, r *http.Request)
 	args := make([]any, 0, 5)
 	argIdx := 1
 
-	for _, col := range []string{"checking_balance_override", "expected_first_paychecks", "notes", "status"} {
+	for _, col := range []string{"checking_balance_override", "expected_first_paychecks", "cc_surplus_split_pct", "notes", "status"} {
 		raw, ok := body[col]
 		if !ok {
 			continue
@@ -1935,6 +2169,15 @@ func (d *Domain) handleUpdateBudgetMonth(w http.ResponseWriter, r *http.Request)
 			} else {
 				val = strings.TrimSpace(toString(raw))
 			}
+		case "cc_surplus_split_pct":
+			pct := toFloat(raw)
+			if pct < 0 {
+				pct = 0
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			val = round2(pct)
 		case "checking_balance_override", "expected_first_paychecks":
 			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
 				val = nil
@@ -2078,13 +2321,24 @@ func (d *Domain) handleAddMonthlyBudgetLine(w http.ResponseWriter, r *http.Reque
 		actual = expected
 	}
 
+	var fundingAccountID any
+	if p := mapOptInt64(body, "funding_account_id"); p != nil {
+		fundingAccountID = *p
+	}
+	manualPaid := round2(math.Max(0, mapFloat(body, "manual_paid_amount", 0)))
+	var estRemOverride any
+	if p := mapOptFloat(body, "estimated_remaining_override"); p != nil {
+		estRemOverride = round2(math.Max(0, *p))
+	}
+
 	line, err := budgetQueryMap(ctx, tx, `
 		INSERT INTO fin.monthly_budget_lines (
 			monthly_budget_id, name, item_kind, cut_flexibility, expected_amount,
-			actual_amount, is_paid, paid_date, due_day, account_id, account_label,
+			actual_amount, manual_paid_amount, estimated_remaining_override,
+			is_paid, paid_date, due_day, account_id, funding_account_id, account_label,
 			category_id, sort_order, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		RETURNING *
 	`,
 		mbID,
@@ -2093,10 +2347,13 @@ func (d *Domain) handleAddMonthlyBudgetLine(w http.ResponseWriter, r *http.Reque
 		cutFlex,
 		expected,
 		actual,
+		manualPaid,
+		estRemOverride,
 		isPaid,
 		paidDate,
 		dueDay,
 		accountID,
+		fundingAccountID,
 		mapString(body, "account_label", ""),
 		categoryID,
 		mapInt(body, "sort_order", 100),
@@ -2133,10 +2390,13 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 		"cut_flexibility",
 		"expected_amount",
 		"actual_amount",
+		"manual_paid_amount",
+		"estimated_remaining_override",
 		"is_paid",
 		"paid_date",
 		"due_day",
 		"account_id",
+		"funding_account_id",
 		"account_label",
 		"category_id",
 		"matched_transaction_id",
@@ -2179,6 +2439,18 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 			} else {
 				val = round2(toFloat(raw))
 			}
+		case "manual_paid_amount":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = 0.0
+			} else {
+				val = round2(math.Max(0, toFloat(raw)))
+			}
+		case "estimated_remaining_override":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				val = round2(math.Max(0, toFloat(raw)))
+			}
 		case "is_paid":
 			val = toBool(raw)
 		case "paid_date":
@@ -2194,7 +2466,7 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 				}
 				val = dd
 			}
-		case "account_id", "category_id", "matched_transaction_id":
+		case "account_id", "funding_account_id", "category_id", "matched_transaction_id":
 			if p := mapOptInt64(body, col); p != nil {
 				val = *p
 			} else {
@@ -2652,6 +2924,7 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bills := make([]map[string]any, 0)
+	progressiveItems := make([]map[string]any, 0)
 	variableBuckets := make([]map[string]any, 0)
 	sinkingFunds := make([]map[string]any, 0)
 
@@ -2660,6 +2933,7 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 		stickyTotal            float64
 		easyToCutTotal         float64
 		monthlyBillsTotal      float64
+		progressiveTotal       float64
 		variableBucketsTotal   float64
 		sinkingAnnualTotal     float64
 		sinkingMonthlyProrated float64
@@ -2703,7 +2977,10 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 			essentialTotal += monthlyEq
 		}
 
-		if kind == "variable_bucket" {
+		if kind == "progressive" {
+			progressiveTotal += monthlyEq
+			progressiveItems = append(progressiveItems, item)
+		} else if kind == "variable_bucket" {
 			variableBucketsTotal += monthlyEq
 			variableBuckets = append(variableBuckets, item)
 		} else if kind == "sinking_fund" || cadence != "monthly" {
@@ -2731,18 +3008,20 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 	stickyTotal = round2(stickyTotal)
 	easyToCutTotal = round2(easyToCutTotal)
 	monthlyBillsTotal = round2(monthlyBillsTotal)
+	progressiveTotal = round2(progressiveTotal)
 	variableBucketsTotal = round2(variableBucketsTotal)
 	sinkingAnnualTotal = round2(sinkingAnnualTotal)
 	sinkingMonthlyProrated = round2(sinkingMonthlyProrated)
 	monthlyNetIncome = round2(monthlyNetIncome)
 	annualBonuses = round2(annualBonuses)
 
-	totalMonthlyOutgoing := round2(monthlyBillsTotal + variableBucketsTotal + sinkingMonthlyProrated)
+	totalMonthlyOutgoing := round2(monthlyBillsTotal + progressiveTotal + variableBucketsTotal + sinkingMonthlyProrated)
 	monthlySurplus := round2(monthlyNetIncome - totalMonthlyOutgoing)
 	annualSurplus := round2(monthlySurplus*12.0 + annualBonuses)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bills":              bills,
+		"progressive_items":  progressiveItems,
 		"variable_buckets":   variableBuckets,
 		"sinking_funds":      sinkingFunds,
 		"income_sources":     incomeSources,
@@ -2757,6 +3036,7 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 		},
 		"totals": map[string]any{
 			"monthly_bills_total":            monthlyBillsTotal,
+			"progressive_total":              progressiveTotal,
 			"variable_buckets_total":         variableBucketsTotal,
 			"sinking_funds_annual_total":     sinkingAnnualTotal,
 			"sinking_funds_monthly_prorated": sinkingMonthlyProrated,

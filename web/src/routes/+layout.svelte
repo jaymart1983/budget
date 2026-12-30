@@ -272,7 +272,34 @@
 					<h1 class="topbar-title">{currentTitle}</h1>
 				</div>
 				<div class="topbar-actions">
-					{#if showMonthPicker}
+					<span class="topbar-theme-wrap">
+						<ThemePicker compact={true} />
+					</span>
+					<button
+						type="button"
+						class="btn btn-primary btn-sm topbar-scan-btn"
+						onclick={() => appState.openIntake('auto')}
+					>
+						+ Scan
+					</button>
+					<div class="topbar-profile-pin">
+						<ProfileMenu
+							user={appState.user}
+							profileHref="/settings#profile"
+							accountHref="/settings#account"
+							notificationsHref="/settings#notifications"
+							version={appState.version || undefined}
+							onLogout={handleLogout}
+						/>
+					</div>
+				</div>
+			</header>
+
+			<PwaInstallBanner appName="Household Budget" logoSrc="/icons/icon-192.png" />
+
+			<main class="content">
+				{#if showMonthPicker}
+					<div class="page-month-bar">
 						<div class="month-picker" aria-label="Budget Month Selector">
 							<button
 								type="button"
@@ -294,29 +321,8 @@
 								›
 							</button>
 						</div>
-					{/if}
-					<ThemePicker compact={true} />
-					<button
-						type="button"
-						class="btn btn-primary btn-sm"
-						onclick={() => appState.openIntake('auto')}
-					>
-						+ Scan
-					</button>
-					<ProfileMenu
-						user={appState.user}
-						profileHref="/settings#profile"
-						accountHref="/settings#account"
-						notificationsHref="/settings#notifications"
-						version={appState.version || undefined}
-						onLogout={handleLogout}
-					/>
-				</div>
-			</header>
-
-			<PwaInstallBanner appName="Household Budget" logoSrc="/icons/icon-192.png" />
-
-			<main class="content">
+					</div>
+				{/if}
 				{@render children()}
 			</main>
 		</div>

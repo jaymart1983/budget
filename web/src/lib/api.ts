@@ -218,6 +218,10 @@ export interface Transaction {
 	category_name?: string;
 	is_pending: boolean;
 	is_transfer: boolean;
+	is_reimbursement?: boolean;
+	is_cashflow_account?: boolean;
+	budget_line_id?: number | null;
+	budget_line_name?: string | null;
 	notes: string;
 	tags?: string[];
 	source: string;

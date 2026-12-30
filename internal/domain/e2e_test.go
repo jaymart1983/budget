@@ -1111,6 +1111,106 @@ func TestPostgresE2E(t *testing.T) {
 	if recSec.Code != http.StatusOK || !strings.Contains(recSec.Body.String(), `"passkeys"`) {
 		t.Fatalf("GET /api/me/security failed: %d %s", recSec.Code, recSec.Body.String())
 	}
+
+	// 8. Verify PR #13 features:
+	//    (a) Full-ledger search by amount/category/account/date + pagination (total, has_more, offset)
+	//    (b) In-place transaction edit: category + create_rule + budget_line_id link/unlink
+	recCatList := doReq(http.MethodGet, "/api/categories", "")
+	var catListResp struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.NewDecoder(recCatList.Body).Decode(&catListResp)
+	var groceriesCatID int64
+	for _, c := range catListResp.Items {
+		if strings.Contains(strings.ToLower(toString(c["name"])), "grocer") {
+			groceriesCatID = toInt64(c["id"])
+			break
+		}
+	}
+
+	createTx := func(dateStr, merchant string, amt float64) int64 {
+		rec := doReq(http.MethodPost, "/api/transactions",
+			`{"account_id":`+itoa(chkID)+`,"posted_date":"`+dateStr+`","merchant_name":"`+merchant+`","description":"`+merchant+`","amount":`+json.Number(strings.TrimSpace(toString(amt))).String()+`}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create tx %s failed: %d %s", merchant, rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		_ = json.NewDecoder(rec.Body).Decode(&resp)
+		txObj, _ := resp["transaction"].(map[string]any)
+		return toInt64(txObj["id"])
+	}
+
+	tx1ID := createTx("2026-12-05", "Sample Grocer Market", -142.50)
+	_ = createTx("2026-12-10", "Sample Power Utility", -88.25)
+	_ = createTx("2026-12-18", "Sample Coffee Roasters", -14.75)
+
+	// Search entire ledger by dollar amount & verify pagination
+	recAmtSearch := doReq(http.MethodGet, "/api/transactions?q=142.50&limit=10&offset=0", "")
+	if recAmtSearch.Code != http.StatusOK || !strings.Contains(recAmtSearch.Body.String(), "Sample Grocer Market") {
+		t.Fatalf("full-ledger amount search failed: %d %s", recAmtSearch.Code, recAmtSearch.Body.String())
+	}
+	recPage1 := doReq(http.MethodGet, "/api/transactions?limit=2&offset=0", "")
+	var page1Resp struct {
+		Items   []map[string]any `json:"items"`
+		Total   int64            `json:"total"`
+		HasMore bool             `json:"has_more"`
+	}
+	_ = json.NewDecoder(recPage1.Body).Decode(&page1Resp)
+	if len(page1Resp.Items) != 2 || page1Resp.Total < 3 || !page1Resp.HasMore {
+		t.Fatalf("expected paginated full-ledger response (2 items, total>=3, has_more=true), got len=%d total=%d has_more=%v",
+			len(page1Resp.Items), page1Resp.Total, page1Resp.HasMore)
+	}
+
+	// Create a monthly budget line for 2026-12 and link tx1 via PATCH /api/transactions/{id} (in-place edit + rule + budget link)
+	_ = doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
+	recLine := doReq(http.MethodPost, "/api/budget/month/lines",
+		`{"month":"2026-12","name":"Sample Groceries Bucket","item_kind":"variable_bucket","expected_amount":600}`)
+	if recLine.Code != http.StatusCreated && recLine.Code != http.StatusOK {
+		t.Fatalf("create monthly budget line failed: %d %s", recLine.Code, recLine.Body.String())
+	}
+	var lineResp map[string]any
+	_ = json.NewDecoder(recLine.Body).Decode(&lineResp)
+	lineObj, _ := lineResp["line"].(map[string]any)
+	lineID := toInt64(lineObj["id"])
+	if lineID == 0 {
+		t.Fatalf("expected budget line id, got %+v", lineResp)
+	}
+
+	patchPayload := `{"merchant_name":"Sample Grocer Co","category_id":` + itoa(groceriesCatID) + `,"budget_line_id":` + itoa(lineID) + `,"create_rule":true,"notes":"Weekly groceries"}`
+	recPatchTx := doReq(http.MethodPatch, "/api/transactions/"+itoa(tx1ID), patchPayload)
+	if recPatchTx.Code != http.StatusOK {
+		t.Fatalf("in-place PATCH transaction failed: %d %s", recPatchTx.Code, recPatchTx.Body.String())
+	}
+	var patchTxResp struct {
+		Transaction map[string]any `json:"transaction"`
+		RuleCreated bool           `json:"rule_created"`
+	}
+	_ = json.NewDecoder(recPatchTx.Body).Decode(&patchTxResp)
+	if toInt64(patchTxResp.Transaction["budget_line_id"]) != lineID || toString(patchTxResp.Transaction["budget_line_name"]) != "Sample Groceries Bucket" {
+		t.Fatalf("expected enriched budget_line_id=%d on PATCH response, got %+v", lineID, patchTxResp.Transaction)
+	}
+	if !patchTxResp.RuleCreated {
+		t.Fatalf("expected rule_created=true when create_rule=true")
+	}
+
+	// Verify Dashboard recent_transactions also carries budget_line_id & budget_line_name
+	recDash := doReq(http.MethodGet, "/api/dashboard/summary?month=2026-12", "")
+	if recDash.Code != http.StatusOK || !strings.Contains(recDash.Body.String(), "Sample Groceries Bucket") {
+		t.Fatalf("expected Dashboard recent_transactions to expose linked budget line, got %d", recDash.Code)
+	}
+
+	// Unlink budget line via PATCH budget_line_id: null
+	recUnlinkTx := doReq(http.MethodPatch, "/api/transactions/"+itoa(tx1ID), `{"budget_line_id":null}`)
+	if recUnlinkTx.Code != http.StatusOK {
+		t.Fatalf("unlink budget_line_id failed: %d %s", recUnlinkTx.Code, recUnlinkTx.Body.String())
+	}
+	var unlinkResp struct {
+		Transaction map[string]any `json:"transaction"`
+	}
+	_ = json.NewDecoder(recUnlinkTx.Body).Decode(&unlinkResp)
+	if unlinkResp.Transaction["budget_line_id"] != nil {
+		t.Fatalf("expected budget_line_id to be nil after unlink, got %+v", unlinkResp.Transaction["budget_line_id"])
+	}
 }
 
 func extractID(m map[string]any) int64 {

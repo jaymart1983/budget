@@ -1211,6 +1211,133 @@ func TestPostgresE2E(t *testing.T) {
 	if unlinkResp.Transaction["budget_line_id"] != nil {
 		t.Fatalf("expected budget_line_id to be nil after unlink, got %+v", unlinkResp.Transaction["budget_line_id"])
 	}
+
+	// 9. Verify PR #14 / Migration 0020 features:
+	//    (a) Progressive budget line: multi-tx linking + manual_paid_amount + per-month estimated_remaining_override & reset-to-auto
+	//    (b) Per-account breakdown grouping (Checking vs Credit Card)
+	//    (c) Smart Estimated Credit Card Payment & Surplus Split (PATCH cc_surplus_split_pct)
+	recCC := doReq(http.MethodPost, "/api/accounts",
+		`{"name":"Sample Rewards Card","code":"CC-PR14","account_type":"credit_card","current_balance":4500,"institution_name":"Sample Bank"}`)
+	if recCC.Code != http.StatusCreated {
+		t.Fatalf("create credit card account failed: %d %s", recCC.Code, recCC.Body.String())
+	}
+	var ccAcctResp map[string]any
+	_ = json.NewDecoder(recCC.Body).Decode(&ccAcctResp)
+	ccID := extractID(ccAcctResp)
+
+	// Create a progressive budget line funded by the Credit Card ($1200 expected)
+	recProg := doReq(http.MethodPost, "/api/budget/month/lines",
+		`{"month":"2026-12","name":"Sample Progressive Groceries","item_kind":"progressive","expected_amount":1200,"funding_account_id":`+itoa(ccID)+`,"manual_paid_amount":100}`)
+	if recProg.Code != http.StatusCreated && recProg.Code != http.StatusOK {
+		t.Fatalf("create progressive budget line failed: %d %s", recProg.Code, recProg.Body.String())
+	}
+	var progResp map[string]any
+	_ = json.NewDecoder(recProg.Body).Decode(&progResp)
+	progObj, _ := progResp["line"].(map[string]any)
+	progLineID := toInt64(progObj["id"])
+	if progLineID == 0 {
+		t.Fatalf("expected progressive line id, got %+v", progResp)
+	}
+
+	// Multi-link 2 transactions to the progressive line ($142.50 + $157.50 = $300 linked + $100 manual = $400 total paid)
+	tx2ID := createTx("2026-12-12", "Sample Grocer Delivery", -157.50)
+	recLinkMulti := doReq(http.MethodPost, "/api/budget/month/lines/"+itoa(progLineID)+"/transactions",
+		`{"transaction_ids":[`+itoa(tx1ID)+`,`+itoa(tx2ID)+`],"replace_existing":true}`)
+	if recLinkMulti.Code != http.StatusOK {
+		t.Fatalf("multi-link progressive transactions failed: %d %s", recLinkMulti.Code, recLinkMulti.Body.String())
+	}
+
+	// Override checking balance to $10000 and set cc_surplus_split_pct = 60 via PATCH /api/budget/month/2026-12
+	recMonthPatch := doReq(http.MethodPatch, "/api/budget/month/2026-12",
+		`{"checking_balance_override":10000,"expected_first_paychecks":2000,"cc_surplus_split_pct":60}`)
+	if recMonthPatch.Code != http.StatusOK {
+		t.Fatalf("PATCH budget month split failed: %d %s", recMonthPatch.Code, recMonthPatch.Body.String())
+	}
+
+	// Fetch month payload & verify progressive metrics, account_breakdown, and credit_card_plan
+	recMonth1 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
+	if recMonth1.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/month failed: %d %s", recMonth1.Code, recMonth1.Body.String())
+	}
+	var m1Payload struct {
+		ProgressiveItems []map[string]any        `json:"progressive_items"`
+		AccountBreakdown []AccountBreakdownGroup `json:"account_breakdown"`
+		CreditCardPlan   SmartCCPlan             `json:"credit_card_plan"`
+	}
+	if err := json.NewDecoder(recMonth1.Body).Decode(&m1Payload); err != nil {
+		t.Fatalf("decode month payload: %v", err)
+	}
+	var foundProg map[string]any
+	for _, p := range m1Payload.ProgressiveItems {
+		if toInt64(p["id"]) == progLineID {
+			foundProg = p
+			break
+		}
+	}
+	if foundProg == nil {
+		t.Fatalf("expected progressive item %d in month payload", progLineID)
+	}
+	if toFloat(foundProg["linked_paid_total"]) != 300 || toFloat(foundProg["manual_paid_amount"]) != 100 || toFloat(foundProg["total_paid"]) != 400 || toFloat(foundProg["remaining"]) != 800 {
+		t.Fatalf("unexpected progressive auto metrics: linked=%.2f manual=%.2f total=%.2f rem=%.2f",
+			toFloat(foundProg["linked_paid_total"]), toFloat(foundProg["manual_paid_amount"]), toFloat(foundProg["total_paid"]), toFloat(foundProg["remaining"]))
+	}
+
+	// Apply per-month estimated_remaining_override = 250 -> remaining=250, effective_budget=650
+	recOverride := doReq(http.MethodPatch, "/api/budget/month/lines/"+itoa(progLineID), `{"estimated_remaining_override":250}`)
+	if recOverride.Code != http.StatusOK {
+		t.Fatalf("PATCH estimated_remaining_override failed: %d %s", recOverride.Code, recOverride.Body.String())
+	}
+	recMonth2 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
+	var m2Payload struct {
+		ProgressiveItems []map[string]any        `json:"progressive_items"`
+		AccountBreakdown []AccountBreakdownGroup `json:"account_breakdown"`
+		CreditCardPlan   SmartCCPlan             `json:"credit_card_plan"`
+	}
+	_ = json.NewDecoder(recMonth2.Body).Decode(&m2Payload)
+	for _, p := range m2Payload.ProgressiveItems {
+		if toInt64(p["id"]) == progLineID {
+			if !toBool(p["has_remaining_override"]) || toFloat(p["remaining"]) != 250 || toFloat(p["effective_budget"]) != 650 {
+				t.Fatalf("expected override remaining=250 effective_budget=650, got rem=%.2f eff=%.2f",
+					toFloat(p["remaining"]), toFloat(p["effective_budget"]))
+			}
+		}
+	}
+
+	// Verify account_breakdown includes Sample Rewards Card with budgeted_total=650
+	foundCCGrp := false
+	for _, grp := range m2Payload.AccountBreakdown {
+		if grp.AccountID == ccID && grp.IsCreditCard {
+			foundCCGrp = true
+			if grp.BudgetedTotal != 650 || grp.PaidTotal != 400 || grp.RemainingTotal != 250 {
+				t.Fatalf("unexpected CC account breakdown totals: %+v", grp)
+			}
+		}
+	}
+	if !foundCCGrp {
+		t.Fatalf("expected credit card group in account_breakdown, got %+v", m2Payload.AccountBreakdown)
+	}
+	if !m2Payload.CreditCardPlan.Visible || m2Payload.CreditCardPlan.CCSurplusSplitPct != 60 || m2Payload.CreditCardPlan.TotalCCBalance < 4500 {
+		t.Fatalf("unexpected credit_card_plan: %+v", m2Payload.CreditCardPlan)
+	}
+
+	// Reset estimated_remaining_override back to null (Reset to Auto) -> remaining=800 again
+	recReset := doReq(http.MethodPatch, "/api/budget/month/lines/"+itoa(progLineID), `{"estimated_remaining_override":null}`)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("reset estimated_remaining_override failed: %d %s", recReset.Code, recReset.Body.String())
+	}
+	recMonth3 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
+	var m3Payload struct {
+		ProgressiveItems []map[string]any `json:"progressive_items"`
+	}
+	_ = json.NewDecoder(recMonth3.Body).Decode(&m3Payload)
+	for _, p := range m3Payload.ProgressiveItems {
+		if toInt64(p["id"]) == progLineID {
+			if toBool(p["has_remaining_override"]) || toFloat(p["remaining"]) != 800 {
+				t.Fatalf("expected reset-to-auto remaining=800, got has_override=%v rem=%.2f",
+					toBool(p["has_remaining_override"]), toFloat(p["remaining"]))
+			}
+		}
+	}
 }
 
 func extractID(m map[string]any) int64 {

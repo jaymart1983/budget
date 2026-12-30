@@ -10,7 +10,7 @@
 	import DocumentIntakeModal from '$lib/components/DocumentIntakeModal.svelte';
 
 	let { children } = $props();
-	let moreOpen = $state(false);
+	let mobileDrawerOpen = $state(false);
 	let signingOut = $state(false);
 
 	interface NavItem {
@@ -67,12 +67,6 @@
 		},
 		{ href: '/settings', label: 'Settings', shortLabel: 'Settings', icon: 'cog' }
 	];
-
-	const primaryMobileOrder = ['/budget', '/ledger', '/income-taxes', '/'];
-	const primaryMobileItems = primaryMobileOrder
-		.map((h) => navItems.find((i) => i.href === h))
-		.filter((i): i is NavItem => Boolean(i));
-	const secondaryMobileItems = navItems.filter((item) => !primaryMobileOrder.includes(item.href));
 
 	let isLoginPage = $derived($page.url.pathname.startsWith('/login'));
 	let currentTitle = $derived.by(() => {
@@ -162,7 +156,7 @@
 
 	async function handleLogout() {
 		signingOut = true;
-		moreOpen = false;
+		mobileDrawerOpen = false;
 		try {
 			await apiFetch('/auth/logout', { method: 'POST', skipAuthRedirect: true });
 		} catch {
@@ -269,6 +263,19 @@
 		<div class="main-wrap">
 			<header class="topbar">
 				<div class="topbar-left">
+					<button
+						type="button"
+						class="mobile-menu-btn"
+						aria-label="Open navigation menu"
+						aria-expanded={mobileDrawerOpen}
+						onclick={() => (mobileDrawerOpen = !mobileDrawerOpen)}
+					>
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<line x1="3" y1="6" x2="21" y2="6" />
+							<line x1="3" y1="12" x2="21" y2="12" />
+							<line x1="3" y1="18" x2="21" y2="18" />
+						</svg>
+					</button>
 					<h1 class="topbar-title">{currentTitle}</h1>
 				</div>
 				<div class="topbar-actions">
@@ -327,80 +334,93 @@
 			</main>
 		</div>
 
-		<nav class="bottom-nav" aria-label="Mobile Navigation">
-			{#each primaryMobileItems as item (item.href)}
-				<a class="bottom-nav-item" class:active={isActiveItem(item)} href={item.href}>
-					{#if item.icon === 'home'}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></svg>
-					{:else if item.icon === 'calendar'}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
-					{:else if item.icon === 'list'}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
-					{:else}
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M9 15h6M9 11h3" /></svg>
-					{/if}
-					<span>{item.shortLabel}</span>
-				</a>
-			{/each}
-			<button
-				type="button"
-				class="bottom-nav-item"
-				class:active={moreOpen || secondaryMobileItems.some((s) => isActiveItem(s))}
-				onclick={() => (moreOpen = !moreOpen)}
-			>
-				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" /><circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /></svg>
-				<span>More</span>
-			</button>
-		</nav>
-
-		{#if moreOpen}
+		{#if mobileDrawerOpen}
 			<div
-				class="mobile-more-sheet"
+				class="mobile-drawer-backdrop"
 				role="dialog"
 				aria-modal="true"
+				aria-label="Navigation Menu"
 				tabindex="-1"
 				onclick={(e) => {
-					if (e.target === e.currentTarget) moreOpen = false;
+					if (e.target === e.currentTarget) mobileDrawerOpen = false;
 				}}
 				onkeydown={(e) => {
-					if (e.key === 'Escape') moreOpen = false;
+					if (e.key === 'Escape') mobileDrawerOpen = false;
 				}}
 			>
-				<div class="mobile-more-panel">
-					<div class="row-between" style="margin-bottom: 6px;">
-						<strong>More Sections</strong>
-						<button type="button" class="btn btn-ghost btn-xs" onclick={() => (moreOpen = false)}>Close</button>
-					</div>
-					{#each secondaryMobileItems as item (item.href)}
-						<a
-							class="nav-link"
-							class:active={isActiveItem(item)}
-							href={item.href}
-							onclick={() => (moreOpen = false)}
+				<aside class="mobile-drawer">
+					<div class="mobile-drawer-header">
+						<div class="brand" style="padding: 0;">
+							<img class="brand-mark" src="/logo.svg" alt="Household Budget" />
+							<div>
+								<div class="brand-title">Household Budget</div>
+								<div class="brand-sub">V2 Zero-Based Finance</div>
+							</div>
+						</div>
+						<button
+							type="button"
+							class="btn btn-ghost btn-xs mobile-drawer-close"
+							aria-label="Close navigation menu"
+							onclick={() => (mobileDrawerOpen = false)}
 						>
-							<span>{item.label}</span>
-						</a>
-					{/each}
-					<div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border);">
-						<span class="muted" style="font-size: 13px;">Theme</span>
-						<div class="row" style="gap: 6px;">
-							{#each THEMES as t (t.id)}
-								<button
-									type="button"
-									class="btn btn-xs"
-									class:btn-primary={appState.theme === t.id}
-									onclick={() => appState.applyTheme(t.id)}
-								>
-									{t.name.split(' ')[0]}
-								</button>
-							{/each}
+							✕
+						</button>
+					</div>
+
+					<nav class="nav-list mobile-drawer-nav" aria-label="Mobile Navigation">
+						{#each navItems as item (item.href)}
+							<a
+								class="nav-link"
+								class:active={isActiveItem(item)}
+								href={item.href}
+								onclick={() => (mobileDrawerOpen = false)}
+							>
+								{#if item.icon === 'home'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></svg>
+								{:else if item.icon === 'calendar'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4" /></svg>
+								{:else if item.icon === 'list'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
+								{:else if item.icon === 'accounts'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20M6 15h4" /></svg>
+								{:else if item.icon === 'tax'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M9 15h6M9 11h3" /></svg>
+								{:else if item.icon === 'bank'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
+								{:else if item.icon === 'trend'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8" /><path d="M14 7h7v7" /></svg>
+								{:else}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+								{/if}
+								<span>{item.label}</span>
+							</a>
+						{/each}
+					</nav>
+
+					<div class="mobile-drawer-footer">
+						<div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border);">
+							<span class="muted" style="font-size: 13px;">Theme</span>
+							<div class="row" style="gap: 6px;">
+								{#each THEMES as t (t.id)}
+									<button
+										type="button"
+										class="btn btn-xs"
+										class:btn-primary={appState.theme === t.id}
+										onclick={() => appState.applyTheme(t.id)}
+									>
+										{t.name.split(' ')[0]}
+									</button>
+								{/each}
+							</div>
+						</div>
+						<div class="row-between" style="padding-top: 10px; border-top: 1px solid var(--border);">
+							<div class="muted" style="font-size: 12px; overflow: hidden; text-overflow: ellipsis;">
+								{appState.user.email}
+							</div>
+							<button type="button" class="btn btn-danger btn-sm" onclick={handleLogout}>Sign Out</button>
 						</div>
 					</div>
-					<div class="row-between" style="padding-top: 10px; border-top: 1px solid var(--border);">
-						<div class="muted" style="font-size: 12.5px;">{appState.user.email}</div>
-						<button type="button" class="btn btn-danger btn-sm" onclick={handleLogout}>Sign Out</button>
-					</div>
-				</div>
+				</aside>
 			</div>
 		{/if}
 	</div>

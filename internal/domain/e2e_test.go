@@ -1392,8 +1392,15 @@ func TestPostgresE2E(t *testing.T) {
 	// Rename & update target via PATCH /api/categories/{id}
 	recPatchCat := doReq(http.MethodPatch, "/api/categories/"+itoa(catID),
 		`{"name":"Sample Pets & Vet","group_name":"Household","kind":"expense","monthly_target":175,"color":"#22c55e"}`)
-	if recPatchCat.Code != http.StatusOK || !strings.Contains(recPatchCat.Body.String(), `"Sample Pets & Vet"`) {
+	if recPatchCat.Code != http.StatusOK {
 		t.Fatalf("PATCH /api/categories failed: %d %s", recPatchCat.Code, recPatchCat.Body.String())
+	}
+	var patchCatResp struct {
+		Category map[string]any `json:"category"`
+	}
+	_ = json.NewDecoder(recPatchCat.Body).Decode(&patchCatResp)
+	if toString(patchCatResp.Category["name"]) != "Sample Pets & Vet" || toFloat(patchCatResp.Category["monthly_target"]) != 175 {
+		t.Fatalf("unexpected PATCH /api/categories payload: %+v", patchCatResp.Category)
 	}
 
 	// Archive via DELETE /api/categories/{id} (default soft-archive preserves history)
@@ -1404,12 +1411,29 @@ func TestPostgresE2E(t *testing.T) {
 
 	// Active-only GET hides archived category; include_inactive=1 includes it
 	recActiveCats := doReq(http.MethodGet, "/api/categories", "")
-	if strings.Contains(recActiveCats.Body.String(), `"Sample Pets & Vet"`) {
-		t.Fatalf("expected archived category to be excluded from default GET /api/categories")
+	var activeCatsResp struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.NewDecoder(recActiveCats.Body).Decode(&activeCatsResp)
+	for _, c := range activeCatsResp.Items {
+		if toInt64(c["id"]) == catID {
+			t.Fatalf("expected archived category %d to be excluded from default GET /api/categories", catID)
+		}
 	}
 	recAllCats := doReq(http.MethodGet, "/api/categories?include_inactive=1", "")
-	if !strings.Contains(recAllCats.Body.String(), `"Sample Pets & Vet"`) {
-		t.Fatalf("expected archived category to appear in GET /api/categories?include_inactive=1")
+	var allCatsResp struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.NewDecoder(recAllCats.Body).Decode(&allCatsResp)
+	foundArchived := false
+	for _, c := range allCatsResp.Items {
+		if toInt64(c["id"]) == catID && !toBool(c["is_active"]) {
+			foundArchived = true
+			break
+		}
+	}
+	if !foundArchived {
+		t.Fatalf("expected archived category %d to appear in GET /api/categories?include_inactive=1", catID)
 	}
 
 	// Case-insensitive POST on archived category reactivates it cleanly

@@ -51,7 +51,11 @@ export { default as AppShell, type NavItem } from './components/AppShell.svelte'
 export { default as ProfileMenu, type ProfileMenuItem } from './components/ProfileMenu.svelte';
 export { default as AvatarCropModal } from './components/AvatarCropModal.svelte';
 export { default as AccountSecurityPanel } from './components/AccountSecurityPanel.svelte';
-export { default as ProfileSettingsPanel } from './components/ProfileSettingsPanel.svelte';
+export {
+	default as ProfileSettingsPanel,
+	type ProfileSettingsTab,
+	type ProfileSettingsTabIcon
+} from './components/ProfileSettingsPanel.svelte';
 export { default as PwaInstallBanner } from './components/PwaInstallBanner.svelte';
 export { default as Dialog } from './components/Dialog.svelte';
 export { default as ThemePicker } from './components/ThemePicker.svelte';

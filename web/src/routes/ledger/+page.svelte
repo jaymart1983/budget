@@ -17,6 +17,7 @@
 	} from '$lib/api';
 	import { appState, type IntakeHint } from '$lib/state.svelte';
 	import TransactionEditModal from '$lib/components/TransactionEditModal.svelte';
+	import CategoryQuickAdd from '$lib/components/CategoryQuickAdd.svelte';
 
 	interface IntakeDocument {
 		id: number;
@@ -68,6 +69,13 @@
 	let reimbursementSummary = $state<ReimbursementSummary | null>(null);
 	let accounts = $state<Account[]>([]);
 	let categories = $state<Category[]>([]);
+
+	function handleCategoryCreated(cat: Category) {
+		const next = categories.filter((c) => c.id !== cat.id);
+		next.push(cat);
+		next.sort((a, b) => a.name.localeCompare(b.name));
+		categories = next;
+	}
 	let rules = $state<CategorizationRule[]>([]);
 	let loadingTx = $state(true);
 	let txError = $state('');
@@ -1716,7 +1724,17 @@
 						</select>
 					</div>
 					<div class="field">
-						<label for="r-cat">Assign Category</label>
+						<div class="row-between" style="gap: 6px;">
+							<label for="r-cat">Assign Category</label>
+							<CategoryQuickAdd
+								{categories}
+								compact={true}
+								onCreated={(cat) => {
+									handleCategoryCreated(cat);
+									ruleCategoryId = String(cat.id);
+								}}
+							/>
+						</div>
 						<select id="r-cat" required bind:value={ruleCategoryId}>
 							{#each categories as cat (cat.id)}
 								<option value={String(cat.id)}>{cat.name}</option>
@@ -2117,4 +2135,5 @@
 	{categories}
 	onClose={() => (editingTx = null)}
 	onSaved={handleTxModalSaved}
+	onCategoryCreated={handleCategoryCreated}
 />

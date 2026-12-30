@@ -1427,4 +1427,9 @@
 	categories={drillCategories}
 	onClose={() => (editingTx = null)}
 	onSaved={handleTxSaved}
+	onCategoryCreated={(cat) => {
+		if (!drillCategories.some((c) => c.id === cat.id)) {
+			drillCategories = [...drillCategories, cat].sort((a, b) => a.name.localeCompare(b.name));
+		}
+	}}
 />

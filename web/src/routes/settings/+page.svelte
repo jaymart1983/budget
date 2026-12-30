@@ -16,6 +16,7 @@
 		type SyncRun
 	} from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
+	import CategoryManager from '$lib/components/CategoryManager.svelte';
 
 	// -------------------------------------------------------------------------
 	// Types
@@ -83,7 +84,7 @@
 	// -------------------------------------------------------------------------
 	// Tab & Core State
 	// -------------------------------------------------------------------------
-	let activeTab = $state<'profile' | 'connections' | 'ai' | 'household'>('connections');
+	let activeTab = $state<'profile' | 'connections' | 'ai' | 'categories' | 'household'>('connections');
 	let loading = $state(true);
 
 	// SimpleFIN & Integrations
@@ -637,9 +638,12 @@
 			tabParam === 'profile' ||
 			tabParam === 'connections' ||
 			tabParam === 'ai' ||
+			tabParam === 'categories' ||
 			tabParam === 'household'
 		) {
 			activeTab = tabParam;
+		} else if (hash === '#categories') {
+			activeTab = 'categories';
 		} else if (hash === '#profile' || hash === '#account' || hash === '#notifications') {
 			activeTab = 'profile';
 		}
@@ -700,6 +704,16 @@
 		onclick={() => (activeTab = 'ai')}
 	>
 		AI &amp; MCP
+	</button>
+	<button
+		type="button"
+		role="tab"
+		aria-selected={activeTab === 'categories'}
+		class="tab-btn"
+		class:active={activeTab === 'categories'}
+		onclick={() => (activeTab = 'categories')}
+	>
+		Categories
 	</button>
 	<button
 		type="button"
@@ -1353,6 +1367,11 @@
 			</div>
 		{/if}
 	</section>
+{:else if activeTab === 'categories'}
+	<!-- ===================================================================== -->
+	<!-- TAB 3B: MANAGE CATEGORIES                                             -->
+	<!-- ===================================================================== -->
+	<CategoryManager />
 {:else}
 	<!-- ===================================================================== -->
 	<!-- TAB 3: HOUSEHOLD & APPEARANCE                                         -->

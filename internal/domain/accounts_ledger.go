@@ -35,6 +35,19 @@ var alValidTxSources = map[string]bool{
 	"receipt":   true,
 }
 
+var alValidCategoryKinds = map[string]bool{
+	"income":        true,
+	"expense":       true,
+	"transfer":      true,
+	"savings":       true,
+	"debt":          true,
+	"reimbursement": true,
+}
+
+func isProtectedSystemCategory(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "Uncategorized")
+}
+
 var (
 	alStmtTrnRE         = regexp.MustCompile(`(?is)<STMTTRN>(.*?)</STMTTRN>`)
 	alDecimalRE         = regexp.MustCompile(`^[+-]?\d+(?:\.\d+)?$`)
@@ -769,9 +782,12 @@ func (d *Domain) handleRestoreAccount(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (d *Domain) handleListCategories(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryRowsMaps(r.Context(), d.db, `
-		SELECT * FROM fin.categories WHERE is_active = TRUE ORDER BY sort_order, name
-	`)
+	includeInactive := queryBool(r, "include_inactive") || queryBool(r, "include_archived")
+	query := `SELECT * FROM fin.categories WHERE is_active = TRUE ORDER BY sort_order, name`
+	if includeInactive {
+		query = `SELECT * FROM fin.categories ORDER BY is_active DESC, sort_order, name`
+	}
+	rows, err := queryRowsMaps(r.Context(), d.db, query)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -780,6 +796,7 @@ func (d *Domain) handleListCategories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Domain) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	raw, err := alDecodeRawMap(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -796,13 +813,21 @@ func (d *Domain) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
 	if groupName == "" {
 		groupName = "Living"
 	}
+	if len(groupName) > 80 {
+		writeErr(w, http.StatusBadRequest, "group_name must be 80 characters or fewer")
+		return
+	}
 	kind, _, _ := alParseFlexString(raw["kind"])
-	kind = strings.TrimSpace(kind)
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind == "" {
 		kind = "expense"
 	}
+	if !alValidCategoryKinds[kind] {
+		writeErr(w, http.StatusBadRequest, "Invalid category kind (must be income, expense, transfer, savings, debt, or reimbursement)")
+		return
+	}
 	monthlyTarget, _, err := alParseFlexFloat(raw["monthly_target"])
-	if err != nil {
+	if err != nil || monthlyTarget < 0 {
 		writeErr(w, http.StatusBadRequest, "Invalid monthly_target")
 		return
 	}
@@ -812,8 +837,44 @@ func (d *Domain) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
 	if color == "" {
 		color = "#38bdf8"
 	}
+	if len(color) > 32 {
+		writeErr(w, http.StatusBadRequest, "Invalid color")
+		return
+	}
 
-	cat, err := queryRowMap(r.Context(), d.db, `
+	// Check case-insensitive duplicate: reactivate if archived, reject with 409 if active.
+	existing, err := queryRowMap(ctx, d.db, `
+		SELECT * FROM fin.categories WHERE LOWER(name) = LOWER($1) LIMIT 1
+	`, name)
+	if err == nil && existing != nil {
+		if toBool(existing["is_active"]) {
+			writeErr(w, http.StatusConflict, "Category name already exists")
+			return
+		}
+		reactivated, uErr := queryRowMap(ctx, d.db, `
+			UPDATE fin.categories
+			SET name = $1,
+			    group_name = $2,
+			    kind = $3,
+			    monthly_target = $4,
+			    rollover_enabled = $5,
+			    color = $6,
+			    is_active = TRUE
+			WHERE id = $7
+			RETURNING *
+		`, name, groupName, kind, round2(monthlyTarget), rolloverEnabled, color, toInt64(existing["id"]))
+		if uErr != nil {
+			writeErr(w, http.StatusInternalServerError, uErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"category": reactivated, "reactivated": true})
+		return
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	cat, err := queryRowMap(ctx, d.db, `
 		INSERT INTO fin.categories (name, group_name, kind, monthly_target, rollover_enabled, color)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING *
@@ -826,20 +887,33 @@ func (d *Domain) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"category": cat})
+	writeJSON(w, http.StatusCreated, map[string]any{"category": cat, "reactivated": false})
 }
 
 func (d *Domain) handleUpdateCategory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	catID, err := pathInt64(r, "id")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid category id")
 		return
 	}
+	existing, err := queryRowMap(ctx, d.db, "SELECT * FROM fin.categories WHERE id = $1", catID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "Category not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	raw, err := alDecodeRawMap(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
+
+	existingProtected := isProtectedSystemCategory(toString(existing["name"]))
 
 	sets := make([]string, 0, len(raw))
 	args := make([]any, 0, len(raw)+1)
@@ -849,15 +923,41 @@ func (d *Domain) handleUpdateCategory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if v, ok, err := alParseFlexString(raw["name"]); err == nil && ok {
-		addSet("name", strings.TrimSpace(v))
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || len(trimmed) > 100 {
+			writeErr(w, http.StatusBadRequest, "name must be between 1 and 100 characters")
+			return
+		}
+		if existingProtected && !strings.EqualFold(trimmed, toString(existing["name"])) {
+			writeErr(w, http.StatusBadRequest, "System category 'Uncategorized' cannot be renamed")
+			return
+		}
+		var dupID int64
+		if dErr := d.db.QueryRow(ctx, `
+			SELECT id FROM fin.categories WHERE LOWER(name) = LOWER($1) AND id <> $2 LIMIT 1
+		`, trimmed, catID).Scan(&dupID); dErr == nil && dupID > 0 {
+			writeErr(w, http.StatusConflict, "Category name already exists")
+			return
+		}
+		addSet("name", trimmed)
 	}
 	if v, ok, err := alParseFlexString(raw["group_name"]); err == nil && ok {
-		addSet("group_name", strings.TrimSpace(v))
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || len(trimmed) > 80 {
+			writeErr(w, http.StatusBadRequest, "group_name must be between 1 and 80 characters")
+			return
+		}
+		addSet("group_name", trimmed)
 	}
 	if v, ok, err := alParseFlexString(raw["kind"]); err == nil && ok {
-		addSet("kind", strings.TrimSpace(v))
+		k := strings.ToLower(strings.TrimSpace(v))
+		if !alValidCategoryKinds[k] {
+			writeErr(w, http.StatusBadRequest, "Invalid category kind")
+			return
+		}
+		addSet("kind", k)
 	}
-	if v, ok, err := alParseFlexFloat(raw["monthly_target"]); err != nil {
+	if v, ok, err := alParseFlexFloat(raw["monthly_target"]); err != nil || (ok && v < 0) {
 		writeErr(w, http.StatusBadRequest, "Invalid monthly_target")
 		return
 	} else if ok {
@@ -873,12 +973,21 @@ func (d *Domain) handleUpdateCategory(w http.ResponseWriter, r *http.Request) {
 		addSet("rollover_balance", round2(v))
 	}
 	if v, ok, err := alParseFlexString(raw["color"]); err == nil && ok {
-		addSet("color", strings.TrimSpace(v))
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || len(trimmed) > 32 {
+			writeErr(w, http.StatusBadRequest, "Invalid color")
+			return
+		}
+		addSet("color", trimmed)
 	}
 	if v, ok, err := alParseFlexInt64(raw["sort_order"]); err == nil && ok {
 		addSet("sort_order", v)
 	}
 	if v, ok, err := alParseFlexBool(raw["is_active"]); err == nil && ok {
+		if existingProtected && !v {
+			writeErr(w, http.StatusBadRequest, "System category 'Uncategorized' cannot be archived")
+			return
+		}
 		addSet("is_active", v)
 	}
 
@@ -888,7 +997,7 @@ func (d *Domain) handleUpdateCategory(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, catID)
 	query := fmt.Sprintf("UPDATE fin.categories SET %s WHERE id = $%d RETURNING *", strings.Join(sets, ", "), len(args))
-	cat, err := queryRowMap(r.Context(), d.db, query, args...)
+	cat, err := queryRowMap(ctx, d.db, query, args...)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "Category not found")
@@ -905,22 +1014,45 @@ func (d *Domain) handleUpdateCategory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Domain) handleDeleteCategory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	catID, err := pathInt64(r, "id")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid category id")
 		return
 	}
-	var id int64
-	err = d.db.QueryRow(r.Context(), "DELETE FROM fin.categories WHERE id = $1 RETURNING id", catID).Scan(&id)
+	existing, err := queryRowMap(ctx, d.db, "SELECT * FROM fin.categories WHERE id = $1", catID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "Category not found")
+		return
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "Category not found")
-			return
-		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if isProtectedSystemCategory(toString(existing["name"])) {
+		writeErr(w, http.StatusBadRequest, "System category 'Uncategorized' cannot be archived or deleted")
+		return
+	}
+
+	hardDelete := queryBool(r, "hard") || queryBool(r, "permanent")
+	if hardDelete {
+		var id int64
+		if err := d.db.QueryRow(ctx, "DELETE FROM fin.categories WHERE id = $1 RETURNING id", catID).Scan(&id); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "archived": false, "deleted": true})
+		return
+	}
+
+	archived, err := queryRowMap(ctx, d.db, `
+		UPDATE fin.categories SET is_active = FALSE WHERE id = $1 RETURNING *
+	`, catID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "archived": true, "deleted": false, "category": archived})
 }
 
 // ---------------------------------------------------------------------------

@@ -1466,7 +1466,7 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			"progressive_items":      []map[string]any{},
 			"sinking_funds":          []map[string]any{},
 			"account_breakdown":      []AccountBreakdownGroup{},
-			"credit_card_plan":       ComputeSmartCCPaymentAndSurplus(0, 0, projectedSurplusPreview, 50),
+			"credit_card_plan":       ComputeSmartCCPaymentAndSurplus(0, 0, projectedSurplusPreview, 100),
 			"discretionary_spending": map[string]any{"total": 0.0, "count": 0, "transactions": []map[string]any{}},
 			"latest_ai_review":       latestAIReview,
 		}, nil
@@ -1968,12 +1968,12 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		checkingBalance - remainingThisMonth + expectedFirstPaychecks - nextMonthBudgetTotal,
 	)
 
-	ccSplitPct := 50.0
+	ccSplitPct := 100.0
 	if mb["cc_surplus_split_pct"] != nil {
 		ccSplitPct = toFloat(mb["cc_surplus_split_pct"])
 	}
 	ccPlan := ComputeSmartCCPaymentAndSurplus(totalCCBalance, ccBudgetTotal, rawSurplus, ccSplitPct)
-	projectedSurplus := ccPlan.NetSurplus
+	projectedSurplus := rawSurplus
 
 	// Persist cached projected_surplus if changed
 	needsUpdate := mb["projected_surplus"] == nil || round2(toFloat(mb["projected_surplus"])) != projectedSurplus

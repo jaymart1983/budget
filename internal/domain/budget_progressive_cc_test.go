@@ -90,41 +90,47 @@ func TestBuildAccountBreakdown(t *testing.T) {
 
 func TestComputeSmartCCPaymentAndSurplus(t *testing.T) {
 	// Case 1: total_cc_balance == 0 -> hidden, full surplus flows to Snowball
-	c1 := ComputeSmartCCPaymentAndSurplus(0, 500, 1400, 50)
+	c1 := ComputeSmartCCPaymentAndSurplus(0, 500, 1400, 100)
 	if c1.Visible || !progAlmostEqual(c1.EstCCPayment, 0) || !progAlmostEqual(c1.NetSurplus, 1400) || !progAlmostEqual(c1.SnowballSurplus, 1400) {
 		t.Fatalf("Case 1 (ccBal=0) failed: %+v", c1)
 	}
 
 	// Case 2: max_cc_capacity (raw_surplus 1500 + cc_budget 1200 = 2700) >= total_cc_balance (2000)
 	// -> pay CC in full ($2000), surplus_to_cc = 2000 - 1200 = 800, net_surplus = 1500 - 800 = 700
-	c2 := ComputeSmartCCPaymentAndSurplus(2000, 1200, 1500, 50)
+	c2 := ComputeSmartCCPaymentAndSurplus(2000, 1200, 1500, 100)
 	if !c2.Visible || !c2.CanPayInFull || !progAlmostEqual(c2.EstCCPayment, 2000) || !progAlmostEqual(c2.SurplusToCC, 800) || !progAlmostEqual(c2.NetSurplus, 700) || !progAlmostEqual(c2.SnowballSurplus, 700) {
 		t.Fatalf("Case 2 (full payoff) failed: %+v", c2)
 	}
 
 	// Case 2b: cc_budget (1200) alone already covers total_cc_balance (900)
 	// -> est_cc_payment = 900, surplus_to_cc = 0, full raw_surplus (1500) remains for Snowball
-	c2b := ComputeSmartCCPaymentAndSurplus(900, 1200, 1500, 50)
+	c2b := ComputeSmartCCPaymentAndSurplus(900, 1200, 1500, 100)
 	if !c2b.Visible || !c2b.CanPayInFull || !progAlmostEqual(c2b.EstCCPayment, 900) || !progAlmostEqual(c2b.SurplusToCC, 0) || !progAlmostEqual(c2b.NetSurplus, 1500) {
 		t.Fatalf("Case 2b (budget covers CC) failed: %+v", c2b)
 	}
 
-	// Case 3: max_cc_capacity (raw_surplus 1000 + cc_budget 1200 = 2200) < total_cc_balance (4500)
-	// Default 50/50 split -> surplus_to_cc = 500, est_cc_payment = 1700, net_surplus = 500
+	// Case 3a: Default 100% split when capacity (raw_surplus 1000 + cc_budget 1200 = 2200) < total_cc_balance (4500)
+	// -> 100% of raw_surplus ($1000) + $1200 CC budget = $2200 EstCCPayment, $0 left for Snowball
+	c3Default := ComputeSmartCCPaymentAndSurplus(4500, 1200, 1000, 100)
+	if !c3Default.Visible || c3Default.CanPayInFull || !progAlmostEqual(c3Default.SurplusToCC, 1000) || !progAlmostEqual(c3Default.EstCCPayment, 2200) || !progAlmostEqual(c3Default.NetSurplus, 0) || !progAlmostEqual(c3Default.SnowballSurplus, 0) {
+		t.Fatalf("Case 3a (default 100%% split) failed: %+v", c3Default)
+	}
+
+	// Case 3b: Optional 50/50 split -> surplus_to_cc = 500, est_cc_payment = 1700, net_surplus = 500
 	c3 := ComputeSmartCCPaymentAndSurplus(4500, 1200, 1000, 50)
 	if !c3.Visible || c3.CanPayInFull || !progAlmostEqual(c3.SurplusToCC, 500) || !progAlmostEqual(c3.EstCCPayment, 1700) || !progAlmostEqual(c3.NetSurplus, 500) || !progAlmostEqual(c3.SnowballSurplus, 500) {
-		t.Fatalf("Case 3 (50/50 split) failed: %+v", c3)
+		t.Fatalf("Case 3b (50/50 split) failed: %+v", c3)
 	}
 
-	// Case 3b: Custom 75/25 split -> surplus_to_cc = 750, est_cc_payment = 1950, net_surplus = 250
+	// Case 3c: Custom 75/25 split -> surplus_to_cc = 750, est_cc_payment = 1950, net_surplus = 250
 	c3b := ComputeSmartCCPaymentAndSurplus(4500, 1200, 1000, 75)
 	if !progAlmostEqual(c3b.SurplusToCC, 750) || !progAlmostEqual(c3b.EstCCPayment, 1950) || !progAlmostEqual(c3b.NetSurplus, 250) || !progAlmostEqual(c3b.SnowballSurplus, 250) {
-		t.Fatalf("Case 3b (75/25 split) failed: %+v", c3b)
+		t.Fatalf("Case 3c (75/25 split) failed: %+v", c3b)
 	}
 
-	// Case 3c: Negative raw surplus -> surplus_to_cc = 0, est_cc_payment = min(ccBal, ccBudget), snowball_surplus = 0
-	c3c := ComputeSmartCCPaymentAndSurplus(4500, 1200, -300, 50)
+	// Case 3d: Negative raw surplus -> surplus_to_cc = 0, est_cc_payment = min(ccBal, ccBudget), snowball_surplus = 0
+	c3c := ComputeSmartCCPaymentAndSurplus(4500, 1200, -300, 100)
 	if !c3c.Visible || c3c.CanPayInFull || !progAlmostEqual(c3c.SurplusToCC, 0) || !progAlmostEqual(c3c.EstCCPayment, 1200) || !progAlmostEqual(c3c.NetSurplus, -300) || !progAlmostEqual(c3c.SnowballSurplus, 0) {
-		t.Fatalf("Case 3c (negative raw surplus) failed: %+v", c3c)
+		t.Fatalf("Case 3d (negative raw surplus) failed: %+v", c3c)
 	}
 }

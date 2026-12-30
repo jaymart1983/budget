@@ -1247,7 +1247,28 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("multi-link progressive transactions failed: %d %s", recLinkMulti.Code, recLinkMulti.Body.String())
 	}
 
-	// Override checking balance to $10000 and set cc_surplus_split_pct = 60 via PATCH /api/budget/month/2026-12
+	// Verify default cc_surplus_split_pct = 100 (migration 0021) and headline projected_surplus == raw_projected_surplus
+	recMonthDefault := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
+	if recMonthDefault.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/month (default 100%% split) failed: %d %s", recMonthDefault.Code, recMonthDefault.Body.String())
+	}
+	var mDefaultPayload struct {
+		RawProjectedSurplus float64     `json:"raw_projected_surplus"`
+		ProjectedSurplus    float64     `json:"projected_surplus"`
+		CreditCardPlan      SmartCCPlan `json:"credit_card_plan"`
+	}
+	if err := json.NewDecoder(recMonthDefault.Body).Decode(&mDefaultPayload); err != nil {
+		t.Fatalf("decode default month payload: %v", err)
+	}
+	if mDefaultPayload.CreditCardPlan.CCSurplusSplitPct != 100 {
+		t.Fatalf("expected default cc_surplus_split_pct=100 from migration 0021, got %.2f", mDefaultPayload.CreditCardPlan.CCSurplusSplitPct)
+	}
+	if mDefaultPayload.ProjectedSurplus != mDefaultPayload.RawProjectedSurplus {
+		t.Fatalf("expected headline projected_surplus (%.2f) to equal raw_projected_surplus (%.2f)",
+			mDefaultPayload.ProjectedSurplus, mDefaultPayload.RawProjectedSurplus)
+	}
+
+	// Override checking balance to $10000 and set optional cc_surplus_split_pct = 60 via PATCH /api/budget/month/2026-12
 	recMonthPatch := doReq(http.MethodPatch, "/api/budget/month/2026-12",
 		`{"checking_balance_override":10000,"expected_first_paychecks":2000,"cc_surplus_split_pct":60}`)
 	if recMonthPatch.Code != http.StatusOK {

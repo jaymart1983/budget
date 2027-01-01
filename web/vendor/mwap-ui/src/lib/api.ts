@@ -86,7 +86,7 @@ export interface SSOApp {
 	origin: string;
 }
 
-export const PLATFORM_VERSION = 'v0.12.0';
+export const PLATFORM_VERSION = 'v0.13.0';
 
 export interface PasskeyCredential {
 	id: string;
@@ -123,6 +123,7 @@ export interface AuthConfigResponse {
 	turnstile_site_key: string;
 	sso_enabled: boolean;
 	public_signup_enabled?: boolean;
+	google_enabled?: boolean;
 	password_auth_enabled?: boolean;
 	passkey_enabled?: boolean;
 	email_otp_enabled?: boolean;
@@ -143,6 +144,7 @@ export interface MeResponse {
 	turnstile_site_key?: string;
 	sso_enabled?: boolean;
 	public_signup_enabled?: boolean;
+	google_enabled?: boolean;
 	password_auth_enabled?: boolean;
 	passkey_enabled?: boolean;
 	email_otp_enabled?: boolean;

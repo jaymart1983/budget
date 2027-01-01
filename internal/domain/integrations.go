@@ -179,6 +179,21 @@ func (d *Domain) RegisterJobs() {
 		},
 	})
 
+	plaidIntervalHours := 6
+	if d.db != nil {
+		if cfg := d.loadPlaidConfig(context.Background()); cfg.SyncIntervalHours > 0 {
+			plaidIntervalHours = cfg.SyncIntervalHours
+		}
+	}
+	d.jobs.Register(jobs.Job{
+		Name:     "plaid-sync",
+		Interval: time.Duration(plaidIntervalHours) * time.Hour,
+		Run: func(ctx context.Context) error {
+			_, err := d.syncAllPlaidItems(ctx)
+			return err
+		},
+	})
+
 	d.jobs.Register(jobs.Job{
 		Name:     "reconciler",
 		Interval: 60 * time.Minute,
@@ -4159,6 +4174,7 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		ORDER BY sort_order ASC, id ASC
 	`)
 
+	uid := currentAuthUserID(ctx)
 	spendingByCat, _ := queryRowsMaps(ctx, d.db, `
 		SELECT COALESCE(c.name, 'Uncategorized') AS category,
 		       COALESCE(c.group_name, 'Other') AS group_name,
@@ -4168,13 +4184,14 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3")+`
 		  AND t.is_transfer = FALSE
 		  AND t.amount < 0
 		  AND t.posted_date >= $1 AND t.posted_date < $2
 		GROUP BY 1, 2
 		ORDER BY total_spent DESC
 		LIMIT 25
-	`, mStart, mEnd)
+	`, mStart, mEnd, uid)
 
 	var totalIncome float64
 	if incRow, err := queryRowMap(ctx, d.db, `
@@ -4182,10 +4199,11 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3")+`
 		  AND t.is_transfer = FALSE
 		  AND t.amount > 0
 		  AND t.posted_date >= $1 AND t.posted_date < $2
-	`, mStart, mEnd); err == nil {
+	`, mStart, mEnd, uid); err == nil {
 		totalIncome = round2(toFloat(incRow["total_income"]))
 	}
 

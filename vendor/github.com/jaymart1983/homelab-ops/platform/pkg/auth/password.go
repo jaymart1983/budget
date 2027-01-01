@@ -139,7 +139,7 @@ func pickTurnstileToken(a, b, c string) string {
 
 func (s *Service) requirePasswordAuthAndIPRate(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.cfg.PasswordAuthEnabled {
+	if !s.PasswordAuthEnabled() {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "password_auth_disabled"})
 		return false
 	}
@@ -222,7 +222,7 @@ func (s *Service) HandlePasswordRegister(w http.ResponseWriter, r *http.Request)
 	const genericMsg = "If eligible, a verification email has been sent."
 
 	// Anti-enumeration: when public signup is disabled, do not disclose allowlist membership.
-	if !s.cfg.AllowPublicSignup && !s.cfg.IsAllowedEmail(email) {
+	if !s.PublicSignupEnabled() && !s.IsEmailAllowed(email) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": genericMsg})
 		return
 	}
@@ -350,7 +350,7 @@ func (s *Service) HandlePasswordVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.cfg.AllowPublicSignup && !s.cfg.IsAllowedEmail(tok.Email) {
+	if !s.PublicSignupEnabled() && !s.IsEmailAllowed(tok.Email) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied"})
 		return
 	}

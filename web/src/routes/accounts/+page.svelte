@@ -10,6 +10,7 @@
 		type Account
 	} from '$lib/api';
 	import AccountAiModal from '$lib/components/AccountAiModal.svelte';
+	import PlaidConnectPanel from '$lib/components/PlaidConnectPanel.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	interface PhysicalAssetOption {
@@ -422,6 +423,28 @@
 		}
 	}
 
+	async function updateAccountVisibility(acc: Account, vis: string) {
+		busyId = acc.id;
+		try {
+			await apiFetch(`/api/accounts/${acc.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ visibility: vis })
+			});
+			const label =
+				vis === 'private' ? 'Private' : vis === 'balance_only' ? 'Balance Only' : 'Full Visibility';
+			appState.notify(`Set "${acc.name}" visibility to ${label}`);
+			appState.bumpDataVersion();
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : 'Failed to update account visibility',
+				'err'
+			);
+		} finally {
+			busyId = null;
+		}
+	}
+
 	function openAiForAccount(acc: Account | null) {
 		aiTargetAccount = acc;
 		aiModalOpen = true;
@@ -521,6 +544,9 @@
 		</div>
 	</section>
 
+	<!-- Plaid Direct Bank Sync (Sandbox-First, Production-Ready) -->
+	<PlaidConnectPanel existingAccounts={accounts} onChanged={loadAccounts} />
+
 	{#if loading && financialAccounts.length === 0}
 		<div class="card"><p class="muted" style="margin: 0;">Loading financial accounts…</p></div>
 	{:else}
@@ -553,9 +579,25 @@
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
+										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
+											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
 										</span>
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full Visibility</option>
+												<option value="balance_only">Balance Only</option>
+												<option value="private">Private</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance Only</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'} · {acc.account_type}
@@ -570,8 +612,16 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num pos" style="font-size: 18px;">{fmtMoney(acc.current_balance)}</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -628,9 +678,25 @@
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
+										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
+											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
 										</span>
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full Visibility</option>
+												<option value="balance_only">Balance Only</option>
+												<option value="private">Private</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance Only</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'}
@@ -646,10 +712,18 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num neg" style="font-size: 18px;">
 										{fmtMoney(Math.abs(acc.current_balance))}
 									</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail Credit {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -710,9 +784,25 @@
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
+										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
+											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
 										</span>
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full Visibility</option>
+												<option value="balance_only">Balance Only</option>
+												<option value="private">Private</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance Only</span>
+										{/if}
 										{#if acc.debt_profile?.loan_type && acc.debt_profile.loan_type !== 'other'}
 											<span class="badge">{acc.debt_profile.loan_type}</span>
 										{/if}
@@ -930,9 +1020,25 @@
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
+										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
+											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
 										</span>
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full Visibility</option>
+												<option value="balance_only">Balance Only</option>
+												<option value="private">Private</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance Only</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'} · {acc.account_type}
@@ -947,8 +1053,16 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num pos" style="font-size: 18px;">{fmtMoney(acc.current_balance)}</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -1341,5 +1455,12 @@
 		border-radius: 10px;
 		border: 1px solid var(--border);
 		background: var(--surface-raised, transparent);
+	}
+	.vis-select {
+		font-size: 11.5px;
+		padding: 2px 6px;
+		height: auto;
+		width: auto;
+		max-width: 132px;
 	}
 </style>

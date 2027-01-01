@@ -107,6 +107,7 @@ func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
 	d.registerWealthAndRetirementRoutes(mux)
 	d.registerIncomeAndTaxRoutes(mux)
 	d.registerIntegrationAndSettingsRoutes(mux)
+	d.registerPlaidRoutes(mux)
 }
 
 // authWrap wraps an authenticated handler with RequireAuth.
@@ -542,10 +543,27 @@ func toInt64(v any) int64 {
 		return x
 	case int32:
 		return int64(x)
+	case int16:
+		return int64(x)
+	case int8:
+		return int64(x)
 	case int:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint:
 		return int64(x)
 	case float64:
 		return int64(x)
+	case float32:
+		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		return n

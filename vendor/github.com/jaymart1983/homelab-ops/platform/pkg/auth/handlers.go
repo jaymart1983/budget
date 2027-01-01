@@ -39,6 +39,12 @@ type Service struct {
 	smsSender            SMSSender
 	webauthn             *webauthn.WebAuthn
 	bootstrapMu          sync.Mutex
+	policyMu             sync.RWMutex
+	livePolicy           *AuthPolicy
+	liveAllowedSet       map[string]struct{}
+	policyClient         *http.Client
+	policyStopCh         chan struct{}
+	policyStopOnce       sync.Once
 }
 
 // NewService constructs an auth Service. If verifier is nil, GoogleOIDCVerifier is used.
@@ -74,27 +80,18 @@ func NewService(cfg *config.Config, store Store, verifier OIDCVerifier) *Service
 		svc.smsIPLimiter = security.NewIPRateLimiter(smsIPLimit, time.Minute)
 		svc.smsTargetLimiter = security.NewIPRateLimiter(5, time.Minute)
 	}
-	if cfg.PasskeyEnabled && cfg.PublicOriginURL != nil && cfg.PublicOrigin != "" {
+	if cfg.PublicOriginURL != nil && cfg.PublicOrigin != "" {
 		if wa, err := newWebAuthnRP(cfg); err == nil {
 			svc.webauthn = wa
 		}
 	}
+	svc.startPolicyConsumer()
 	return svc
 }
 
 // SetSMSSender configures the transactional SMS sender used for opt-in SMS OTP authentication.
 func (s *Service) SetSMSSender(fn SMSSender) {
 	s.smsSender = fn
-}
-
-// PasskeyEnabled reports whether discoverable WebAuthn passkey authentication is active.
-func (s *Service) PasskeyEnabled() bool {
-	return s.cfg.PasskeyEnabled && s.webauthn != nil
-}
-
-// EmailOTPEnabled reports whether passwordless email OTP authentication is active.
-func (s *Service) EmailOTPEnabled() bool {
-	return s.cfg.EmailOTPEnabled && s.emailSender != nil
 }
 
 // SMSOTPEnabled reports whether passwordless SMS OTP authentication is active.
@@ -179,6 +176,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/me/totp", s.RequireAuth(http.HandlerFunc(s.HandleTOTPDisable)).ServeHTTP)
 	mux.HandleFunc("GET /api/me/security", s.RequireAuth(http.HandlerFunc(s.HandleMeSecurity)).ServeHTTP)
 	mux.HandleFunc("POST /api/auth/invite", s.RequireAdmin(http.HandlerFunc(s.HandleAdminInvite)).ServeHTTP)
+	mux.HandleFunc("POST /internal/auth/policy-refresh", s.HandlePolicyRefresh)
 	mux.HandleFunc("GET /api/users/{id}/avatar", s.RequireAuth(http.HandlerFunc(s.HandleGetUserAvatar)).ServeHTTP)
 
 	if s.ssoSigner != nil && !s.disableJWKSRoute {
@@ -260,6 +258,10 @@ func unwrapSignInNextPath(raw string) string {
 
 func (s *Service) HandleGoogleStart(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if !s.GoogleEnabled() {
+		http.Error(w, "Sign in with Google is disabled for this app.", http.StatusForbidden)
+		return
+	}
 	clientIP := security.ClientIP(r)
 	if s.startLimiter != nil && !s.startLimiter.Allow(clientIP) {
 		_ = s.store.RecordAudit(r.Context(), "auth.rate_limited", "", "", map[string]any{"path": "/auth/google/start"})
@@ -380,6 +382,11 @@ func (s *Service) redirectAuthError(w http.ResponseWriter, r *http.Request, code
 
 func (s *Service) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if !s.GoogleEnabled() {
+		s.clearOIDCNonceCookie(w)
+		http.Error(w, "Sign in with Google is disabled for this app.", http.StatusForbidden)
+		return
+	}
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		s.clearOIDCNonceCookie(w)
 		if _, authErr := s.AuthenticateRequest(r); authErr == nil {
@@ -496,8 +503,8 @@ func (s *Service) resolveOrBindUser(ctx context.Context, claims *OIDCClaims) (*U
 
 	// 2. First login for this sub: verify allowlist unless opt-in public signup is enabled
 	//    for a Google-verified email address.
-	if !s.cfg.IsAllowedEmail(claims.Email) {
-		if !s.cfg.AllowPublicSignup || !claims.EmailVerified {
+	if !s.IsEmailAllowed(claims.Email) {
+		if !s.PublicSignupEnabled() || !claims.EmailVerified {
 			return nil, ErrEmailDenied
 		}
 	}
@@ -787,8 +794,9 @@ func (s *Service) HandleAuthConfig(w http.ResponseWriter, _ *http.Request) {
 		"turnstile_enabled":     s.cfg.TurnstileEnabled(),
 		"turnstile_site_key":    s.cfg.TurnstileSiteKey,
 		"sso_enabled":           s.ssoSigner != nil,
-		"public_signup_enabled": s.cfg.AllowPublicSignup,
-		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"public_signup_enabled": s.PublicSignupEnabled(),
+		"google_enabled":        s.GoogleEnabled(),
+		"password_auth_enabled": s.PasswordAuthEnabled(),
 		"passkey_enabled":       s.PasskeyEnabled(),
 		"email_otp_enabled":     s.EmailOTPEnabled(),
 		"sms_otp_enabled":       s.SMSOTPEnabled(),
@@ -813,8 +821,9 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 			"turnstile_enabled":     s.cfg.TurnstileEnabled(),
 			"turnstile_site_key":    s.cfg.TurnstileSiteKey,
 			"sso_enabled":           s.ssoSigner != nil,
-			"public_signup_enabled": s.cfg.AllowPublicSignup,
-			"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+			"public_signup_enabled": s.PublicSignupEnabled(),
+			"google_enabled":        s.GoogleEnabled(),
+			"password_auth_enabled": s.PasswordAuthEnabled(),
 			"passkey_enabled":       s.PasskeyEnabled(),
 			"email_otp_enabled":     s.EmailOTPEnabled(),
 			"sms_otp_enabled":       s.SMSOTPEnabled(),
@@ -834,8 +843,9 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 		"turnstile_enabled":     s.cfg.TurnstileEnabled(),
 		"turnstile_site_key":    s.cfg.TurnstileSiteKey,
 		"sso_enabled":           s.ssoSigner != nil,
-		"public_signup_enabled": s.cfg.AllowPublicSignup,
-		"password_auth_enabled": s.cfg.PasswordAuthEnabled,
+		"public_signup_enabled": s.PublicSignupEnabled(),
+		"google_enabled":        s.GoogleEnabled(),
+		"password_auth_enabled": s.PasswordAuthEnabled(),
 		"passkey_enabled":       s.PasskeyEnabled(),
 		"email_otp_enabled":     s.EmailOTPEnabled(),
 		"sms_otp_enabled":       s.SMSOTPEnabled(),

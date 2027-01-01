@@ -305,7 +305,7 @@ func (s *Service) HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.Reques
 			accessErr = ErrUserInactive
 			return nil, ErrUserInactive
 		}
-		if !s.cfg.AllowPublicSignup && !s.cfg.IsAllowedEmail(u.Email) {
+		if !s.PublicSignupEnabled() && !s.IsEmailAllowed(u.Email) {
 			accessErr = ErrEmailDenied
 			return nil, ErrEmailDenied
 		}

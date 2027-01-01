@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jaymart1983/budget/internal/domain"
@@ -83,6 +85,7 @@ func main() {
 
 	authStore := auth.NewPostgresStore(pool)
 	authSvc := auth.NewService(cfg, authStore, nil)
+	defer authSvc.Close()
 
 	mcpStore := mcp.NewPostgresStore(pool)
 	mcpSrv := mcp.NewServer(cfg, mcpStore, authSvc, authStore)
@@ -133,18 +136,105 @@ func main() {
 		logger.Warn("embedded web assets unavailable", "err", err)
 	}
 
-	if err := server.ListenAndServe(ctx, server.Options{
-		Config: cfg,
-		Mux:    mux,
-		WebFS:  webFS,
-		Logger: logger,
-	}); err != nil {
-		logger.Error("server exited with error", "err", err)
-		os.Exit(1)
+	handler := plaidCSPMiddleware(server.NewHandler(server.Options{
+		Config:          cfg,
+		Mux:             mux,
+		WebFS:           webFS,
+		Logger:          logger,
+		ExtraCSRFExempt: []string{"/webhooks/plaid"},
+	}))
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("budget server listening", "slug", cfg.AppSlug, "addr", cfg.ListenAddr, "origin", cfg.PublicOrigin)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			logger.Error("server exited with error", "err", err)
+			os.Exit(1)
+		}
+	case <-sigCtx.Done():
+		logger.Info("shutting down gracefully")
+		shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shCancel()
+		if err := srv.Shutdown(shCtx); err != nil {
+			logger.Error("server shutdown error", "err", err)
+		}
 	}
 	// Allow goroutines brief drain window.
 	cancel()
 	time.Sleep(100 * time.Millisecond)
+}
+
+// plaidCSPMiddleware extends script-src, connect-src, and frame-src on the CSP header
+// so embedded Plaid Link (https://cdn.plaid.com & https://*.plaid.com) works seamlessly.
+func plaidCSPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &cspExtendingWriter{ResponseWriter: w}
+		next.ServeHTTP(rw, r)
+	})
+}
+
+type cspExtendingWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *cspExtendingWriter) extendCSP() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	csp := w.Header().Get("Content-Security-Policy")
+	if csp == "" || strings.Contains(csp, "cdn.plaid.com") {
+		return
+	}
+	parts := strings.Split(csp, ";")
+	for i, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		switch {
+		case strings.HasPrefix(trimmed, "script-src "):
+			parts[i] = " " + trimmed + " https://cdn.plaid.com"
+		case strings.HasPrefix(trimmed, "connect-src "):
+			parts[i] = " " + trimmed + " https://cdn.plaid.com https://*.plaid.com"
+		case strings.HasPrefix(trimmed, "frame-src "):
+			parts[i] = " " + trimmed + " https://cdn.plaid.com https://*.plaid.com"
+		}
+	}
+	w.Header().Set("Content-Security-Policy", strings.TrimSpace(strings.Join(parts, ";")))
+}
+
+func (w *cspExtendingWriter) WriteHeader(code int) {
+	w.extendCSP()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *cspExtendingWriter) Write(b []byte) (int, error) {
+	w.extendCSP()
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *cspExtendingWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		w.extendCSP()
+		f.Flush()
+	}
 }
 
 func resolveSecretKey(cfg *config.Config) string {

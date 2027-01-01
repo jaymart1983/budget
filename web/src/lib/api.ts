@@ -138,6 +138,14 @@ export interface AccountDebtProfile {
 	notes?: string;
 }
 
+export interface BalanceClarity {
+	posted_balance: number;
+	available_balance?: number | null;
+	pending_total: number;
+	balance_includes_pending: boolean;
+	balance_subtitle: string;
+}
+
 export interface Account {
 	id: number;
 	institution_id?: number | null;
@@ -166,6 +174,15 @@ export interface Account {
 	interest_rate?: number | null;
 	is_asset: boolean;
 	is_synced?: boolean;
+	is_plaid?: boolean;
+	plaid_item_id?: number | null;
+	visibility?: 'full' | 'balance_only' | 'private';
+	owner_user_id?: string | null;
+	is_owner?: boolean;
+	transactions_hidden?: boolean;
+	pending_total?: number;
+	balance_includes_pending?: boolean;
+	balance_clarity?: BalanceClarity | null;
 	include_in_net_worth: boolean;
 	is_active: boolean;
 	is_hidden?: boolean;
@@ -212,6 +229,8 @@ export interface Transaction {
 	posted_date: string;
 	transacted_date?: string | null;
 	amount: number;
+	running_balance?: number | null;
+	running_balance_pending?: boolean;
 	merchant_name: string;
 	description: string;
 	category_id?: number | null;

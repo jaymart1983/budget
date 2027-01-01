@@ -108,7 +108,7 @@ func (s *Service) resolveOrUpsertVerifiedEmailUser(ctx context.Context, email, d
 		return s.store.UpsertUser(ctx, existing)
 	}
 
-	if !allowInvited && !s.cfg.AllowPublicSignup && !s.cfg.IsAllowedEmail(email) {
+	if !allowInvited && !s.PublicSignupEnabled() && !s.IsEmailAllowed(email) {
 		return nil, ErrEmailDenied
 	}
 
@@ -147,7 +147,7 @@ func (s *Service) resolveOrUpsertVerifiedEmailUser(ctx context.Context, email, d
 // after Turnstile and per-IP/per-email rate-limit checks, returning an anti-enumeration 200 response.
 func (s *Service) HandleEmailOTPStart(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.cfg.EmailOTPEnabled {
+	if !s.emailOTPFlagEnabled() {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "email_otp_disabled"})
 		return
 	}
@@ -202,7 +202,7 @@ func (s *Service) HandleEmailOTPStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID = existing.ID
-	} else if !s.cfg.AllowPublicSignup && !s.cfg.IsAllowedEmail(email) {
+	} else if !s.PublicSignupEnabled() && !s.IsEmailAllowed(email) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": genericMsg})
 		return
 	}
@@ -309,7 +309,7 @@ func (s *Service) HandleEmailOTPVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	channels := []string{"invite"}
-	if s.cfg.EmailOTPEnabled {
+	if s.emailOTPFlagEnabled() {
 		channels = []string{"email", "invite"}
 	}
 

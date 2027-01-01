@@ -1706,6 +1706,66 @@ func TestPostgresE2E(t *testing.T) {
 	if strings.Contains(recApr.Body.String(), "Sample Annual Property Tax") {
 		t.Fatalf("expected Sample Annual Property Tax to be absent ($0, no sinking fund) in non-due April 2027")
 	}
+
+	// 14. Verify migration 0025 features:
+	//     Account Visibility Modes ('full' | 'balance_only' | 'private'), Ledger Running Balance,
+	//     Encrypted Plaid Config & CSRF-exempt Webhook endpoint.
+	recVis := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"balance_only"}`)
+	if recVis.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility failed: %d %s", recVis.Code, recVis.Body.String())
+	}
+	var visResp struct {
+		Account map[string]any `json:"account"`
+	}
+	_ = json.NewDecoder(recVis.Body).Decode(&visResp)
+	if toString(visResp.Account["visibility"]) != "balance_only" {
+		t.Fatalf("expected account visibility 'balance_only', got %q", toString(visResp.Account["visibility"]))
+	}
+	// Restore to 'full'
+	recVisFull := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"full"}`)
+	if recVisFull.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility back to full failed: %d %s", recVisFull.Code, recVisFull.Body.String())
+	}
+
+	// Verify GET /api/transactions returns exact running_balance field on every transaction
+	recTxRB := doReq(http.MethodGet, "/api/transactions?account_id="+itoa(chkID)+"&limit=10", "")
+	if recTxRB.Code != http.StatusOK {
+		t.Fatalf("GET /api/transactions failed: %d %s", recTxRB.Code, recTxRB.Body.String())
+	}
+	var txRBResp struct {
+		Transactions []map[string]any `json:"transactions"`
+	}
+	_ = json.NewDecoder(recTxRB.Body).Decode(&txRBResp)
+	if len(txRBResp.Transactions) == 0 {
+		t.Fatalf("expected transactions for running_balance verification")
+	}
+	if txRBResp.Transactions[0]["running_balance"] == nil {
+		t.Fatalf("expected running_balance to be populated on ledger transactions, got %+v", txRBResp.Transactions[0])
+	}
+
+	// Verify Plaid encrypted config roundtrip (Sandbox default, 0 lifetime slots used)
+	recPlaidGet := doReq(http.MethodGet, "/api/plaid/config", "")
+	if recPlaidGet.Code != http.StatusOK {
+		t.Fatalf("GET /api/plaid/config failed: %d %s", recPlaidGet.Code, recPlaidGet.Body.String())
+	}
+	recPlaidPut := doReq(http.MethodPut, "/api/plaid/config",
+		`{"plaid_env":"sandbox","plaid_client_id":"sandbox-client-demo","plaid_sandbox_secret":"sandbox-secret-demo","plaid_sync_interval_hours":6}`)
+	if recPlaidPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/plaid/config failed: %d %s", recPlaidPut.Code, recPlaidPut.Body.String())
+	}
+	recPlaidGet2 := doReq(http.MethodGet, "/api/plaid/config", "")
+	if !strings.Contains(recPlaidGet2.Body.String(), `"is_sandbox":true`) || !strings.Contains(recPlaidGet2.Body.String(), `"has_sandbox_secret":true`) {
+		t.Fatalf("expected Plaid sandbox config persisted & masked, got %s", recPlaidGet2.Body.String())
+	}
+
+	// Verify CSRF-exempt Plaid webhook endpoint accepts unknown item cleanly with 200 OK
+	whReq := httptest.NewRequest(http.MethodPost, "/webhooks/plaid", strings.NewReader(`{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"sandbox-item-none"}`))
+	whReq.Header.Set("Content-Type", "application/json")
+	whRec := httptest.NewRecorder()
+	handler.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusOK {
+		t.Fatalf("POST /webhooks/plaid expected 200, got %d %s", whRec.Code, whRec.Body.String())
+	}
 }
 
 func extractID(m map[string]any) int64 {

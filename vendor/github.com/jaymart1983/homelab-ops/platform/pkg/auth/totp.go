@@ -350,7 +350,7 @@ func (s *Service) HandleMeSecurity(w http.ResponseWriter, r *http.Request) {
 		"email_otp_available":      s.EmailOTPEnabled(),
 		"sms_otp_available":        s.SMSOTPEnabled(),
 		"totp_available":           s.TOTPEnabled(),
-		"password_auth_enabled":    s.cfg.PasswordAuthEnabled,
+		"password_auth_enabled":    s.PasswordAuthEnabled(),
 	})
 }
 

@@ -54,12 +54,15 @@ type Config struct {
 	AllowedEmails       map[string]struct{}
 	AdminEmails         map[string]struct{}
 	AllowPublicSignup   bool
+	GoogleAuthEnabled   bool
 	PasswordAuthEnabled bool
 	PasskeyEnabled      bool
 	EmailOTPEnabled     bool
 	SMSOTPEnabled       bool
 	TOTPEnabled         bool
 	DefaultUserRole     string
+	AuthPolicyHubURL    string
+	AuthPolicyToken     string
 	SessionDays         int
 	DevLogin            bool
 	DatabaseURL         string
@@ -216,12 +219,15 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		AllowedEmails:              parseEmailSet(get("AUTH_ALLOWED_EMAILS", "")),
 		AdminEmails:                parseEmailSet(get("AUTH_ADMIN_EMAILS", "")),
 		AllowPublicSignup:          parseBool(get("AUTH_ALLOW_PUBLIC_SIGNUP", "")),
+		GoogleAuthEnabled:          parseBoolDefault(get("AUTH_GOOGLE_ENABLED", ""), true),
 		PasswordAuthEnabled:        parseBool(get("AUTH_PASSWORD_ENABLED", "")),
 		PasskeyEnabled:             parseBoolDefault(get("AUTH_PASSKEY_ENABLED", ""), publicOrigin != ""),
 		EmailOTPEnabled:            parseBoolDefault(get("AUTH_EMAIL_OTP_ENABLED", ""), true),
 		SMSOTPEnabled:              parseBoolDefault(get("AUTH_SMS_OTP_ENABLED", ""), false),
 		TOTPEnabled:                parseBoolDefault(get("AUTH_TOTP_ENABLED", ""), true),
 		DefaultUserRole:            strings.ToLower(get("AUTH_DEFAULT_ROLE", "member")),
+		AuthPolicyHubURL:           strings.TrimRight(get("AUTH_POLICY_HUB_URL", ""), "/"),
+		AuthPolicyToken:            get("AUTH_POLICY_TOKEN", ""),
 		SessionDays:                sessionDays,
 		DevLogin:                   devLogin,
 		DatabaseURL:                get("DATABASE_URL", ""),
@@ -347,11 +353,13 @@ func (c *Config) Validate() error {
 	}
 
 	if !c.DevLogin {
-		if c.GoogleClientID == "" {
-			return errors.New("GOOGLE_CLIENT_ID is required in production")
-		}
-		if c.GoogleClientSecret == "" {
-			return errors.New("GOOGLE_CLIENT_SECRET is required in production")
+		if c.GoogleAuthEnabled {
+			if c.GoogleClientID == "" {
+				return errors.New("GOOGLE_CLIENT_ID is required in production")
+			}
+			if c.GoogleClientSecret == "" {
+				return errors.New("GOOGLE_CLIENT_SECRET is required in production")
+			}
 		}
 		if c.AllowPublicSignup {
 			if c.TurnstileSiteKey == "" || c.TurnstileSecretKey == "" {
@@ -365,6 +373,13 @@ func (c *Config) Validate() error {
 		}
 		if c.PasswordAuthEnabled && (c.TurnstileSiteKey == "" || c.TurnstileSecretKey == "") {
 			return errors.New("AUTH_PASSWORD_ENABLED=true requires both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY in production")
+		}
+	}
+
+	if c.AuthPolicyHubURL != "" {
+		pu, err := url.Parse(c.AuthPolicyHubURL)
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+			return fmt.Errorf("AUTH_POLICY_HUB_URL %q must be a valid http(s) URL", c.AuthPolicyHubURL)
 		}
 	}
 

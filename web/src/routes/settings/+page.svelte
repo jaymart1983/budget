@@ -17,6 +17,7 @@
 	} from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import CategoryManager from '$lib/components/CategoryManager.svelte';
+	import PlaidConnectPanel from '$lib/components/PlaidConnectPanel.svelte';
 
 	// -------------------------------------------------------------------------
 	// Types
@@ -693,7 +694,7 @@
 		class:active={activeTab === 'connections'}
 		onclick={() => (activeTab = 'connections')}
 	>
-		Connections (SimpleFIN &amp; Gmail)
+		Connections (Plaid, SimpleFIN &amp; Gmail)
 	</button>
 	<button
 		type="button"
@@ -764,8 +765,11 @@
 	</section>
 {:else if activeTab === 'connections'}
 	<!-- ===================================================================== -->
-	<!-- TAB 1: CONNECTIONS (SIMPLEFIN + DUAL GMAIL)                           -->
+	<!-- TAB 1: CONNECTIONS (PLAID + SIMPLEFIN + DUAL GMAIL)                   -->
 	<!-- ===================================================================== -->
+
+	<!-- Plaid Direct Bank Sync (Sandbox-First, Production-Ready) -->
+	<PlaidConnectPanel existingAccounts={allAccounts} compact={true} onChanged={loadSettings} />
 
 	<!-- SimpleFIN Bank Sync -->
 	<section class="card stack">

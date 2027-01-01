@@ -982,12 +982,13 @@
 			<div class="table-wrap ledger-tx-desktop">
 				<table>
 					<colgroup>
+						<col style="width: 9%;" />
+						<col style="width: 9%;" />
+						<col style="width: 30%;" />
+						<col style="width: 17%;" />
 						<col style="width: 11%;" />
-						<col style="width: 11%;" />
-						<col style="width: 34%;" />
-						<col style="width: 20%;" />
-						<col style="width: 11%;" />
-						<col style="width: 13%;" />
+						<col style="width: 12%;" />
+						<col style="width: 12%;" />
 					</colgroup>
 					<thead>
 						<tr>
@@ -997,6 +998,7 @@
 							<th>Category</th>
 							<th>Flags</th>
 							<th class="right">Amount</th>
+							<th class="right">Balance</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -1085,6 +1087,18 @@
 								>
 									{fmtSignedMoney(tx.amount)}
 								</td>
+								<td class="right num muted" style="white-space: nowrap;">
+									{#if tx.running_balance != null}
+										<span class:dim={Boolean(tx.running_balance_pending)}>
+											{fmtMoney(tx.running_balance)}
+										</span>
+										{#if tx.running_balance_pending}
+											<div class="dim" style="font-size: 10px; line-height: 1.1;">Pending</div>
+										{/if}
+									{:else}
+										<span class="dim">—</span>
+									{/if}
+								</td>
 							</tr>
 						{/each}
 					</tbody>
@@ -1102,14 +1116,21 @@
 					>
 						<div class="mobile-tx-top">
 							<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
-							<strong
-								class="mobile-tx-amt num"
-								class:dim={isNonCashflow}
-								class:pos={!isNonCashflow && Number(tx.amount) > 0}
-								class:neg={!isNonCashflow && Number(tx.amount) < 0}
-							>
-								{fmtSignedMoney(tx.amount)}
-							</strong>
+							<div class="stack" style="align-items: flex-end; gap: 1px;">
+								<strong
+									class="mobile-tx-amt num"
+									class:dim={isNonCashflow}
+									class:pos={!isNonCashflow && Number(tx.amount) > 0}
+									class:neg={!isNonCashflow && Number(tx.amount) < 0}
+								>
+									{fmtSignedMoney(tx.amount)}
+								</strong>
+								{#if tx.running_balance != null}
+									<span class="dim num" style="font-size: 11px;">
+										Bal {fmtMoney(tx.running_balance)}{tx.running_balance_pending ? ' (pend.)' : ''}
+									</span>
+								{/if}
+							</div>
 						</div>
 						<div class="mobile-tx-meta">
 							<span class="num">{fmtDate(tx.posted_date)}</span>

@@ -974,6 +974,14 @@
 		{:else}
 			<div class="table-wrap ledger-tx-desktop">
 				<table>
+					<colgroup>
+						<col style="width: 11%;" />
+						<col style="width: 11%;" />
+						<col style="width: 34%;" />
+						<col style="width: 20%;" />
+						<col style="width: 11%;" />
+						<col style="width: 13%;" />
+					</colgroup>
 					<thead>
 						<tr>
 							<th>Date</th>
@@ -1006,13 +1014,13 @@
 										</div>
 									{/if}
 								</td>
-								<td style="min-width: 185px;" onclick={(e) => e.stopPropagation()}>
+								<td onclick={(e) => e.stopPropagation()}>
 									<select
 										aria-label="Category for {tx.merchant_name}"
 										value={tx.category_id ? String(tx.category_id) : ''}
 										onchange={(e) =>
 											updateCategory(tx, (e.currentTarget as HTMLSelectElement).value)}
-										style="padding: 5px 8px; font-size: 12.5px;"
+										style="padding: 5px 6px; font-size: 12px; width: 100%;"
 									>
 										<option value="">Uncategorized</option>
 										{#each categories as cat (cat.id)}

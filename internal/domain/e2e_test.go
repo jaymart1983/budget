@@ -1275,13 +1275,14 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("PATCH budget month split failed: %d %s", recMonthPatch.Code, recMonthPatch.Body.String())
 	}
 
-	// Fetch month payload & verify progressive metrics, account_breakdown, and credit_card_plan
+	// Fetch month payload & verify variable multi-link metrics (legacy 'progressive' normalized to 'variable_bucket'),
+	// account_breakdown, and credit_card_plan
 	recMonth1 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
 	if recMonth1.Code != http.StatusOK {
 		t.Fatalf("GET /api/budget/month failed: %d %s", recMonth1.Code, recMonth1.Body.String())
 	}
 	var m1Payload struct {
-		ProgressiveItems []map[string]any        `json:"progressive_items"`
+		VariableBuckets  []map[string]any        `json:"variable_buckets"`
 		AccountBreakdown []AccountBreakdownGroup `json:"account_breakdown"`
 		CreditCardPlan   SmartCCPlan             `json:"credit_card_plan"`
 	}
@@ -1289,17 +1290,17 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("decode month payload: %v", err)
 	}
 	var foundProg map[string]any
-	for _, p := range m1Payload.ProgressiveItems {
+	for _, p := range m1Payload.VariableBuckets {
 		if toInt64(p["id"]) == progLineID {
 			foundProg = p
 			break
 		}
 	}
 	if foundProg == nil {
-		t.Fatalf("expected progressive item %d in month payload", progLineID)
+		t.Fatalf("expected variable item %d (migrated from progressive) in month payload", progLineID)
 	}
 	if toFloat(foundProg["linked_paid_total"]) != 300 || toFloat(foundProg["manual_paid_amount"]) != 100 || toFloat(foundProg["total_paid"]) != 400 || toFloat(foundProg["remaining"]) != 800 {
-		t.Fatalf("unexpected progressive auto metrics: linked=%.2f manual=%.2f total=%.2f rem=%.2f",
+		t.Fatalf("unexpected variable auto metrics: linked=%.2f manual=%.2f total=%.2f rem=%.2f",
 			toFloat(foundProg["linked_paid_total"]), toFloat(foundProg["manual_paid_amount"]), toFloat(foundProg["total_paid"]), toFloat(foundProg["remaining"]))
 	}
 
@@ -1310,12 +1311,12 @@ func TestPostgresE2E(t *testing.T) {
 	}
 	recMonth2 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
 	var m2Payload struct {
-		ProgressiveItems []map[string]any        `json:"progressive_items"`
+		VariableBuckets  []map[string]any        `json:"variable_buckets"`
 		AccountBreakdown []AccountBreakdownGroup `json:"account_breakdown"`
 		CreditCardPlan   SmartCCPlan             `json:"credit_card_plan"`
 	}
 	_ = json.NewDecoder(recMonth2.Body).Decode(&m2Payload)
-	for _, p := range m2Payload.ProgressiveItems {
+	for _, p := range m2Payload.VariableBuckets {
 		if toInt64(p["id"]) == progLineID {
 			if !toBool(p["has_remaining_override"]) || toFloat(p["remaining"]) != 250 || toFloat(p["effective_budget"]) != 650 {
 				t.Fatalf("expected override remaining=250 effective_budget=650, got rem=%.2f eff=%.2f",
@@ -1348,10 +1349,10 @@ func TestPostgresE2E(t *testing.T) {
 	}
 	recMonth3 := doReq(http.MethodGet, "/api/budget/month?month=2026-12", "")
 	var m3Payload struct {
-		ProgressiveItems []map[string]any `json:"progressive_items"`
+		VariableBuckets []map[string]any `json:"variable_buckets"`
 	}
 	_ = json.NewDecoder(recMonth3.Body).Decode(&m3Payload)
-	for _, p := range m3Payload.ProgressiveItems {
+	for _, p := range m3Payload.VariableBuckets {
 		if toInt64(p["id"]) == progLineID {
 			if toBool(p["has_remaining_override"]) || toFloat(p["remaining"]) != 800 {
 				t.Fatalf("expected reset-to-auto remaining=800, got has_override=%v rem=%.2f",
@@ -1470,6 +1471,104 @@ func TestPostgresE2E(t *testing.T) {
 		if recDelUncat.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 protecting Uncategorized category, got %d %s", recDelUncat.Code, recDelUncat.Body.String())
 		}
+	}
+
+	// 11. Verify PR #20 features (migration 0022):
+	//     Weekly 5-Friday scaling, 5-weekend scaling, Budget Home persisting prior-month settlement,
+	//     manual settle/re-open, and auto-clear on large primary Checking debit (>= $1,000).
+	recWeeklyBill := doReq(http.MethodPost, "/api/bills",
+		`{"name":"Sample Weekly Groceries","item_kind":"variable_bucket","amount_type":"variable","cadence":"weekly","schedule_mode":"weekdays","schedule_weekdays":[5],"per_occurrence_amount":300,"expected_amount":1200,"match_pattern":"SAMPLE MARKET","match_min_amount":200,"match_max_amount":400,"match_day_tolerance":2}`)
+	if recWeeklyBill.Code != http.StatusCreated {
+		t.Fatalf("POST weekly Friday variable bill failed: %d %s", recWeeklyBill.Code, recWeeklyBill.Body.String())
+	}
+	recWeekendBill := doReq(http.MethodPost, "/api/bills",
+		`{"name":"Sample Weekend Dining","item_kind":"variable_bucket","amount_type":"variable","cadence":"monthly","expected_amount":400,"scale_five_weekends":true}`)
+	if recWeekendBill.Code != http.StatusCreated {
+		t.Fatalf("POST 5-weekend monthly bill failed: %d %s", recWeekendBill.Code, recWeekendBill.Body.String())
+	}
+
+	// Create 2027-10 (Oct 2027 has 5 Fridays: 1,8,15,22,29 AND 5 Saturdays: 2,9,16,23,30!)
+	recOct27 := doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-10"}`)
+	if recOct27.Code != http.StatusOK && recOct27.Code != http.StatusCreated {
+		t.Fatalf("create 2027-10 sheet failed: %d %s", recOct27.Code, recOct27.Body.String())
+	}
+	recOctGet := doReq(http.MethodGet, "/api/budget/month?month=2027-10", "")
+	if recOctGet.Code != http.StatusOK {
+		t.Fatalf("GET 2027-10 failed: %d %s", recOctGet.Code, recOctGet.Body.String())
+	}
+	var octPayload struct {
+		VariableBuckets []map[string]any `json:"variable_buckets"`
+	}
+	_ = json.NewDecoder(recOctGet.Body).Decode(&octPayload)
+	foundWeeklyScaled := false
+	foundWeekendScaled := false
+	for _, vb := range octPayload.VariableBuckets {
+		if toString(vb["name"]) == "Sample Weekly Groceries" {
+			if toFloat(vb["expected_amount"]) != 1500 {
+				t.Fatalf("expected 5-Friday scaled $1500 in 2027-10, got %.2f (note=%s)",
+					toFloat(vb["expected_amount"]), toString(vb["scale_note"]))
+			}
+			foundWeeklyScaled = true
+		}
+		if toString(vb["name"]) == "Sample Weekend Dining" {
+			if toFloat(vb["expected_amount"]) != 500 {
+				t.Fatalf("expected 5/4x 5-weekend scaled $500 in 2027-10, got %.2f (note=%s)",
+					toFloat(vb["expected_amount"]), toString(vb["scale_note"]))
+			}
+			foundWeekendScaled = true
+		}
+	}
+	if !foundWeeklyScaled || !foundWeekendScaled {
+		t.Fatalf("expected both scaled items in 2027-10 (weekly=%v, weekend=%v)", foundWeeklyScaled, foundWeekendScaled)
+	}
+
+	// Create 2027-09, lock its settlement explicitly, and verify GET /api/budget/home?month=2027-10 persists it as pending
+	recSep27 := doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-09"}`)
+	if recSep27.Code != http.StatusOK && recSep27.Code != http.StatusCreated {
+		t.Fatalf("create 2027-09 sheet failed: %d %s", recSep27.Code, recSep27.Body.String())
+	}
+	recLock := doReq(http.MethodPost, "/api/budget/settlements/2027-09/lock", `{}`)
+	if recLock.Code != http.StatusOK {
+		t.Fatalf("POST lock 2027-09 settlement failed: %d %s", recLock.Code, recLock.Body.String())
+	}
+	recHome1 := doReq(http.MethodGet, "/api/budget/home?month=2027-10", "")
+	if recHome1.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/home?month=2027-10 failed: %d %s", recHome1.Code, recHome1.Body.String())
+	}
+	var home1 struct {
+		PendingSettlement *map[string]any `json:"pending_settlement"`
+	}
+	_ = json.NewDecoder(recHome1.Body).Decode(&home1)
+	if home1.PendingSettlement == nil || toString((*home1.PendingSettlement)["month"]) != "2027-09" || toString((*home1.PendingSettlement)["status"]) != "pending" {
+		t.Fatalf("expected pending 2027-09 settlement on 2027-10 Budget Home, got %+v", home1.PendingSettlement)
+	}
+
+	// Manual Mark Settled -> pending_settlement clears, then re-open -> pending again
+	recSettle := doReq(http.MethodPost, "/api/budget/settlements/2027-09/settle", `{"status":"settled"}`)
+	if recSettle.Code != http.StatusOK {
+		t.Fatalf("POST manual settle failed: %d %s", recSettle.Code, recSettle.Body.String())
+	}
+	recReopen := doReq(http.MethodPost, "/api/budget/settlements/2027-09/settle", `{"status":"pending"}`)
+	if recReopen.Code != http.StatusOK {
+		t.Fatalf("POST reopen settlement failed: %d %s", recReopen.Code, recReopen.Body.String())
+	}
+
+	// Post a large primary Checking debit >= $1000 on 2027-10-03 -> GET /api/budget/home?month=2027-10 auto-clears!
+	_ = createTx("2027-10-03", "Sample Card Settlement Payment", -1450.00)
+	recHome2 := doReq(http.MethodGet, "/api/budget/home?month=2027-10", "")
+	if recHome2.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/home after large checking debit failed: %d %s", recHome2.Code, recHome2.Body.String())
+	}
+	var home2 struct {
+		PendingSettlement     *map[string]any `json:"pending_settlement"`
+		AutoClearedSettlement *map[string]any `json:"auto_cleared_settlement"`
+	}
+	_ = json.NewDecoder(recHome2.Body).Decode(&home2)
+	if home2.PendingSettlement != nil {
+		t.Fatalf("expected 2027-09 settlement to auto-clear after -$1450 checking debit, still pending: %+v", home2.PendingSettlement)
+	}
+	if home2.AutoClearedSettlement == nil || toString((*home2.AutoClearedSettlement)["settled_by"]) != "auto_debit" {
+		t.Fatalf("expected auto_cleared_settlement with settled_by=auto_debit, got %+v", home2.AutoClearedSettlement)
 	}
 }
 

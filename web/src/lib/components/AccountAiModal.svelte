@@ -635,21 +635,23 @@
 		gap: 10px;
 	}
 	.diff-table-wrap {
-		overflow-x: auto;
+		overflow-x: hidden;
 		border: 1px solid var(--border);
 		border-radius: 10px;
 	}
 	.diff-table {
 		width: 100%;
+		table-layout: fixed;
 		border-collapse: collapse;
 		font-size: 13px;
 	}
 	.diff-table th,
 	.diff-table td {
-		padding: 8px 10px;
+		padding: 8px 8px;
 		border-bottom: 1px solid var(--border);
 		text-align: left;
 		vertical-align: middle;
+		overflow-wrap: anywhere;
 	}
 	.diff-table th {
 		font-size: 11.5px;
@@ -663,6 +665,7 @@
 	.input-sm {
 		padding: 5px 8px;
 		font-size: 13px;
-		min-width: 150px;
+		width: 100%;
+		min-width: 0;
 	}
 </style>

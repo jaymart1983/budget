@@ -725,6 +725,12 @@
 			{:else}
 				<div class="table-wrap dash-tx-desktop">
 					<table>
+						<colgroup>
+							<col style="width: 14%;" />
+							<col style="width: 48%;" />
+							<col style="width: 22%;" />
+							<col style="width: 16%;" />
+						</colgroup>
 						<thead>
 							<tr>
 								<th>Date</th>

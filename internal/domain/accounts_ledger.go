@@ -4084,9 +4084,9 @@ func (d *Domain) computeCheckingEOMSurplus(
 		if lineRow, err := queryRowMap(ctx, d.db, `
 			SELECT COALESCE(SUM(
 				CASE
-					WHEN item_kind IN ('variable_bucket', 'progressive') AND estimated_remaining_override IS NOT NULL
+					WHEN item_kind = 'variable_bucket' AND estimated_remaining_override IS NOT NULL
 						THEN GREATEST(0, estimated_remaining_override)
-					WHEN item_kind IN ('variable_bucket', 'progressive')
+					WHEN item_kind = 'variable_bucket'
 						THEN GREATEST(0, expected_amount - (COALESCE(actual_amount, 0) + COALESCE(manual_paid_amount, 0)))
 					WHEN is_paid = TRUE THEN 0
 					ELSE expected_amount

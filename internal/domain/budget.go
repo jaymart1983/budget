@@ -24,7 +24,15 @@ var (
 		"bill":            true,
 		"variable_bucket": true,
 		"sinking_fund":    true,
-		"progressive":     true,
+	}
+	validAmountTypes = map[string]bool{
+		"fixed":    true,
+		"variable": true,
+	}
+	validScheduleModes = map[string]bool{
+		"day_of_month": true,
+		"weekdays":     true,
+		"nth_weekday":  true,
 	}
 	validCutFlexibilities = map[string]bool{
 		"essential":   true,
@@ -33,10 +41,11 @@ var (
 	}
 	validCadences = map[string]bool{
 		"monthly":     true,
-		"annual":      true,
+		"biweekly":    true,
+		"weekly":      true,
 		"quarterly":   true,
 		"semi_annual": true,
-		"weekly":      true,
+		"annual":      true,
 	}
 	validAltSources = map[string]bool{
 		"main":      true,
@@ -62,6 +71,12 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/budget/main/{bill_id}/acknowledge-price", d.authWrap(d.handleAcknowledgeBillPrice))
 	mux.Handle("POST /api/budget/main/{bill_id}/revert-price", d.authWrap(d.handleRevertBillPrice))
 	mux.Handle("POST /api/budget/main/{bill_id}/link-transaction", d.authWrap(d.handleLinkBillTransaction))
+
+	// Budget Home & Persisting Month-End Settlements (/api/budget/home, /api/budget/settlements/*)
+	mux.Handle("GET /api/budget/home", d.authWrap(d.handleGetBudgetHome))
+	mux.Handle("POST /api/budget/settlements/{month}/lock", d.authWrap(d.handleLockBudgetSettlement))
+	mux.Handle("POST /api/budget/settlements/{month}/settle", d.authWrap(d.handleSettleBudgetSettlement))
+	mux.Handle("PATCH /api/budget/settlements/{month}", d.authWrap(d.handleUpdateBudgetSettlement))
 
 	// Monthly Working Sheet (/api/budget/month/*)
 	mux.Handle("GET /api/budget/month", d.authWrap(d.handleGetBudgetMonth))
@@ -274,6 +289,8 @@ func proratedMonthlyAmount(expectedAmount any, cadence string) float64 {
 	switch cadence {
 	case "monthly":
 		return round2(amt)
+	case "biweekly":
+		return round2((amt * 26.0) / 12.0)
 	case "quarterly":
 		return round2((amt * 4.0) / 12.0)
 	case "semi_annual":
@@ -282,6 +299,72 @@ func proratedMonthlyAmount(expectedAmount any, cadence string) float64 {
 		return round2((amt * 52.0) / 12.0)
 	default:
 		return round2(amt / 12.0)
+	}
+}
+
+func normalizeBudgetItemKind(raw string) (string, bool) {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" {
+		return "bill", true
+	}
+	if k == "progressive" {
+		return "variable_bucket", true
+	}
+	return k, validItemKinds[k]
+}
+
+func buildScheduleSpecFromMap(m map[string]any) ScheduleBudgetSpec {
+	cadence := strings.ToLower(strings.TrimSpace(toString(m["cadence"])))
+	if cadence == "" {
+		cadence = "monthly"
+	}
+	amountType := strings.ToLower(strings.TrimSpace(toString(m["amount_type"])))
+	if amountType == "" {
+		if toString(m["item_kind"]) == "variable_bucket" || toBool(m["is_variable"]) {
+			amountType = "variable"
+		} else {
+			amountType = "fixed"
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(toString(m["schedule_mode"])))
+	if mode == "" {
+		if cadence == "weekly" || cadence == "biweekly" {
+			mode = "weekdays"
+		} else {
+			mode = "day_of_month"
+		}
+	}
+	var perOcc *float64
+	if m["per_occurrence_amount"] != nil {
+		v := round2(toFloat(m["per_occurrence_amount"]))
+		if v > 0 {
+			perOcc = &v
+		}
+	}
+	var dueDay *int
+	if m["due_day"] != nil {
+		dd := int(toInt64(m["due_day"]))
+		if dd >= 1 && dd <= 31 {
+			dueDay = &dd
+		}
+	}
+	var nth *int
+	if m["schedule_nth"] != nil {
+		n := int(toInt64(m["schedule_nth"]))
+		if n == -1 || (n >= 1 && n <= 5) {
+			nth = &n
+		}
+	}
+	return ScheduleBudgetSpec{
+		Cadence:             cadence,
+		AmountType:          amountType,
+		ExpectedAmount:      round2(toFloat(m["expected_amount"])),
+		PerOccurrenceAmount: perOcc,
+		DueDay:              dueDay,
+		ScheduleMode:        mode,
+		ScheduleWeekdays:    parseWeekdaysFromAny(m["schedule_weekdays"]),
+		ScheduleNth:         nth,
+		ScaleFiveWeekends:   toBool(m["scale_five_weekends"]),
 	}
 }
 
@@ -507,10 +590,9 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 	inserted := 0
 	for _, rb := range bills {
 		cadence := toString(rb["cadence"])
-		rawKind := toString(rb["item_kind"])
-		if rawKind == "" {
-			rawKind = "bill"
-		}
+		rawKind, _ := normalizeBudgetItemKind(toString(rb["item_kind"]))
+		spec := buildScheduleSpecFromMap(rb)
+		scaled := ComputeScaledMonthlyAmount(spec, monthStart)
 
 		var (
 			lineKind    string
@@ -520,18 +602,19 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 			paidDate    any
 			matchedTxID any
 			notes       string
+			scaleNote   string
 		)
-		if cadence == "monthly" {
-			if validItemKinds[rawKind] {
-				lineKind = rawKind
-			} else {
+		if cadence == "monthly" || cadence == "weekly" || cadence == "biweekly" {
+			lineKind = rawKind
+			if lineKind == "sinking_fund" {
 				lineKind = "bill"
 			}
-			if rb["occ_expected"] != nil {
+			if rb["occ_expected"] != nil && cadence == "monthly" && !spec.ScaleFiveWeekends {
 				expected = toFloat(rb["occ_expected"])
 			} else {
-				expected = toFloat(rb["expected_amount"])
+				expected = scaled.MonthlyAmount
 			}
+			scaleNote = scaled.ScaleNote
 			actual = rb["occ_actual"]
 			isPaid = toBool(rb["occ_is_paid"])
 			if rb["occ_paid_date"] != nil {
@@ -546,6 +629,7 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 		} else {
 			lineKind = "sinking_fund"
 			expected = proratedMonthlyAmount(rb["expected_amount"], cadence)
+			scaleNote = scaled.ScaleNote
 			actual = nil
 			isPaid = false
 			paidDate = nil
@@ -577,18 +661,41 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 		var lineID int64
 		err := tx.QueryRow(ctx, `
 			INSERT INTO fin.monthly_budget_lines (
-				monthly_budget_id, recurring_bill_id, name, item_kind, cut_flexibility,
+				monthly_budget_id, recurring_bill_id, name, item_kind, cadence, amount_type,
+				schedule_mode, schedule_weekdays, schedule_nth, per_occurrence_amount,
+				match_pattern, match_min_amount, match_max_amount, match_day_tolerance,
+				scale_five_weekends, scale_note, cut_flexibility,
 				expected_amount, actual_amount, is_paid, paid_date, due_day,
 				account_id, funding_account_id, account_label, category_id, matched_transaction_id,
 				price_changed, previous_amount, sort_order, notes
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+			VALUES (
+				$1, $2, $3, $4, $5, $6,
+				$7, $8, $9, $10,
+				$11, $12, $13, $14,
+				$15, $16, $17,
+				$18, $19, $20, $21, $22,
+				$23, $24, $25, $26, $27,
+				$28, $29, $30, $31
+			)
 			RETURNING id
 		`,
 			mbID,
 			toInt64(rb["id"]),
 			toString(rb["name"]),
 			lineKind,
+			spec.Cadence,
+			spec.AmountType,
+			spec.ScheduleMode,
+			weekdaysToInt16(spec.ScheduleWeekdays),
+			rb["schedule_nth"],
+			rb["per_occurrence_amount"],
+			toString(rb["match_pattern"]),
+			rb["match_min_amount"],
+			rb["match_max_amount"],
+			mapInt(rb, "match_day_tolerance", 3),
+			spec.ScaleFiveWeekends,
+			scaleNote,
 			cutFlex,
 			round2(expected),
 			actual,
@@ -1080,11 +1187,70 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Invalid cadence: "+cadence)
 		return
 	}
-	itemKind := mapString(body, "item_kind", "bill")
-	if !validItemKinds[itemKind] {
+	itemKind, okKind := normalizeBudgetItemKind(mapString(body, "item_kind", "bill"))
+	if !okKind {
 		writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+itemKind)
 		return
 	}
+	amountType := strings.ToLower(mapString(body, "amount_type", ""))
+	if amountType == "" {
+		if itemKind == "variable_bucket" || mapBool(body, "is_variable", false) {
+			amountType = "variable"
+		} else {
+			amountType = "fixed"
+		}
+	}
+	if !validAmountTypes[amountType] {
+		writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+amountType)
+		return
+	}
+	if amountType == "variable" && itemKind == "bill" && (cadence == "monthly" || cadence == "weekly" || cadence == "biweekly") {
+		itemKind = "variable_bucket"
+	}
+	scheduleMode := strings.ToLower(mapString(body, "schedule_mode", ""))
+	if scheduleMode == "" {
+		if cadence == "weekly" || cadence == "biweekly" {
+			scheduleMode = "weekdays"
+		} else {
+			scheduleMode = "day_of_month"
+		}
+	}
+	if !validScheduleModes[scheduleMode] {
+		writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+scheduleMode)
+		return
+	}
+	scheduleWeekdays := weekdaysToInt16(parseWeekdaysFromAny(body["schedule_weekdays"]))
+	var scheduleNth any
+	if p := mapOptInt64(body, "schedule_nth"); p != nil {
+		if *p != -1 && (*p < 1 || *p > 5) {
+			writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1 (Last)")
+			return
+		}
+		scheduleNth = int16(*p)
+	}
+	var perOccAmt any
+	if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+		perOccAmt = round2(*p)
+	} else if cadence == "weekly" || cadence == "biweekly" {
+		if ea := round2(mapFloat(body, "expected_amount", 0)); ea > 0 {
+			perOccAmt = ea
+		}
+	}
+	var matchMinAmt, matchMaxAmt any
+	if p := mapOptFloat(body, "match_min_amount"); p != nil && *p >= 0 {
+		matchMinAmt = round2(*p)
+	}
+	if p := mapOptFloat(body, "match_max_amount"); p != nil && *p >= 0 {
+		matchMaxAmt = round2(*p)
+	}
+	matchDayTol := mapInt(body, "match_day_tolerance", 3)
+	if matchDayTol < 0 || matchDayTol > 14 {
+		matchDayTol = 3
+	}
+	scaleFiveWeekends := mapBool(body, "scale_five_weekends", false)
+	groupAll := mapBool(body, "group_all_matches", cadence == "weekly" || cadence == "biweekly")
+	isVariable := amountType == "variable" || itemKind == "variable_bucket" || mapBool(body, "is_variable", false)
+
 	cutFlex := mapString(body, "cut_flexibility", "essential")
 	if !validCutFlexibilities[cutFlex] {
 		writeErr(w, http.StatusBadRequest, "Invalid cut_flexibility: "+cutFlex)
@@ -1093,7 +1259,9 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 
 	var dueDay any
 	if _, hasDue := body["due_day"]; !hasDue {
-		dueDay = 1
+		if scheduleMode == "day_of_month" && cadence == "monthly" {
+			dueDay = 1
+		}
 	} else if p := mapOptInt64(body, "due_day"); p != nil {
 		if *p < 1 || *p > 31 {
 			writeErr(w, http.StatusBadRequest, "due_day must be between 1 and 31")
@@ -1122,16 +1290,33 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 
 	bill, err := queryRowMap(r.Context(), d.db, `
 		INSERT INTO fin.recurring_bills (
-			name, cadence, item_kind, cut_flexibility, expected_amount, due_day, renewal_date,
+			name, cadence, item_kind, amount_type, schedule_mode, schedule_weekdays, schedule_nth,
+			per_occurrence_amount, match_min_amount, match_max_amount, match_day_tolerance,
+			scale_five_weekends, cut_flexibility, expected_amount, due_day, renewal_date,
 			account_id, funding_account_id, account_label, category_id, match_pattern, group_all_matches,
 			is_variable, is_autopay, sort_order, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		VALUES (
+			$1, $2, $3, $4, $5, $6, $7,
+			$8, $9, $10, $11,
+			$12, $13, $14, $15, $16,
+			$17, $18, $19, $20, $21, $22,
+			$23, $24, $25, $26
+		)
 		RETURNING *
 	`,
 		name,
 		cadence,
 		itemKind,
+		amountType,
+		scheduleMode,
+		scheduleWeekdays,
+		scheduleNth,
+		perOccAmt,
+		matchMinAmt,
+		matchMaxAmt,
+		matchDayTol,
+		scaleFiveWeekends,
 		cutFlex,
 		round2(mapFloat(body, "expected_amount", 0)),
 		dueDay,
@@ -1141,8 +1326,8 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		mapString(body, "account_label", ""),
 		categoryID,
 		matchPattern,
-		mapBool(body, "group_all_matches", false),
-		mapBool(body, "is_variable", false),
+		groupAll,
+		isVariable,
 		mapBool(body, "is_autopay", true),
 		mapInt(body, "sort_order", 100),
 		mapString(body, "notes", ""),
@@ -1177,6 +1362,15 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 		"name",
 		"cadence",
 		"item_kind",
+		"amount_type",
+		"schedule_mode",
+		"schedule_weekdays",
+		"schedule_nth",
+		"per_occurrence_amount",
+		"match_min_amount",
+		"match_max_amount",
+		"match_day_tolerance",
+		"scale_five_weekends",
 		"cut_flexibility",
 		"expected_amount",
 		"due_day",
@@ -1224,12 +1418,61 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 			if raw == nil {
 				continue
 			}
-			s := strings.TrimSpace(toString(raw))
-			if !validItemKinds[s] {
+			s, okKind := normalizeBudgetItemKind(toString(raw))
+			if !okKind {
 				writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+s)
 				return
 			}
 			val = s
+		case "amount_type":
+			if raw == nil {
+				continue
+			}
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validAmountTypes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+s)
+				return
+			}
+			val = s
+		case "schedule_mode":
+			if raw == nil {
+				continue
+			}
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validScheduleModes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+s)
+				return
+			}
+			val = s
+		case "schedule_weekdays":
+			val = weekdaysToInt16(parseWeekdaysFromAny(raw))
+		case "schedule_nth":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				n := int(toInt64(raw))
+				if n != -1 && (n < 1 || n > 5) {
+					writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1")
+					return
+				}
+				val = int16(n)
+			}
+		case "per_occurrence_amount", "match_min_amount", "match_max_amount":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				val = round2(math.Max(0, toFloat(raw)))
+			}
+		case "match_day_tolerance":
+			if raw == nil {
+				val = 3
+			} else {
+				tol := int(toInt64(raw))
+				if tol < 0 || tol > 14 {
+					tol = 3
+				}
+				val = tol
+			}
 		case "cut_flexibility":
 			if raw == nil {
 				continue
@@ -1264,7 +1507,7 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 			} else {
 				val = nil
 			}
-		case "group_all_matches", "is_variable", "is_autopay", "is_active":
+		case "group_all_matches", "is_variable", "is_autopay", "is_active", "scale_five_weekends":
 			if raw == nil {
 				continue
 			}
@@ -1410,23 +1653,25 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 
 		for _, item := range previewRows {
 			cadence := toString(item["cadence"])
-			kind := toString(item["item_kind"])
-			if kind == "" {
-				kind = "bill"
-			}
-			if cadence != "monthly" || kind == "sinking_fund" {
+			kind, _ := normalizeBudgetItemKind(toString(item["item_kind"]))
+			spec := buildScheduleSpecFromMap(item)
+			scaled := ComputeScaledMonthlyAmount(spec, monthStart)
+			item["scale_note"] = scaled.ScaleNote
+			item["scheduled_dates"] = scaled.ScheduledISOs
+			item["occurrence_count"] = scaled.OccurrenceCount
+			item["amount_type"] = spec.AmountType
+			if kind == "sinking_fund" || (cadence != "monthly" && cadence != "weekly" && cadence != "biweekly") {
 				prorated := proratedMonthlyAmount(item["expected_amount"], cadence)
 				item["monthly_prorated"] = prorated
 				sinkingPreview += prorated
 				previewSinking = append(previewSinking, item)
-			} else if kind == "variable_bucket" {
-				bucketsPreview += toFloat(item["expected_amount"])
+			} else if kind == "variable_bucket" || spec.AmountType == "variable" {
+				item["expected_amount"] = scaled.MonthlyAmount
+				bucketsPreview += scaled.MonthlyAmount
 				previewBuckets = append(previewBuckets, item)
-			} else if kind == "progressive" {
-				progressivePreview += toFloat(item["expected_amount"])
-				previewProgressive = append(previewProgressive, item)
 			} else {
-				unpaidPreview += toFloat(item["expected_amount"])
+				item["expected_amount"] = scaled.MonthlyAmount
+				unpaidPreview += scaled.MonthlyAmount
 				previewBills = append(previewBills, item)
 			}
 		}
@@ -1707,7 +1952,19 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		item["linked_count"] = len(lineLinks)
 		item["group_all_matches"] = toBool(item["group_all_matches"])
 
-		kind := toString(item["item_kind"])
+		kind, _ := normalizeBudgetItemKind(toString(item["item_kind"]))
+		item["item_kind"] = kind
+		spec := buildScheduleSpecFromMap(item)
+		scaled := ComputeScaledMonthlyAmount(spec, monthStart)
+		item["cadence"] = spec.Cadence
+		item["amount_type"] = spec.AmountType
+		item["schedule_mode"] = spec.ScheduleMode
+		item["schedule_weekdays"] = spec.ScheduleWeekdays
+		item["scheduled_dates"] = scaled.ScheduledISOs
+		item["occurrence_count"] = scaled.OccurrenceCount
+		if strings.TrimSpace(toString(item["scale_note"])) == "" && scaled.ScaleNote != "" {
+			item["scale_note"] = scaled.ScaleNote
+		}
 		expected := round2(toFloat(item["expected_amount"]))
 		linkedPaid := sumLinkedPaid(lineLinks)
 		manualPaid := round2(math.Max(0, toFloat(item["manual_paid_amount"])))
@@ -1734,43 +1991,6 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		item["funding_account_type"] = fundType
 
 		switch kind {
-		case "progressive":
-			metrics := ComputeProgressiveLineMetrics(ProgressiveLineInput{
-				ExpectedAmount:             expected,
-				LinkedPaidTotal:            linkedPaid,
-				ManualPaidAmount:           manualPaid,
-				EstimatedRemainingOverride: estRemOverride,
-			})
-			progressiveExpectedTotal += metrics.EffectiveBudget
-			progressivePaidTotal += metrics.TotalPaid
-			progressiveRemainingTotal += metrics.Remaining
-
-			item["linked_paid_total"] = metrics.LinkedPaidTotal
-			item["manual_paid_amount"] = metrics.ManualPaidAmount
-			item["total_paid"] = metrics.TotalPaid
-			item["spent"] = metrics.TotalPaid
-			item["remaining"] = metrics.Remaining
-			item["overage"] = metrics.Overage
-			item["effective_budget"] = metrics.EffectiveBudget
-			item["pct_used"] = metrics.PctUsed
-			item["has_remaining_override"] = metrics.HasRemainingOverride
-			progressiveItems = append(progressiveItems, item)
-
-			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
-				ID:                   lid,
-				Name:                 toString(item["name"]),
-				ItemKind:             kind,
-				FundingAccountID:     fundID,
-				AccountCode:          fundCode,
-				AccountName:          fundName,
-				AccountType:          fundType,
-				Budgeted:             metrics.EffectiveBudget,
-				Paid:                 metrics.TotalPaid,
-				Remaining:            metrics.Remaining,
-				IsPaid:               metrics.Remaining <= 0.005,
-				HasRemainingOverride: metrics.HasRemainingOverride,
-			})
-
 		case "variable_bucket":
 			catIDs := resolveBucketCategoryIDs(toString(item["name"]), item["category_id"], catByLowerName)
 			sortedCatIDs := make([]int64, 0, len(catIDs))
@@ -2240,11 +2460,75 @@ func (d *Domain) handleAddMonthlyBudgetLine(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "name is required (1-140 chars)")
 		return
 	}
-	itemKind := mapString(body, "item_kind", "bill")
-	if !validItemKinds[itemKind] {
+	itemKind, okKind := normalizeBudgetItemKind(mapString(body, "item_kind", "bill"))
+	if !okKind {
 		writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+itemKind)
 		return
 	}
+	cadence := strings.ToLower(mapString(body, "cadence", "monthly"))
+	if !validCadences[cadence] {
+		writeErr(w, http.StatusBadRequest, "Invalid cadence: "+cadence)
+		return
+	}
+	amountType := strings.ToLower(mapString(body, "amount_type", ""))
+	if amountType == "" {
+		if itemKind == "variable_bucket" {
+			amountType = "variable"
+		} else {
+			amountType = "fixed"
+		}
+	}
+	if !validAmountTypes[amountType] {
+		writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+amountType)
+		return
+	}
+	if amountType == "variable" && itemKind == "bill" && (cadence == "monthly" || cadence == "weekly" || cadence == "biweekly") {
+		itemKind = "variable_bucket"
+	}
+	scheduleMode := strings.ToLower(mapString(body, "schedule_mode", ""))
+	if scheduleMode == "" {
+		if cadence == "weekly" || cadence == "biweekly" {
+			scheduleMode = "weekdays"
+		} else {
+			scheduleMode = "day_of_month"
+		}
+	}
+	if !validScheduleModes[scheduleMode] {
+		writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+scheduleMode)
+		return
+	}
+	scheduleWeekdays := parseWeekdaysFromAny(body["schedule_weekdays"])
+	var scheduleNth any
+	var scheduleNthPtr *int
+	if p := mapOptInt64(body, "schedule_nth"); p != nil {
+		if *p != -1 && (*p < 1 || *p > 5) {
+			writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1")
+			return
+		}
+		v := int(*p)
+		scheduleNth = int16(v)
+		scheduleNthPtr = &v
+	}
+	var perOccArg any
+	var perOccPtr *float64
+	if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+		v := round2(*p)
+		perOccArg = v
+		perOccPtr = &v
+	}
+	var matchMinArg, matchMaxArg any
+	if p := mapOptFloat(body, "match_min_amount"); p != nil && *p >= 0 {
+		matchMinArg = round2(*p)
+	}
+	if p := mapOptFloat(body, "match_max_amount"); p != nil && *p >= 0 {
+		matchMaxArg = round2(*p)
+	}
+	matchDayTol := mapInt(body, "match_day_tolerance", 3)
+	if matchDayTol < 0 || matchDayTol > 14 {
+		matchDayTol = 3
+	}
+	scaleFiveWeekends := mapBool(body, "scale_five_weekends", false)
+	matchPattern := mapString(body, "match_pattern", "")
 	cutFlex := mapString(body, "cut_flexibility", "essential")
 	if !validCutFlexibilities[cutFlex] {
 		writeErr(w, http.StatusBadRequest, "Invalid cut_flexibility: "+cutFlex)
@@ -2308,7 +2592,38 @@ func (d *Domain) handleAddMonthlyBudgetLine(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	expected := round2(mapFloat(body, "expected_amount", 0))
+	var targetMonthStart time.Time
+	_ = tx.QueryRow(ctx, "SELECT budget_month FROM fin.monthly_budgets WHERE id = $1", mbID).Scan(&targetMonthStart)
+	if targetMonthStart.IsZero() {
+		targetMonthStart = currentMonthStart()
+	}
+
+	var dueDayPtr *int
+	if dueDay != nil {
+		dd := dueDay.(int)
+		dueDayPtr = &dd
+	}
+	rawExpected := round2(mapFloat(body, "expected_amount", 0))
+	if perOccPtr == nil && (cadence == "weekly" || cadence == "biweekly") && rawExpected > 0 {
+		v := rawExpected
+		perOccPtr = &v
+		perOccArg = v
+	}
+	scaled := ComputeScaledMonthlyAmount(ScheduleBudgetSpec{
+		Cadence:             cadence,
+		AmountType:          amountType,
+		ExpectedAmount:      rawExpected,
+		PerOccurrenceAmount: perOccPtr,
+		DueDay:              dueDayPtr,
+		ScheduleMode:        scheduleMode,
+		ScheduleWeekdays:    scheduleWeekdays,
+		ScheduleNth:         scheduleNthPtr,
+		ScaleFiveWeekends:   scaleFiveWeekends,
+	}, targetMonthStart)
+	expected := rawExpected
+	if cadence == "weekly" || cadence == "biweekly" || scaleFiveWeekends {
+		expected = scaled.MonthlyAmount
+	}
 	isPaid := mapBool(body, "is_paid", false)
 	paidDate := mapOptDate(body, "paid_date")
 	if paidDate == nil && isPaid {
@@ -2333,17 +2648,40 @@ func (d *Domain) handleAddMonthlyBudgetLine(w http.ResponseWriter, r *http.Reque
 
 	line, err := budgetQueryMap(ctx, tx, `
 		INSERT INTO fin.monthly_budget_lines (
-			monthly_budget_id, name, item_kind, cut_flexibility, expected_amount,
+			monthly_budget_id, name, item_kind, cadence, amount_type,
+			schedule_mode, schedule_weekdays, schedule_nth, per_occurrence_amount,
+			match_pattern, match_min_amount, match_max_amount, match_day_tolerance,
+			scale_five_weekends, scale_note, cut_flexibility, expected_amount,
 			actual_amount, manual_paid_amount, estimated_remaining_override,
 			is_paid, paid_date, due_day, account_id, funding_account_id, account_label,
 			category_id, sort_order, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9,
+			$10, $11, $12, $13,
+			$14, $15, $16, $17,
+			$18, $19, $20,
+			$21, $22, $23, $24, $25, $26,
+			$27, $28, $29
+		)
 		RETURNING *
 	`,
 		mbID,
 		name,
 		itemKind,
+		cadence,
+		amountType,
+		scheduleMode,
+		weekdaysToInt16(scheduleWeekdays),
+		scheduleNth,
+		perOccArg,
+		matchPattern,
+		matchMinArg,
+		matchMaxArg,
+		matchDayTol,
+		scaleFiveWeekends,
+		scaled.ScaleNote,
 		cutFlex,
 		expected,
 		actual,
@@ -2387,6 +2725,18 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 	allowedCols := []string{
 		"name",
 		"item_kind",
+		"cadence",
+		"amount_type",
+		"schedule_mode",
+		"schedule_weekdays",
+		"schedule_nth",
+		"per_occurrence_amount",
+		"match_pattern",
+		"match_min_amount",
+		"match_max_amount",
+		"match_day_tolerance",
+		"scale_five_weekends",
+		"scale_note",
 		"cut_flexibility",
 		"expected_amount",
 		"actual_amount",
@@ -2414,12 +2764,64 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 		var val any
 		switch col {
 		case "item_kind":
-			s := strings.TrimSpace(toString(raw))
-			if !validItemKinds[s] {
+			s, okKind := normalizeBudgetItemKind(toString(raw))
+			if !okKind {
 				writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+s)
 				return
 			}
 			val = s
+		case "cadence":
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validCadences[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid cadence: "+s)
+				return
+			}
+			val = s
+		case "amount_type":
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validAmountTypes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+s)
+				return
+			}
+			val = s
+		case "schedule_mode":
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validScheduleModes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+s)
+				return
+			}
+			val = s
+		case "schedule_weekdays":
+			val = weekdaysToInt16(parseWeekdaysFromAny(raw))
+		case "schedule_nth":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				n := int(toInt64(raw))
+				if n != -1 && (n < 1 || n > 5) {
+					writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1")
+					return
+				}
+				val = int16(n)
+			}
+		case "per_occurrence_amount", "match_min_amount", "match_max_amount":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				val = round2(math.Max(0, toFloat(raw)))
+			}
+		case "match_day_tolerance":
+			if raw == nil {
+				val = 3
+			} else {
+				tol := int(toInt64(raw))
+				if tol < 0 || tol > 14 {
+					tol = 3
+				}
+				val = tol
+			}
+		case "scale_five_weekends":
+			val = toBool(raw)
 		case "cut_flexibility":
 			s := strings.TrimSpace(toString(raw))
 			if !validCutFlexibilities[s] {
@@ -2427,7 +2829,7 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 				return
 			}
 			val = s
-		case "name", "account_label", "notes":
+		case "name", "account_label", "match_pattern", "scale_note", "notes":
 			if raw == nil {
 				val = ""
 			} else {
@@ -2943,15 +3345,23 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 	for _, item := range rows {
 		item["group_all_matches"] = toBool(item["group_all_matches"])
 		cadence := toString(item["cadence"])
-		kind := toString(item["item_kind"])
-		if kind == "" {
-			kind = "bill"
-		}
+		kind, _ := normalizeBudgetItemKind(toString(item["item_kind"]))
+		item["item_kind"] = kind
+		spec := buildScheduleSpecFromMap(item)
+		scaled := ComputeScaledMonthlyAmount(spec, currentMonthStart())
+		item["amount_type"] = spec.AmountType
+		item["schedule_mode"] = spec.ScheduleMode
+		item["schedule_weekdays"] = spec.ScheduleWeekdays
+		item["scale_note"] = scaled.ScaleNote
+		item["scheduled_dates"] = scaled.ScheduledISOs
 		flex := toString(item["cut_flexibility"])
 		if flex == "" {
 			flex = "essential"
 		}
 		monthlyEq := proratedMonthlyAmount(item["expected_amount"], cadence)
+		if cadence == "weekly" || cadence == "biweekly" || spec.ScaleFiveWeekends {
+			monthlyEq = scaled.MonthlyAmount
+		}
 		item["monthly_equivalent"] = monthlyEq
 
 		var linkHealth string
@@ -2977,17 +3387,14 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 			essentialTotal += monthlyEq
 		}
 
-		if kind == "progressive" {
-			progressiveTotal += monthlyEq
-			progressiveItems = append(progressiveItems, item)
-		} else if kind == "variable_bucket" {
-			variableBucketsTotal += monthlyEq
-			variableBuckets = append(variableBuckets, item)
-		} else if kind == "sinking_fund" || cadence != "monthly" {
+		if kind == "sinking_fund" || (cadence != "monthly" && cadence != "weekly" && cadence != "biweekly") {
 			sinkingAnnualTotal += round2(monthlyEq * 12.0)
 			sinkingMonthlyProrated += monthlyEq
 			item["monthly_prorated"] = monthlyEq
 			sinkingFunds = append(sinkingFunds, item)
+		} else if kind == "variable_bucket" || spec.AmountType == "variable" {
+			variableBucketsTotal += monthlyEq
+			variableBuckets = append(variableBuckets, item)
 		} else {
 			monthlyBillsTotal += monthlyEq
 			bills = append(bills, item)
@@ -3923,15 +4330,60 @@ func (d *Domain) handleAddAlternateBudgetItem(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "name is required (1-140 chars)")
 		return
 	}
-	itemKind := mapString(body, "item_kind", "bill")
-	if !validItemKinds[itemKind] {
+	itemKind, okKind := normalizeBudgetItemKind(mapString(body, "item_kind", "bill"))
+	if !okKind {
 		writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+itemKind)
 		return
 	}
-	cadence := mapString(body, "cadence", "monthly")
+	cadence := strings.ToLower(mapString(body, "cadence", "monthly"))
 	if !validCadences[cadence] {
 		writeErr(w, http.StatusBadRequest, "Invalid cadence: "+cadence)
 		return
+	}
+	amountType := strings.ToLower(mapString(body, "amount_type", ""))
+	if amountType == "" {
+		if itemKind == "variable_bucket" {
+			amountType = "variable"
+		} else {
+			amountType = "fixed"
+		}
+	}
+	if !validAmountTypes[amountType] {
+		writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+amountType)
+		return
+	}
+	scheduleMode := strings.ToLower(mapString(body, "schedule_mode", "day_of_month"))
+	if !validScheduleModes[scheduleMode] {
+		writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+scheduleMode)
+		return
+	}
+	scheduleWeekdays := weekdaysToInt16(parseWeekdaysFromAny(body["schedule_weekdays"]))
+	var scheduleNth any
+	if p := mapOptInt64(body, "schedule_nth"); p != nil {
+		if *p != -1 && (*p < 1 || *p > 5) {
+			writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1")
+			return
+		}
+		scheduleNth = int16(*p)
+	}
+	var perOccArg, matchMinArg, matchMaxArg any
+	if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+		perOccArg = round2(*p)
+	}
+	if p := mapOptFloat(body, "match_min_amount"); p != nil && *p >= 0 {
+		matchMinArg = round2(*p)
+	}
+	if p := mapOptFloat(body, "match_max_amount"); p != nil && *p >= 0 {
+		matchMaxArg = round2(*p)
+	}
+	matchDayTol := mapInt(body, "match_day_tolerance", 3)
+	if matchDayTol < 0 || matchDayTol > 14 {
+		matchDayTol = 3
+	}
+	scaleFiveWeekends := mapBool(body, "scale_five_weekends", false)
+	var fundingAcctArg any
+	if p := mapOptInt64(body, "funding_account_id"); p != nil {
+		fundingAcctArg = *p
 	}
 	cutFlex := mapString(body, "cut_flexibility", "essential")
 	if !validCutFlexibilities[cutFlex] {
@@ -3976,10 +4428,20 @@ func (d *Domain) handleAddAlternateBudgetItem(w http.ResponseWriter, r *http.Req
 	item, err := budgetQueryMap(ctx, tx, `
 		INSERT INTO fin.alternate_budget_items (
 			alternate_budget_id, source_recurring_bill_id, name, item_kind,
-			cadence, cut_flexibility, expected_amount, account_label,
+			cadence, amount_type, schedule_mode, schedule_weekdays, schedule_nth,
+			per_occurrence_amount, match_pattern, match_min_amount, match_max_amount,
+			match_day_tolerance, scale_five_weekends, funding_account_id,
+			cut_flexibility, expected_amount, account_label,
 			category_id, due_day, is_enabled, sort_order, notes
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES (
+			$1, $2, $3, $4,
+			$5, $6, $7, $8, $9,
+			$10, $11, $12, $13,
+			$14, $15, $16,
+			$17, $18, $19,
+			$20, $21, $22, $23, $24
+		)
 		RETURNING *
 	`,
 		altID,
@@ -3987,6 +4449,17 @@ func (d *Domain) handleAddAlternateBudgetItem(w http.ResponseWriter, r *http.Req
 		name,
 		itemKind,
 		cadence,
+		amountType,
+		scheduleMode,
+		scheduleWeekdays,
+		scheduleNth,
+		perOccArg,
+		mapString(body, "match_pattern", ""),
+		matchMinArg,
+		matchMaxArg,
+		matchDayTol,
+		scaleFiveWeekends,
+		fundingAcctArg,
 		cutFlex,
 		round2(mapFloat(body, "expected_amount", 0)),
 		mapString(body, "account_label", ""),
@@ -4030,6 +4503,17 @@ func (d *Domain) handleUpdateAlternateBudgetItem(w http.ResponseWriter, r *http.
 		"name",
 		"item_kind",
 		"cadence",
+		"amount_type",
+		"schedule_mode",
+		"schedule_weekdays",
+		"schedule_nth",
+		"per_occurrence_amount",
+		"match_pattern",
+		"match_min_amount",
+		"match_max_amount",
+		"match_day_tolerance",
+		"scale_five_weekends",
+		"funding_account_id",
 		"cut_flexibility",
 		"expected_amount",
 		"account_label",
@@ -4052,19 +4536,66 @@ func (d *Domain) handleUpdateAlternateBudgetItem(w http.ResponseWriter, r *http.
 		var val any
 		switch col {
 		case "item_kind":
-			s := strings.TrimSpace(toString(raw))
-			if !validItemKinds[s] {
+			s, okKind := normalizeBudgetItemKind(toString(raw))
+			if !okKind {
 				writeErr(w, http.StatusBadRequest, "Invalid item_kind: "+s)
 				return
 			}
 			val = s
 		case "cadence":
-			s := strings.TrimSpace(toString(raw))
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
 			if !validCadences[s] {
 				writeErr(w, http.StatusBadRequest, "Invalid cadence: "+s)
 				return
 			}
 			val = s
+		case "amount_type":
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validAmountTypes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid amount_type: "+s)
+				return
+			}
+			val = s
+		case "schedule_mode":
+			s := strings.ToLower(strings.TrimSpace(toString(raw)))
+			if !validScheduleModes[s] {
+				writeErr(w, http.StatusBadRequest, "Invalid schedule_mode: "+s)
+				return
+			}
+			val = s
+		case "schedule_weekdays":
+			val = weekdaysToInt16(parseWeekdaysFromAny(raw))
+		case "schedule_nth":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				n := int(toInt64(raw))
+				if n != -1 && (n < 1 || n > 5) {
+					writeErr(w, http.StatusBadRequest, "schedule_nth must be 1-5 or -1")
+					return
+				}
+				val = int16(n)
+			}
+		case "per_occurrence_amount", "match_min_amount", "match_max_amount":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				val = round2(math.Max(0, toFloat(raw)))
+			}
+		case "match_day_tolerance":
+			tol := int(toInt64(raw))
+			if tol < 0 || tol > 14 {
+				tol = 3
+			}
+			val = tol
+		case "scale_five_weekends":
+			val = toBool(raw)
+		case "funding_account_id":
+			if p := mapOptInt64(body, "funding_account_id"); p != nil {
+				val = *p
+			} else {
+				val = nil
+			}
 		case "cut_flexibility":
 			s := strings.TrimSpace(toString(raw))
 			if !validCutFlexibilities[s] {
@@ -4079,7 +4610,7 @@ func (d *Domain) handleUpdateAlternateBudgetItem(w http.ResponseWriter, r *http.
 				return
 			}
 			val = s
-		case "account_label", "notes":
+		case "account_label", "match_pattern", "notes":
 			if raw == nil {
 				val = ""
 			} else {

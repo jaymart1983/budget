@@ -1905,13 +1905,15 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 		monthlyBudgetID = &id
 	}
 
-	// 1. Ensure occurrence rows exist for all active monthly bills
+	// 1. Ensure occurrence rows exist for all active monthly/weekly/biweekly bills & auto-matched variable lines
 	activeBills, err := queryRowsMaps(ctx, d.db, `
-		SELECT id, name, expected_amount, due_day, account_id, match_pattern, is_variable
+		SELECT id, name, expected_amount, due_day, account_id, match_pattern, is_variable,
+		       cadence, amount_type, schedule_mode, schedule_weekdays, schedule_nth,
+		       per_occurrence_amount, scale_five_weekends
 		FROM fin.recurring_bills
 		WHERE is_active = TRUE
-		  AND cadence = 'monthly'
-		  AND item_kind = 'bill'
+		  AND cadence IN ('monthly', 'weekly', 'biweekly')
+		  AND (item_kind = 'bill' OR (item_kind = 'variable_bucket' AND TRIM(COALESCE(match_pattern, '')) <> ''))
 		ORDER BY sort_order ASC, id ASC
 	`)
 	if err != nil {
@@ -1920,23 +1922,28 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 
 	occurrencesEnsured := 0
 	for _, bill := range activeBills {
+		scaled := ComputeScaledMonthlyAmount(buildScheduleSpecFromMap(bill), monthStart)
 		if _, err := d.db.Exec(ctx, `
 			INSERT INTO fin.recurring_bill_occurrences (recurring_bill_id, budget_month, expected_amount)
 			VALUES ($1, $2, $3)
 			ON CONFLICT (recurring_bill_id, budget_month) DO NOTHING
-		`, toInt64(bill["id"]), monthStart, toFloat(bill["expected_amount"])); err != nil {
+		`, toInt64(bill["id"]), monthStart, scaled.MonthlyAmount); err != nil {
 			return nil, err
 		}
 		occurrencesEnsured++
 	}
 
-	// 2. Load unmatched occurrences plus all group_all_matches bills
+	// 2. Load unmatched occurrences plus all multi-entry (weekly/biweekly/variable/group_all_matches) bills
 	unmatchedOccs, err := queryRowsMaps(ctx, d.db, `
 		SELECT o.id AS occ_id, o.recurring_bill_id, o.expected_amount,
 		       o.matched_transaction_id AS occ_matched_tx_id,
 		       o.is_paid AS occ_is_paid,
 		       b.expected_amount AS bill_expected_amount,
 		       b.name, b.due_day, b.account_id, b.match_pattern, b.is_variable,
+		       b.item_kind, b.cadence, b.amount_type, b.schedule_mode, b.schedule_weekdays,
+		       b.schedule_nth, b.per_occurrence_amount, b.match_min_amount, b.match_max_amount,
+		       COALESCE(b.match_day_tolerance, 3) AS match_day_tolerance,
+		       COALESCE(b.scale_five_weekends, FALSE) AS scale_five_weekends,
 		       COALESCE(b.group_all_matches, FALSE) AS group_all_matches
 		FROM fin.recurring_bill_occurrences o
 		JOIN fin.recurring_bills b ON b.id = o.recurring_bill_id
@@ -1944,9 +1951,11 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 		  AND (
 		      (o.matched_transaction_id IS NULL AND o.is_paid = FALSE)
 		      OR COALESCE(b.group_all_matches, FALSE) = TRUE
+		      OR b.cadence IN ('weekly', 'biweekly')
+		      OR b.item_kind = 'variable_bucket'
 		  )
 		  AND b.is_active = TRUE
-		  AND b.item_kind = 'bill'
+		  AND (b.item_kind = 'bill' OR (b.item_kind = 'variable_bucket' AND TRIM(COALESCE(b.match_pattern, '')) <> ''))
 		ORDER BY b.sort_order ASC, b.id ASC
 	`, monthStart)
 	if err != nil {
@@ -1992,9 +2001,33 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 		billName := toString(occ["name"])
 		expected := math.Abs(round2(toFloat(occ["expected_amount"])))
 		billExpected := math.Abs(round2(toFloat(occ["bill_expected_amount"])))
-		isVariable := toBool(occ["is_variable"])
-		groupAll := toBool(occ["group_all_matches"])
+		isVariable := toBool(occ["is_variable"]) || toString(occ["amount_type"]) == "variable" || toString(occ["item_kind"]) == "variable_bucket"
+		cadence := strings.ToLower(toString(occ["cadence"]))
+		groupAll := toBool(occ["group_all_matches"]) || cadence == "weekly" || cadence == "biweekly" || toString(occ["item_kind"]) == "variable_bucket"
 		matchPattern := strings.TrimSpace(toString(occ["match_pattern"]))
+		var minAmt, maxAmt *float64
+		if occ["match_min_amount"] != nil {
+			v := round2(toFloat(occ["match_min_amount"]))
+			minAmt = &v
+		}
+		if occ["match_max_amount"] != nil {
+			v := round2(toFloat(occ["match_max_amount"]))
+			maxAmt = &v
+		}
+		dayTol := int(toInt64(occ["match_day_tolerance"]))
+		if occ["match_day_tolerance"] == nil {
+			dayTol = 3
+		}
+		schedSpec := buildScheduleSpecFromMap(occ)
+		schedRule := ScheduleMatchRule{
+			Name:         billName,
+			MatchPattern: matchPattern,
+			MinAmount:    minAmt,
+			MaxAmount:    maxAmt,
+			DayTolerance: dayTol,
+			Schedule:     schedSpec,
+		}
+		hasScheduleOrBounds := cadence == "weekly" || cadence == "biweekly" || schedSpec.ScheduleMode == "nth_weekday" || minAmt != nil || maxAmt != nil
 		var billAccountID *int64
 		if occ["account_id"] != nil {
 			v := toInt64(occ["account_id"])
@@ -2014,22 +2047,37 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 					continue
 				}
 				txDate := parseDateOrToday(toString(tx["posted_date"]))
-				if txDate.Before(monthStart) || !txDate.Before(monthEnd) {
-					continue
-				}
 				if toBool(tx["is_transfer"]) && matchPattern == "" {
 					continue
 				}
-				txText := strings.TrimSpace(toString(tx["merchant_name"]) + " " + toString(tx["description"]))
-				if matchPattern != "" {
-					if !recPatternMatches(matchPattern, txText) {
+				if hasScheduleOrBounds && matchPattern != "" {
+					cand := MatchTxCandidate{
+						ID:           txID,
+						PostedDate:   txDate,
+						Amount:       toFloat(tx["amount"]),
+						MerchantName: toString(tx["merchant_name"]),
+						Description:  toString(tx["description"]),
+						AccountID:    toInt64(tx["account_id"]),
+						IsTransfer:   toBool(tx["is_transfer"]),
+					}
+					if !TransactionMatchesScheduleRule(cand, schedRule, monthStart) {
 						continue
 					}
 				} else {
-					s1 := recMerchantSimilarity(billName, toString(tx["merchant_name"]))
-					s2 := recMerchantSimilarity(billName, txText)
-					if math.Max(s1, s2) < 0.75 {
+					if txDate.Before(monthStart) || !txDate.Before(monthEnd) {
 						continue
+					}
+					txText := strings.TrimSpace(toString(tx["merchant_name"]) + " " + toString(tx["description"]))
+					if matchPattern != "" {
+						if !recPatternMatches(matchPattern, txText) {
+							continue
+						}
+					} else {
+						s1 := recMerchantSimilarity(billName, toString(tx["merchant_name"]))
+						s2 := recMerchantSimilarity(billName, txText)
+						if math.Max(s1, s2) < 0.75 {
+							continue
+						}
 					}
 				}
 				groupedTxs = append(groupedTxs, tx)

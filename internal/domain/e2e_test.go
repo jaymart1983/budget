@@ -1857,6 +1857,32 @@ func TestPostgresE2E(t *testing.T) {
 	if recTaxTXF.Code != http.StatusOK || !strings.Contains(recTaxTXF.Body.String(), "V042") {
 		t.Fatalf("GET /api/taxes/2026/export/txf failed: %d %s", recTaxTXF.Code, recTaxTXF.Body.String())
 	}
+
+	// 16. Verify migration 0029 Multi-Flow Event Automation Engine (/api/flows/*)
+	recFlows := doReq(http.MethodGet, "/api/flows", "")
+	if recFlows.Code != http.StatusOK || !strings.Contains(recFlows.Body.String(), `"surplus_cashflow"`) {
+		t.Fatalf("GET /api/flows expected locked surplus_cashflow tab, got %d %s", recFlows.Code, recFlows.Body.String())
+	}
+	recCreateFlow := doReq(http.MethodPost, "/api/flows", `{"template":"uncategorized_cc_alert"}`)
+	if recCreateFlow.Code != http.StatusCreated {
+		t.Fatalf("POST /api/flows failed: %d %s", recCreateFlow.Code, recCreateFlow.Body.String())
+	}
+	var createFlowResp struct {
+		Flow struct {
+			ID string `json:"id"`
+		} `json:"flow"`
+	}
+	if err := json.Unmarshal(recCreateFlow.Body.Bytes(), &createFlowResp); err != nil || createFlowResp.Flow.ID == "" {
+		t.Fatalf("parse created flow ID failed: %v %s", err, recCreateFlow.Body.String())
+	}
+	recTestFlow := doReq(http.MethodPost, "/api/flows/"+createFlowResp.Flow.ID+"/test", `{"days":30}`)
+	if recTestFlow.Code != http.StatusOK || !strings.Contains(recTestFlow.Body.String(), `"dry_run":true`) {
+		t.Fatalf("POST /api/flows/{id}/test failed: %d %s", recTestFlow.Code, recTestFlow.Body.String())
+	}
+	recFlowRuns := doReq(http.MethodGet, "/api/flows/"+createFlowResp.Flow.ID+"/runs", "")
+	if recFlowRuns.Code != http.StatusOK || !strings.Contains(recFlowRuns.Body.String(), `"dry_run"`) {
+		t.Fatalf("GET /api/flows/{id}/runs failed: %d %s", recFlowRuns.Code, recFlowRuns.Body.String())
+	}
 }
 
 func extractID(m map[string]any) int64 {

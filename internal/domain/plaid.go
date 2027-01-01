@@ -952,6 +952,7 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var syncedTxIDs []int64
 	upsertPlaidTx := func(raw map[string]any) (bool, error) {
 		pAcctID := toString(raw["account_id"])
 		finAcctID, ok := acctByPlaid[pAcctID]
@@ -992,6 +993,7 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 			var mp *int64
 			if matchedID > 0 {
 				mp = &matchedID
+				syncedTxIDs = append(syncedTxIDs, matchedID)
 			}
 			_ = upsertAccountSourceTransaction(ctx, tx, AccountSourceTxInput{
 				AccountID:            finAcctID,
@@ -1215,6 +1217,11 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 	// Run auto-categorization & recurring bill auto-matcher asynchronously/inline
 	if addedCount > 0 || modifiedCount > 0 {
 		_, _ = d.reconcileTransactionsAndRules(ctx)
+	}
+	// Evaluate transaction automation flows on newly synced/updated transactions
+	// (strict 7-day lookback guard & per-(flow, tx) dedup prevent historical backfill spam)
+	if len(syncedTxIDs) > 0 {
+		d.EvaluateTransactionFlows(ctx, nil, syncedTxIDs)
 	}
 
 	return map[string]any{

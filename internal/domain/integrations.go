@@ -1361,6 +1361,7 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		holdingsSynced++
 	}
 
+	var syncedTxIDs []int64
 	for _, t := range data.Transactions {
 		acctID, ok := acctIDByExt[t.AccountExternalID]
 		if !ok {
@@ -1396,6 +1397,7 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		var matchedPtr *int64
 		if ledgerTxID > 0 {
 			matchedPtr = &ledgerTxID
+			syncedTxIDs = append(syncedTxIDs, ledgerTxID)
 		}
 		_ = upsertAccountSourceTransaction(ctx, tx, AccountSourceTxInput{
 			AccountID:            acctID,
@@ -1482,6 +1484,10 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 
 	if err := tx.Commit(ctx); err != nil {
 		return failRun(err)
+	}
+
+	if len(syncedTxIDs) > 0 {
+		d.EvaluateTransactionFlows(ctx, nil, syncedTxIDs)
 	}
 
 	return map[string]any{

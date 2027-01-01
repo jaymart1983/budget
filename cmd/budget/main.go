@@ -15,6 +15,7 @@ import (
 	"github.com/jaymart1983/budget/internal/domain"
 	webassets "github.com/jaymart1983/budget/web"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/comms"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/db"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
@@ -92,6 +93,7 @@ func main() {
 
 	broker := sse.NewBroker()
 	notifSvc := notify.NewService(broker, cfg.VAPIDPublicKey)
+	commsSvc := comms.NewService(cfg, logger)
 	scheduler := jobs.NewScheduler(logger)
 
 	mediaStore, err := media.NewStore(cfg, cfg.MediaDir, 25<<20)
@@ -117,6 +119,7 @@ func main() {
 		Auth:       authSvc,
 		MCP:        mcpSrv,
 		SSE:        broker,
+		Comms:      commsSvc,
 		Jobs:       scheduler,
 		Media:      mediaStore,
 		Logger:     logger,

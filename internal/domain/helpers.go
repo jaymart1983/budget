@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/comms"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
@@ -43,6 +44,7 @@ type Deps struct {
 	Auth       *auth.Service
 	MCP        *mcp.Server
 	SSE        *sse.Broker
+	Comms      *comms.Service
 	Jobs       *jobs.Scheduler
 	Media      *media.Store
 	Logger     *slog.Logger
@@ -58,6 +60,7 @@ type Domain struct {
 	auth       *auth.Service
 	mcp        *mcp.Server
 	sse        *sse.Broker
+	comms      *comms.Service
 	jobs       *jobs.Scheduler
 	media      *media.Store
 	logger     *slog.Logger
@@ -90,6 +93,7 @@ func New(d Deps) *Domain {
 		auth:       d.Auth,
 		mcp:        d.MCP,
 		sse:        d.SSE,
+		comms:      d.Comms,
 		jobs:       d.Jobs,
 		media:      d.Media,
 		logger:     logger,
@@ -106,6 +110,7 @@ func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
 	d.registerAccountExplorerRoutes(mux)
 	d.registerAccountLoanAIRoutes(mux)
 	d.registerBudgetRoutes(mux)
+	d.registerAutomationFlowRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)
 	d.registerIncomeAndTaxRoutes(mux)
 	d.registerTaxesCPARoutes(mux)

@@ -1570,6 +1570,111 @@ func TestPostgresE2E(t *testing.T) {
 	if home2.AutoClearedSettlement == nil || toString((*home2.AutoClearedSettlement)["settled_by"]) != "auto_debit" {
 		t.Fatalf("expected auto_cleared_settlement with settled_by=auto_debit, got %+v", home2.AutoClearedSettlement)
 	}
+
+	// 12. Verify PR #21 features (migration 0023):
+	//     Visual Flow & Rules Engine (GET/PUT/simulate/reset /api/budget/flow)
+	//     and verify saving the flow ACTUALLY DRIVES Budget Home calculations live!
+	recFlowGet := doReq(http.MethodGet, "/api/budget/flow?month=2026-12", "")
+	if recFlowGet.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/flow failed: %d %s", recFlowGet.Code, recFlowGet.Body.String())
+	}
+	var flowResp struct {
+		Graph BudgetFlowGraph      `json:"graph"`
+		Rules BudgetFlowRules      `json:"rules"`
+		Eval  FlowEvaluationResult `json:"evaluation"`
+	}
+	if err := json.NewDecoder(recFlowGet.Body).Decode(&flowResp); err != nil {
+		t.Fatalf("decode GET /api/budget/flow: %v", err)
+	}
+	if len(flowResp.Graph.Nodes) < 10 || len(flowResp.Graph.Edges) < 8 {
+		t.Fatalf("expected default flow graph with full input/condition/output nodes, got %d nodes, %d edges",
+			len(flowResp.Graph.Nodes), len(flowResp.Graph.Edges))
+	}
+
+	// Simulate What-If WITHOUT persisting
+	simGraph := flowResp.Graph
+	for i := range simGraph.Nodes {
+		if simGraph.Nodes[i].ID == "fn_raw_surplus" {
+			simGraph.Nodes[i].Config["checking_cushion"] = 500.0
+		}
+		if simGraph.Nodes[i].ID == "cond_cc_check" {
+			simGraph.Nodes[i].Config["split_pct"] = 50.0
+		}
+	}
+	simReqBytes, _ := json.Marshal(map[string]any{
+		"month": "2026-12",
+		"graph": simGraph,
+		"inputs_override": FlowLiveInputs{
+			CheckingBalance:      10000,
+			RemainingThisMonth:   1000,
+			NextMonthBudgetTotal: 5000,
+			CreditCardBalance:    4000,
+			CCBudgetTotal:        500,
+		},
+	})
+	recSim := doReq(http.MethodPost, "/api/budget/flow/simulate", string(simReqBytes))
+	if recSim.Code != http.StatusOK {
+		t.Fatalf("POST /api/budget/flow/simulate failed: %d %s", recSim.Code, recSim.Body.String())
+	}
+	var simResp struct {
+		Evaluation FlowEvaluationResult `json:"evaluation"`
+	}
+	_ = json.NewDecoder(recSim.Body).Decode(&simResp)
+	// Raw = 4000, cushion = 500 -> dist = 3500, 50% = 1750 + 500 = 2250 Est CC, Snowball = 1750
+	if simResp.Evaluation.CheckingCushion != 500 || simResp.Evaluation.EstCCPayment != 2250 || simResp.Evaluation.SnowballSurplus != 1750 {
+		t.Fatalf("unexpected simulate output: %+v", simResp.Evaluation)
+	}
+
+	// Persist modified flow via PUT /api/budget/flow (cushion=$750, split=50%, settlement threshold=$1500)
+	for i := range simGraph.Nodes {
+		switch simGraph.Nodes[i].ID {
+		case "fn_raw_surplus":
+			simGraph.Nodes[i].Config["checking_cushion"] = 750.0
+		case "cond_cc_check":
+			simGraph.Nodes[i].Config["split_pct"] = 50.0
+		case "rule_settlement":
+			simGraph.Nodes[i].Config["debit_threshold"] = 1500.0
+		}
+	}
+	putBytes, _ := json.Marshal(map[string]any{
+		"name":  "Custom Household Flow",
+		"month": "2026-12",
+		"graph": simGraph,
+	})
+	recPut := doReq(http.MethodPut, "/api/budget/flow", string(putBytes))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/budget/flow failed: %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// Verify Budget Home IMMEDIATELY reflects saved flow (debit_threshold=1500, checking_cushion=750, cc_surplus_split_pct=50)!
+	recHomeFlow := doReq(http.MethodGet, "/api/budget/home?month=2026-12", "")
+	if recHomeFlow.Code != http.StatusOK {
+		t.Fatalf("GET /api/budget/home after PUT /api/budget/flow failed: %d %s", recHomeFlow.Code, recHomeFlow.Body.String())
+	}
+	var homeFlow struct {
+		DebitThreshold float64 `json:"debit_threshold"`
+		CurrentMonth   struct {
+			CheckingCushion float64     `json:"checking_cushion"`
+			CreditCardPlan  SmartCCPlan `json:"credit_card_plan"`
+		} `json:"current_month"`
+	}
+	_ = json.NewDecoder(recHomeFlow.Body).Decode(&homeFlow)
+	if homeFlow.DebitThreshold != 1500 || homeFlow.CurrentMonth.CheckingCushion != 750 || homeFlow.CurrentMonth.CreditCardPlan.CCSurplusSplitPct != 50 {
+		t.Fatalf("expected Budget Home to be live-driven by saved flow (thresh=1500, cushion=750, split=50), got %+v", homeFlow)
+	}
+
+	// Reset flow back to default via POST /api/budget/flow/reset
+	recFlowReset := doReq(http.MethodPost, "/api/budget/flow/reset?month=2026-12", `{}`)
+	if recFlowReset.Code != http.StatusOK {
+		t.Fatalf("POST /api/budget/flow/reset failed: %d %s", recFlowReset.Code, recFlowReset.Body.String())
+	}
+	var resetResp struct {
+		Rules BudgetFlowRules `json:"rules"`
+	}
+	_ = json.NewDecoder(recFlowReset.Body).Decode(&resetResp)
+	if resetResp.Rules.CheckingCushion != 0 || resetResp.Rules.CCSurplusSplitPct != 100 || resetResp.Rules.SettlementDebitThreshold != 1000 {
+		t.Fatalf("expected reset flow rules to restore defaults, got %+v", resetResp.Rules)
+	}
 }
 
 func extractID(m map[string]any) int64 {

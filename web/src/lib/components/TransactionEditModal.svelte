@@ -42,12 +42,17 @@
 	function handleCategoryCreated(cat: Category) {
 		createdCategories = [...createdCategories.filter((c) => c.id !== cat.id), cat];
 		categoryId = String(cat.id);
+		if (!userTouchedRuleToggle) {
+			createRule = true;
+		}
 		onCategoryCreated?.(cat);
 	}
 
 	let merchantName = $state('');
+	let initialCategoryId = $state('');
 	let categoryId = $state('');
 	let createRule = $state(false);
+	let userTouchedRuleToggle = $state(false);
 	let rulePattern = $state('');
 	let budgetLineId = $state('');
 	let notes = $state('');
@@ -92,8 +97,11 @@
 			return;
 		}
 		merchantName = transaction.merchant_name || transaction.description || '';
-		categoryId = transaction.category_id ? String(transaction.category_id) : '';
+		const initCat = transaction.category_id ? String(transaction.category_id) : '';
+		initialCategoryId = initCat;
+		categoryId = initCat;
 		createRule = false;
+		userTouchedRuleToggle = false;
 		rulePattern = (transaction.merchant_name || transaction.description || '').trim();
 		budgetLineId = transaction.budget_line_id ? String(transaction.budget_line_id) : '';
 		notes = transaction.notes || '';
@@ -243,7 +251,16 @@
 							onCreated={handleCategoryCreated}
 						/>
 					</div>
-					<select id="tx-edit-cat" class="input" bind:value={categoryId}>
+					<select
+						id="tx-edit-cat"
+						class="input"
+						bind:value={categoryId}
+						onchange={() => {
+							if (!userTouchedRuleToggle) {
+								createRule = Boolean(categoryId && categoryId !== initialCategoryId);
+							}
+						}}
+					>
 						<option value="">Uncategorized</option>
 						{#each allCategories as cat (cat.id)}
 							<option value={String(cat.id)}>{cat.name} ({cat.group_name})</option>
@@ -254,8 +271,12 @@
 				{#if categoryId}
 					<div class="rule-box stack" style="gap: 6px;">
 						<label class="row" style="gap: 8px; font-size: 12.5px; cursor: pointer;">
-							<input type="checkbox" bind:checked={createRule} />
-							<span>Apply to future transactions (create categorization rule)</span>
+							<input
+								type="checkbox"
+								bind:checked={createRule}
+								onchange={() => (userTouchedRuleToggle = true)}
+							/>
+							<span>Remember rule for future entries</span>
 						</label>
 						{#if createRule}
 							<input

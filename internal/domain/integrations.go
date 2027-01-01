@@ -2014,9 +2014,14 @@ func (d *Domain) autoMatchRecurringBills(ctx context.Context, budgetMonth time.T
 			v := round2(toFloat(occ["match_max_amount"]))
 			maxAmt = &v
 		}
+		_, _, flowRules, _ := d.loadActiveBudgetFlow(ctx)
+		defaultDayTol := flowRules.AutoMatchDayTolerance
+		if defaultDayTol < 0 {
+			defaultDayTol = 3
+		}
 		dayTol := int(toInt64(occ["match_day_tolerance"]))
-		if occ["match_day_tolerance"] == nil {
-			dayTol = 3
+		if occ["match_day_tolerance"] == nil || dayTol == 3 {
+			dayTol = defaultDayTol
 		}
 		schedSpec := buildScheduleSpecFromMap(occ)
 		schedRule := ScheduleMatchRule{

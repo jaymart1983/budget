@@ -53,6 +53,10 @@
 		plaid_client_id: string;
 		has_sandbox_secret: boolean;
 		has_production_secret: boolean;
+		client_id_from_env?: boolean;
+		sandbox_secret_from_env?: boolean;
+		production_secret_from_env?: boolean;
+		backed_by_env?: boolean;
 		plaid_sync_interval_hours: number;
 		items: PlaidItemRecord[];
 	}
@@ -65,6 +69,9 @@
 	let clientId = $state('');
 	let hasSandboxSecret = $state(false);
 	let hasProductionSecret = $state(false);
+	let clientIdFromEnv = $state(false);
+	let sandboxSecretFromEnv = $state(false);
+	let productionSecretFromEnv = $state(false);
 	let sandboxSecretInput = $state('');
 	let productionSecretInput = $state('');
 	let syncIntervalHours = $state(6);
@@ -77,6 +84,30 @@
 	let syncingItemId = $state<number | 'all' | null>(null);
 	let testingWebhook = $state(false);
 	let disconnectingId = $state<number | null>(null);
+	let exportingBackup = $state(false);
+	let restoringBackup = $state(false);
+	let restoreInputEl = $state<HTMLInputElement | null>(null);
+
+	let isAdmin = $derived(appState.user?.role === 'admin');
+	let activeHasSecret = $derived(plaidEnv === 'production' ? hasProductionSecret : hasSandboxSecret);
+	let activeSecretFromEnv = $derived(
+		plaidEnv === 'production' ? productionSecretFromEnv : sandboxSecretFromEnv
+	);
+	let activeSecretLabel = $derived(
+		plaidEnv === 'production' ? 'Production Secret' : 'Sandbox Secret'
+	);
+	let activeSecretValue = $derived(
+		plaidEnv === 'production' ? productionSecretInput : sandboxSecretInput
+	);
+
+	function handleActiveSecretInput(e: Event) {
+		const val = (e.currentTarget as HTMLInputElement).value;
+		if (plaidEnv === 'production') {
+			productionSecretInput = val;
+		} else {
+			sandboxSecretInput = val;
+		}
+	}
 
 	// Account Mapping & Visibility Modal after Plaid Link success
 	let mappingModalOpen = $state(false);
@@ -108,6 +139,9 @@
 			clientId = res.plaid_client_id || '';
 			hasSandboxSecret = Boolean(res.has_sandbox_secret);
 			hasProductionSecret = Boolean(res.has_production_secret);
+			clientIdFromEnv = Boolean(res.client_id_from_env);
+			sandboxSecretFromEnv = Boolean(res.sandbox_secret_from_env);
+			productionSecretFromEnv = Boolean(res.production_secret_from_env);
 			syncIntervalHours = res.plaid_sync_interval_hours || 6;
 			items = Array.isArray(res.items) ? res.items : [];
 			if (!configured && compact) {
@@ -132,10 +166,9 @@
 				plaid_client_id: clientId.trim(),
 				plaid_sync_interval_hours: Number(syncIntervalHours) || 6
 			};
-			if (sandboxSecretInput.trim()) {
+			if (plaidEnv === 'sandbox' && sandboxSecretInput.trim()) {
 				payload.plaid_sandbox_secret = sandboxSecretInput.trim();
-			}
-			if (productionSecretInput.trim()) {
+			} else if (plaidEnv === 'production' && productionSecretInput.trim()) {
 				payload.plaid_production_secret = productionSecretInput.trim();
 			}
 			await apiFetch('/api/plaid/config', {
@@ -155,6 +188,69 @@
 			);
 		} finally {
 			savingConfig = false;
+		}
+	}
+
+	async function downloadRecoveryBackup() {
+		exportingBackup = true;
+		try {
+			const resp = await fetch('/api/plaid/items/export', {
+				method: 'GET',
+				credentials: 'include'
+			});
+			if (!resp.ok) {
+				const txt = await resp.text();
+				throw new Error(txt || `Export failed (${resp.status})`);
+			}
+			const blob = await resp.blob();
+			const url = URL.createObjectURL(blob);
+			const today = new Date().toISOString().slice(0, 10);
+			const a = document.createElement('a');
+			a.href = url;
+			a.download = `plaid-items-recovery-${today}.json`;
+			document.body.appendChild(a);
+			a.click();
+			a.remove();
+			URL.revokeObjectURL(url);
+			appState.notify('Downloaded Plaid recovery backup JSON — store it in a secure password vault');
+		} catch (err) {
+			appState.notify(
+				err instanceof Error ? err.message : 'Failed to download Plaid recovery backup',
+				'err'
+			);
+		} finally {
+			exportingBackup = false;
+		}
+	}
+
+	async function handleRestoreFile(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		if (!file) return;
+		restoringBackup = true;
+		try {
+			const text = await file.text();
+			const res = await apiFetch<{
+				items_restored: number;
+				accounts_restored: number;
+			}>('/api/plaid/items/restore', {
+				method: 'POST',
+				body: text
+			});
+			appState.notify(
+				`Restored ${res.items_restored} Plaid item${res.items_restored === 1 ? '' : 's'} & ${res.accounts_restored} account${res.accounts_restored === 1 ? '' : 's'} (0 lifetime slots burned)`
+			);
+			appState.bumpDataVersion();
+			await loadPlaidConfig();
+			onChanged?.();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : 'Failed to restore Plaid backup JSON',
+				'err'
+			);
+		} finally {
+			restoringBackup = false;
+			input.value = '';
 		}
 	}
 
@@ -542,38 +638,41 @@
 				</label>
 
 				<label class="stack" style="gap: 4px; font-size: 12.5px;">
-					<span class="muted">Plaid Client ID</span>
+					<span class="row" style="gap: 6px;">
+						<span class="muted">Plaid Client ID</span>
+						{#if clientIdFromEnv}
+							<span class="badge badge-sky" style="font-size: 10px;">Backed by env</span>
+						{/if}
+					</span>
 					<input
 						class="input"
 						type="text"
-						placeholder="Enter Plaid client_id"
+						placeholder={clientIdFromEnv ? 'Backed by PLAID_CLIENT_ID env' : 'Enter Plaid client_id'}
 						bind:value={clientId}
 					/>
 				</label>
 
 				<label class="stack" style="gap: 4px; font-size: 12.5px;">
-					<span class="muted">
-						Sandbox Secret {hasSandboxSecret ? '(Saved — leave blank to keep)' : ''}
+					<span class="row" style="gap: 6px; flex-wrap: wrap;">
+						<span class="muted">
+							{activeSecretLabel}
+							{activeHasSecret ? '(Saved — leave blank to keep)' : ''}
+						</span>
+						{#if activeSecretFromEnv}
+							<span class="badge badge-sky" style="font-size: 10px;">Backed by env</span>
+						{/if}
 					</span>
 					<input
 						class="input"
 						type="password"
 						autocomplete="new-password"
-						placeholder={hasSandboxSecret ? '•••••••• (encrypted)' : 'Enter Sandbox secret'}
-						bind:value={sandboxSecretInput}
-					/>
-				</label>
-
-				<label class="stack" style="gap: 4px; font-size: 12.5px;">
-					<span class="muted">
-						Production Secret {hasProductionSecret ? '(Saved — leave blank to keep)' : ''}
-					</span>
-					<input
-						class="input"
-						type="password"
-						autocomplete="new-password"
-						placeholder={hasProductionSecret ? '•••••••• (encrypted)' : 'Enter Production secret'}
-						bind:value={productionSecretInput}
+						placeholder={activeHasSecret
+							? activeSecretFromEnv
+								? '•••••••• (backed by env)'
+								: '•••••••• (encrypted)'
+							: `Enter ${activeSecretLabel}`}
+						value={activeSecretValue}
+						oninput={handleActiveSecretInput}
 					/>
 				</label>
 
@@ -591,13 +690,54 @@
 
 			<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
 				<span class="dim" style="font-size: 12px;">
-					Secrets are AES-256-GCM encrypted in PostgreSQL and never exposed to MCP readonly SQL.
+					Both Sandbox &amp; Production secrets are stored independently (AES-256-GCM encrypted in PostgreSQL, env-var backed, never exposed to MCP readonly SQL).
 				</span>
 				<button type="submit" class="btn btn-primary btn-sm" disabled={savingConfig}>
 					{savingConfig ? 'Saving…' : 'Save Plaid Settings'}
 				</button>
 			</div>
 		</form>
+
+		{#if isAdmin}
+			<div class="plaid-recovery-box stack" style="gap: 8px;">
+				<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
+					<div class="stack" style="gap: 2px;">
+						<strong style="font-size: 13px;">
+							Backup &amp; Restore Linked Plaid Items (Admin Only)
+						</strong>
+						<span class="dim" style="font-size: 12px;">
+							Export linked Plaid item tokens to an offline password vault and restore them after
+							any database or container rebuild without burning your 10 lifetime Production slots.
+						</span>
+					</div>
+					<div class="row" style="gap: 8px; flex-wrap: wrap;">
+						<button
+							type="button"
+							class="btn btn-xs"
+							disabled={exportingBackup || items.length === 0}
+							onclick={downloadRecoveryBackup}
+						>
+							{exportingBackup ? 'Exporting…' : 'Download Recovery Backup (.json)'}
+						</button>
+						<button
+							type="button"
+							class="btn btn-ghost btn-xs"
+							disabled={restoringBackup}
+							onclick={() => restoreInputEl?.click()}
+						>
+							{restoringBackup ? 'Restoring…' : 'Restore from Backup JSON'}
+						</button>
+						<input
+							bind:this={restoreInputEl}
+							type="file"
+							accept=".json,application/json"
+							style="display: none;"
+							onchange={handleRestoreFile}
+						/>
+					</div>
+				</div>
+			</div>
+		{/if}
 	{/if}
 </section>
 
@@ -716,6 +856,12 @@
 	.plaid-config-form {
 		padding-top: 10px;
 		border-top: 1px solid var(--border);
+	}
+	.plaid-recovery-box {
+		padding: 10px 12px;
+		border-radius: 8px;
+		border: 1px dashed var(--border);
+		background: var(--bg-subtle, rgba(128, 128, 128, 0.04));
 	}
 	.plaid-grid {
 		display: grid;

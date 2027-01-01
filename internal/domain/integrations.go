@@ -238,6 +238,8 @@ func (d *Domain) StartStartupTasks(ctx context.Context) {
 		taskCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 
+		d.restorePlaidFromEnvIfConfigured(taskCtx)
+
 		if err := d.runScheduledSimpleFINCycle(taskCtx); err != nil {
 			d.logger.Warn("startup simplefin cycle finished with error", "err", err)
 		}

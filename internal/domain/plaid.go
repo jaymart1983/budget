@@ -26,11 +26,15 @@ import (
 
 // PlaidConfig holds decrypted Plaid API credentials and environment selection.
 type PlaidConfig struct {
-	Env               string `json:"plaid_env"` // "sandbox" | "production"
-	ClientID          string `json:"plaid_client_id"`
-	SandboxSecret     string `json:"-"`
-	ProductionSecret  string `json:"-"`
-	SyncIntervalHours int    `json:"plaid_sync_interval_hours"`
+	Env                     string `json:"plaid_env"` // "sandbox" | "production"
+	ClientID                string `json:"plaid_client_id"`
+	SandboxSecret           string `json:"-"`
+	ProductionSecret        string `json:"-"`
+	SyncIntervalHours       int    `json:"plaid_sync_interval_hours"`
+	EnvFromEnv              bool   `json:"env_from_env"`
+	ClientIDFromEnv         bool   `json:"client_id_from_env"`
+	SandboxSecretFromEnv    bool   `json:"sandbox_secret_from_env"`
+	ProductionSecretFromEnv bool   `json:"production_secret_from_env"`
 }
 
 func (c PlaidConfig) ActiveSecret() string {
@@ -114,20 +118,28 @@ func (d *Domain) loadPlaidConfig(ctx context.Context) PlaidConfig {
 	// Environment variable fallbacks
 	if e := strings.ToLower(strings.TrimSpace(os.Getenv("PLAID_ENV"))); e == "production" || e == "sandbox" {
 		cfg.Env = e
+		cfg.EnvFromEnv = true
 	}
-	cfg.ClientID = strings.TrimSpace(os.Getenv("PLAID_CLIENT_ID"))
+	if cid := strings.TrimSpace(os.Getenv("PLAID_CLIENT_ID")); cid != "" {
+		cfg.ClientID = cid
+		cfg.ClientIDFromEnv = true
+	}
 	if envSec := strings.TrimSpace(os.Getenv("PLAID_SECRET")); envSec != "" {
 		if cfg.Env == "production" {
 			cfg.ProductionSecret = envSec
+			cfg.ProductionSecretFromEnv = true
 		} else {
 			cfg.SandboxSecret = envSec
+			cfg.SandboxSecretFromEnv = true
 		}
 	}
 	if envSb := strings.TrimSpace(os.Getenv("PLAID_SANDBOX_SECRET")); envSb != "" {
 		cfg.SandboxSecret = envSb
+		cfg.SandboxSecretFromEnv = true
 	}
 	if envProd := strings.TrimSpace(os.Getenv("PLAID_PRODUCTION_SECRET")); envProd != "" {
 		cfg.ProductionSecret = envProd
+		cfg.ProductionSecretFromEnv = true
 	}
 
 	// Encrypted kv_settings overrides
@@ -168,6 +180,8 @@ func (d *Domain) registerPlaidRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/plaid/exchange", d.authWrap(d.handlePlaidExchange))
 	mux.Handle("POST /api/plaid/items/{id}/map", d.authWrap(d.handlePlaidMapAccounts))
 	mux.Handle("DELETE /api/plaid/items/{id}", d.authWrap(d.handlePlaidDeleteItem))
+	mux.Handle("GET /api/plaid/items/export", d.adminWrap(d.handlePlaidExportItems))
+	mux.Handle("POST /api/plaid/items/restore", d.adminWrap(d.handlePlaidRestoreItems))
 	mux.Handle("POST /api/plaid/sync", d.authWrap(d.handlePlaidSync))
 	mux.Handle("POST /api/plaid/sandbox/fire-webhook", d.authWrap(d.handlePlaidSandboxFireWebhook))
 
@@ -275,17 +289,22 @@ func (d *Domain) handleGetPlaidConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"plaid_env":                 cfg.Env,
-		"is_sandbox":                cfg.Env == "sandbox",
-		"configured":                cfg.IsConfigured(),
-		"is_configured":             cfg.IsConfigured(),
-		"plaid_client_id":           cfg.ClientID,
-		"has_client_id":             cfg.ClientID != "",
-		"has_sandbox_secret":        cfg.SandboxSecret != "",
-		"has_production_secret":     cfg.ProductionSecret != "",
-		"plaid_sync_interval_hours": cfg.SyncIntervalHours,
-		"webhook_url":               d.plaidWebhookURL(),
-		"items":                     items,
+		"plaid_env":                  cfg.Env,
+		"is_sandbox":                 cfg.Env == "sandbox",
+		"configured":                 cfg.IsConfigured(),
+		"is_configured":              cfg.IsConfigured(),
+		"plaid_client_id":            cfg.ClientID,
+		"has_client_id":              cfg.ClientID != "",
+		"has_sandbox_secret":         cfg.SandboxSecret != "",
+		"has_production_secret":      cfg.ProductionSecret != "",
+		"env_from_env":               cfg.EnvFromEnv,
+		"client_id_from_env":         cfg.ClientIDFromEnv,
+		"sandbox_secret_from_env":    cfg.SandboxSecretFromEnv,
+		"production_secret_from_env": cfg.ProductionSecretFromEnv,
+		"backed_by_env":              cfg.ClientIDFromEnv || cfg.SandboxSecretFromEnv || cfg.ProductionSecretFromEnv,
+		"plaid_sync_interval_hours":  cfg.SyncIntervalHours,
+		"webhook_url":                d.plaidWebhookURL(),
+		"items":                      items,
 	})
 }
 
@@ -1106,4 +1125,418 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 func (d *Domain) reconcileTransactionsAndRules(ctx context.Context) (int, error) {
 	_, err := d.runReconciler(ctx)
 	return 0, err
+}
+
+// ---------------------------------------------------------------------------
+// Admin-Only Plaid Item Token Backup & Idempotent Restore
+// (Protects the 10 lifetime Production Item slots across DB/container rebuilds)
+// ---------------------------------------------------------------------------
+
+// PlaidRecoveryAccount captures a linked account mapping inside a recovery backup.
+type PlaidRecoveryAccount struct {
+	PlaidAccountID   string   `json:"plaid_account_id"`
+	AccountCode      string   `json:"account_code,omitempty"`
+	AccountName      string   `json:"account_name"`
+	AccountType      string   `json:"account_type,omitempty"`
+	LastFour         string   `json:"last_four,omitempty"`
+	Visibility       string   `json:"visibility"`
+	OwnerEmail       string   `json:"owner_email,omitempty"`
+	CurrentBalance   float64  `json:"current_balance,omitempty"`
+	AvailableBalance *float64 `json:"available_balance,omitempty"`
+	IsAsset          *bool    `json:"is_asset,omitempty"`
+}
+
+// PlaidRecoveryItem captures a single Plaid Item & its decrypted access_token for offline vault backup.
+type PlaidRecoveryItem struct {
+	Environment     string                 `json:"environment"` // "sandbox" | "production"
+	ItemID          string                 `json:"item_id"`
+	AccessToken     string                 `json:"access_token"`
+	InstitutionID   string                 `json:"institution_id"`
+	InstitutionName string                 `json:"institution_name"`
+	SyncCursor      string                 `json:"sync_cursor"`
+	Status          string                 `json:"status,omitempty"`
+	OwnerEmail      string                 `json:"owner_email,omitempty"`
+	Accounts        []PlaidRecoveryAccount `json:"accounts"`
+}
+
+// PlaidRecoveryBundle is the portable JSON format exported/restored by admins or PLAID_RECOVERY_JSON/FILE.
+type PlaidRecoveryBundle struct {
+	Version    int                 `json:"version"`
+	ExportedAt string              `json:"exported_at"`
+	Items      []PlaidRecoveryItem `json:"items"`
+}
+
+// ParsePlaidRecoveryBundle validates and normalizes a recovery JSON payload (idempotently deduplicating item_ids).
+func ParsePlaidRecoveryBundle(raw []byte) (PlaidRecoveryBundle, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return PlaidRecoveryBundle{}, errors.New("recovery JSON is empty")
+	}
+	var bundle PlaidRecoveryBundle
+	if err := json.Unmarshal(trimmed, &bundle); err != nil {
+		return PlaidRecoveryBundle{}, fmt.Errorf("invalid recovery JSON: %w", err)
+	}
+	if len(bundle.Items) == 0 {
+		return PlaidRecoveryBundle{}, errors.New("recovery JSON contains zero Plaid items")
+	}
+
+	seen := make(map[string]int, len(bundle.Items))
+	normalized := make([]PlaidRecoveryItem, 0, len(bundle.Items))
+	for _, it := range bundle.Items {
+		it.ItemID = strings.TrimSpace(it.ItemID)
+		it.AccessToken = strings.TrimSpace(it.AccessToken)
+		if it.ItemID == "" || it.AccessToken == "" {
+			return PlaidRecoveryBundle{}, errors.New("each recovery item must include non-empty item_id and access_token")
+		}
+		env := strings.ToLower(strings.TrimSpace(it.Environment))
+		if env != "production" {
+			env = "sandbox"
+		}
+		it.Environment = env
+		it.InstitutionID = strings.TrimSpace(it.InstitutionID)
+		it.InstitutionName = strings.TrimSpace(it.InstitutionName)
+		if it.InstitutionName == "" {
+			it.InstitutionName = "Plaid Institution"
+		}
+		it.OwnerEmail = strings.ToLower(strings.TrimSpace(it.OwnerEmail))
+		st := strings.ToLower(strings.TrimSpace(it.Status))
+		if st != "active" && st != "needs_reauth" && st != "error" {
+			st = "active"
+		}
+		it.Status = st
+
+		cleanAccts := make([]PlaidRecoveryAccount, 0, len(it.Accounts))
+		seenAcct := make(map[string]bool, len(it.Accounts))
+		for _, a := range it.Accounts {
+			a.PlaidAccountID = strings.TrimSpace(a.PlaidAccountID)
+			if a.PlaidAccountID == "" || seenAcct[a.PlaidAccountID] {
+				continue
+			}
+			seenAcct[a.PlaidAccountID] = true
+			a.AccountName = strings.TrimSpace(a.AccountName)
+			if a.AccountName == "" {
+				a.AccountName = it.InstitutionName + " Account"
+			}
+			a.OwnerEmail = strings.ToLower(strings.TrimSpace(a.OwnerEmail))
+			vis := strings.ToLower(strings.TrimSpace(a.Visibility))
+			if vis == "private" {
+				vis = VisibilityBalanceOnly
+			}
+			if !IsValidAccountVisibility(vis) {
+				vis = VisibilityFull
+			}
+			a.Visibility = vis
+			cleanAccts = append(cleanAccts, a)
+		}
+		it.Accounts = cleanAccts
+
+		if idx, dup := seen[it.ItemID]; dup {
+			normalized[idx] = it
+		} else {
+			seen[it.ItemID] = len(normalized)
+			normalized = append(normalized, it)
+		}
+	}
+
+	if bundle.Version <= 0 {
+		bundle.Version = 1
+	}
+	bundle.Items = normalized
+	return bundle, nil
+}
+
+func (d *Domain) handlePlaidExportItems(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := queryRowsMaps(ctx, d.db, `
+		SELECT p.id, p.item_id, p.access_token_enc, p.institution_id, p.institution_name,
+		       p.env, p.sync_cursor, p.status, COALESCE(u.email, '') AS owner_email
+		FROM fin.plaid_items p
+		LEFT JOIN auth.users u ON u.id = p.owner_user_id
+		WHERE p.status <> 'disconnected'
+		ORDER BY p.id ASC
+	`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	acctRows, err := queryRowsMaps(ctx, d.db, `
+		SELECT a.plaid_item_id, a.plaid_account_id, a.code, a.name, a.account_type,
+		       COALESCE(a.last_four, '') AS last_four,
+		       COALESCE(a.visibility, 'full') AS visibility,
+		       COALESCE(a.balance_current, a.current_balance, 0) AS current_balance,
+		       COALESCE(a.balance_available, a.available_balance) AS available_balance,
+		       a.is_asset,
+		       COALESCE(u.email, '') AS owner_email
+		FROM fin.accounts a
+		LEFT JOIN auth.users u ON u.id = a.owner_user_id
+		WHERE a.plaid_item_id IS NOT NULL
+		  AND a.plaid_account_id IS NOT NULL
+		  AND a.plaid_account_id <> ''
+		ORDER BY a.id ASC
+	`)
+	if err != nil {
+		acctRows = nil
+	}
+
+	acctsByItem := make(map[int64][]PlaidRecoveryAccount)
+	for _, a := range acctRows {
+		pid := toInt64(a["plaid_item_id"])
+		isAssetVal := toBool(a["is_asset"])
+		var availPtr *float64
+		if a["available_balance"] != nil {
+			v := round2(toFloat(a["available_balance"]))
+			availPtr = &v
+		}
+		acctsByItem[pid] = append(acctsByItem[pid], PlaidRecoveryAccount{
+			PlaidAccountID:   toString(a["plaid_account_id"]),
+			AccountCode:      toString(a["code"]),
+			AccountName:      toString(a["name"]),
+			AccountType:      toString(a["account_type"]),
+			LastFour:         toString(a["last_four"]),
+			Visibility:       toString(a["visibility"]),
+			OwnerEmail:       strings.ToLower(strings.TrimSpace(toString(a["owner_email"]))),
+			CurrentBalance:   round2(toFloat(a["current_balance"])),
+			AvailableBalance: availPtr,
+			IsAsset:          &isAssetVal,
+		})
+	}
+
+	bundle := PlaidRecoveryBundle{
+		Version:    1,
+		ExportedAt: time.Now().UTC().Format(time.RFC3339),
+		Items:      make([]PlaidRecoveryItem, 0, len(rows)),
+	}
+	for _, row := range rows {
+		tok, decErr := decryptAESGCM(toString(row["access_token_enc"]), d.secretKey)
+		if decErr != nil {
+			writeErr(w, http.StatusInternalServerError, "Failed to decrypt a stored Plaid item token")
+			return
+		}
+		pid := toInt64(row["id"])
+		accts := acctsByItem[pid]
+		if accts == nil {
+			accts = []PlaidRecoveryAccount{}
+		}
+		bundle.Items = append(bundle.Items, PlaidRecoveryItem{
+			Environment:     toString(row["env"]),
+			ItemID:          toString(row["item_id"]),
+			AccessToken:     tok,
+			InstitutionID:   toString(row["institution_id"]),
+			InstitutionName: toString(row["institution_name"]),
+			SyncCursor:      toString(row["sync_cursor"]),
+			Status:          toString(row["status"]),
+			OwnerEmail:      strings.ToLower(strings.TrimSpace(toString(row["owner_email"]))),
+			Accounts:        accts,
+		})
+	}
+
+	filename := fmt.Sprintf("plaid-items-recovery-%s.json", time.Now().UTC().Format("2006-01-02"))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(bundle)
+}
+
+func (d *Domain) handlePlaidRestoreItems(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+	bundle, err := ParsePlaidRecoveryBundle(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	itemsRestored, acctsRestored, err := d.restorePlaidRecoveryBundle(r.Context(), bundle)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"items_restored":    itemsRestored,
+		"accounts_restored": acctsRestored,
+	})
+}
+
+func (d *Domain) restorePlaidRecoveryBundle(ctx context.Context, bundle PlaidRecoveryBundle) (int, int, error) {
+	if d.db == nil {
+		return 0, 0, errors.New("database unavailable")
+	}
+
+	resolveOwnerAndHousehold := func(email string) (any, any) {
+		e := strings.ToLower(strings.TrimSpace(email))
+		if e == "" {
+			return nil, nil
+		}
+		var uid string
+		if err := d.db.QueryRow(ctx, `SELECT id::text FROM auth.users WHERE LOWER(email) = LOWER($1) LIMIT 1`, e).Scan(&uid); err != nil || uid == "" {
+			return nil, nil
+		}
+		var hhID int64
+		if err := d.db.QueryRow(ctx, `
+			SELECT household_id FROM fin.household_members
+			WHERE user_id::text = $1 AND status = 'active'
+			ORDER BY id ASC LIMIT 1
+		`, uid).Scan(&hhID); err == nil && hhID > 0 {
+			return uid, hhID
+		}
+		return uid, nil
+	}
+
+	tx, err := d.db.Begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	itemsRestored := 0
+	acctsRestored := 0
+	for _, it := range bundle.Items {
+		encTok, encErr := encryptAESGCM(it.AccessToken, d.secretKey)
+		if encErr != nil {
+			return 0, 0, fmt.Errorf("encrypt access token: %w", encErr)
+		}
+		itemOwnerArg, itemHHArg := resolveOwnerAndHousehold(it.OwnerEmail)
+
+		var itemDBID int64
+		err := tx.QueryRow(ctx, `
+			INSERT INTO fin.plaid_items (
+				owner_user_id, item_id, access_token_enc, institution_id, institution_name,
+				env, sync_cursor, status, error_message
+			)
+			VALUES (NULLIF($1, '')::uuid, $2, $3, $4, $5, $6, $7, $8, '')
+			ON CONFLICT (item_id) DO UPDATE SET
+				access_token_enc = EXCLUDED.access_token_enc,
+				institution_id = COALESCE(NULLIF(EXCLUDED.institution_id, ''), fin.plaid_items.institution_id),
+				institution_name = COALESCE(NULLIF(EXCLUDED.institution_name, ''), fin.plaid_items.institution_name),
+				env = EXCLUDED.env,
+				sync_cursor = COALESCE(NULLIF(EXCLUDED.sync_cursor, ''), fin.plaid_items.sync_cursor),
+				owner_user_id = COALESCE(fin.plaid_items.owner_user_id, EXCLUDED.owner_user_id),
+				status = 'active',
+				error_message = '',
+				updated_at = NOW()
+			RETURNING id
+		`, toString(itemOwnerArg), it.ItemID, encTok, it.InstitutionID, it.InstitutionName, it.Environment, it.SyncCursor, it.Status).Scan(&itemDBID)
+		if err != nil {
+			return 0, 0, err
+		}
+		itemsRestored++
+
+		var instDBID int64
+		_ = tx.QueryRow(ctx, `
+			INSERT INTO fin.institutions (name, provider)
+			VALUES ($1, 'manual')
+			ON CONFLICT (name) DO UPDATE SET updated_at = NOW()
+			RETURNING id
+		`, it.InstitutionName).Scan(&instDBID)
+		var instArg any
+		if instDBID > 0 {
+			instArg = instDBID
+		}
+
+		for _, a := range it.Accounts {
+			acctOwnerArg, acctHHArg := resolveOwnerAndHousehold(a.OwnerEmail)
+			if acctOwnerArg == nil {
+				acctOwnerArg = itemOwnerArg
+			}
+			if acctHHArg == nil {
+				acctHHArg = itemHHArg
+			}
+			acctType := strings.TrimSpace(a.AccountType)
+			if acctType == "" {
+				acctType = "checking"
+			}
+			isAsset := !alLiabilityAccountTypes[acctType]
+			if a.IsAsset != nil {
+				isAsset = *a.IsAsset
+			}
+			code := strings.ToUpper(strings.TrimSpace(a.AccountCode))
+			if code == "" {
+				base := strings.ToUpper(reBadNameChars.ReplaceAllString(a.AccountName, ""))
+				base = strings.ReplaceAll(base, " ", "")
+				if len(base) > 10 {
+					base = base[:10]
+				}
+				suffix := sanitizeLastFour(a.LastFour)
+				if suffix == "" && len(a.PlaidAccountID) >= 4 {
+					suffix = strings.ToUpper(a.PlaidAccountID[len(a.PlaidAccountID)-4:])
+				}
+				code = fmt.Sprintf("PL-%s-%s", base, suffix)
+			}
+			var availArg any
+			if a.AvailableBalance != nil {
+				availArg = round2(*a.AvailableBalance)
+			}
+			_, aErr := tx.Exec(ctx, `
+				INSERT INTO fin.accounts (
+					institution_id, code, name, account_type, last_four,
+					current_balance, available_balance, balance_current, balance_available,
+					balance_includes_pending, is_asset, include_in_net_worth, is_active, is_archived,
+					owner_user_id, household_id, visibility, plaid_item_id, plaid_account_id
+				)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $7, FALSE, $8, TRUE, TRUE, FALSE,
+				        NULLIF($9, '')::uuid, $10, $11, $12, $13)
+				ON CONFLICT (plaid_account_id) WHERE plaid_account_id IS NOT NULL AND plaid_account_id <> ''
+				DO UPDATE SET
+					plaid_item_id = EXCLUDED.plaid_item_id,
+					owner_user_id = COALESCE(fin.accounts.owner_user_id, EXCLUDED.owner_user_id),
+					household_id = COALESCE(fin.accounts.household_id, EXCLUDED.household_id),
+					visibility = EXCLUDED.visibility,
+					is_active = TRUE,
+					is_archived = FALSE,
+					updated_at = NOW()
+			`, instArg, code, a.AccountName, acctType, sanitizeLastFour(a.LastFour),
+				round2(a.CurrentBalance), availArg, isAsset,
+				toString(acctOwnerArg), acctHHArg, a.Visibility, itemDBID, a.PlaidAccountID)
+			if aErr != nil {
+				return 0, 0, aErr
+			}
+			acctsRestored++
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, err
+	}
+	return itemsRestored, acctsRestored, nil
+}
+
+// restorePlaidFromEnvIfConfigured supports zero-touch container disaster recovery via
+// PLAID_RECOVERY_JSON or PLAID_RECOVERY_FILE without ever logging access tokens.
+func (d *Domain) restorePlaidFromEnvIfConfigured(ctx context.Context) {
+	if d.db == nil {
+		return
+	}
+	rawStr := strings.TrimSpace(os.Getenv("PLAID_RECOVERY_JSON"))
+	if rawStr == "" {
+		if path := strings.TrimSpace(os.Getenv("PLAID_RECOVERY_FILE")); path != "" {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				d.logger.Warn("plaid recovery file unreadable", "path", path, "err", err)
+				return
+			}
+			rawStr = string(b)
+		}
+	}
+	if rawStr == "" {
+		return
+	}
+	bundle, err := ParsePlaidRecoveryBundle([]byte(rawStr))
+	if err != nil {
+		d.logger.Warn("plaid startup recovery payload invalid", "err", err)
+		return
+	}
+	itemsN, acctsN, err := d.restorePlaidRecoveryBundle(ctx, bundle)
+	if err != nil {
+		d.logger.Warn("plaid startup recovery failed", "err", err)
+		return
+	}
+	d.logger.Info("plaid startup recovery completed", "items_restored", itemsN, "accounts_restored", acctsN)
 }

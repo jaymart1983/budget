@@ -1780,6 +1780,22 @@ func TestPostgresE2E(t *testing.T) {
 	if whRec.Code != http.StatusOK {
 		t.Fatalf("POST /webhooks/plaid expected 200, got %d %s", whRec.Code, whRec.Body.String())
 	}
+
+	// Verify admin-only Plaid item recovery backup/restore (idempotent, protects 10 lifetime slots)
+	restorePayload := `{"version":1,"items":[{"environment":"sandbox","item_id":"item-recovery-e2e-1","access_token":"access-sandbox-recovery-demo","institution_id":"ins_109508","institution_name":"First Platypus Bank","sync_cursor":"cur-1","accounts":[{"plaid_account_id":"plaid-acct-e2e-1","account_name":"Recovery Checking","account_type":"checking","visibility":"obfuscated","current_balance":1234.56}]}]}`
+	recRest1 := doReq(http.MethodPost, "/api/plaid/items/restore", restorePayload)
+	if recRest1.Code != http.StatusOK || !strings.Contains(recRest1.Body.String(), `"items_restored":1`) {
+		t.Fatalf("POST /api/plaid/items/restore #1 failed: %d %s", recRest1.Code, recRest1.Body.String())
+	}
+	// Second restore of same item_id must remain idempotent
+	recRest2 := doReq(http.MethodPost, "/api/plaid/items/restore", restorePayload)
+	if recRest2.Code != http.StatusOK || !strings.Contains(recRest2.Body.String(), `"items_restored":1`) {
+		t.Fatalf("POST /api/plaid/items/restore #2 failed: %d %s", recRest2.Code, recRest2.Body.String())
+	}
+	recExp := doReq(http.MethodGet, "/api/plaid/items/export", "")
+	if recExp.Code != http.StatusOK || !strings.Contains(recExp.Body.String(), `"item-recovery-e2e-1"`) || !strings.Contains(recExp.Body.String(), `"access-sandbox-recovery-demo"`) {
+		t.Fatalf("GET /api/plaid/items/export failed: %d %s", recExp.Code, recExp.Body.String())
+	}
 }
 
 func extractID(m map[string]any) int64 {

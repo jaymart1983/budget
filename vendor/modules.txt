@@ -55,8 +55,9 @@ github.com/jackc/pgx/v5/pgxpool
 ## explicit; go 1.19
 github.com/jackc/puddle/v2
 github.com/jackc/puddle/v2/internal/genstack
-# github.com/jaymart1983/homelab-ops/platform v0.13.1
+# github.com/jaymart1983/homelab-ops/platform v0.14.0
 ## explicit; go 1.26.0
+github.com/jaymart1983/homelab-ops/platform/pkg/ai
 github.com/jaymart1983/homelab-ops/platform/pkg/auth
 github.com/jaymart1983/homelab-ops/platform/pkg/config
 github.com/jaymart1983/homelab-ops/platform/pkg/db

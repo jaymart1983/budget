@@ -8,7 +8,7 @@ import (
 )
 
 // PlatformVersion is the canonical tagged version of github.com/jaymart1983/homelab-ops/platform.
-const PlatformVersion = "v0.13.1"
+const PlatformVersion = "v0.14.0"
 
 var (
 	// AppCommit may optionally be stamped at build time via -ldflags

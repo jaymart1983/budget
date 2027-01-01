@@ -243,6 +243,9 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 // ---------------------------------------------------------------------------
 
 func (d *Domain) getKVSetting(ctx context.Context, key string) (string, bool) {
+	if d.db == nil {
+		return "", false
+	}
 	var raw string
 	var isSecret bool
 	err := d.db.QueryRow(ctx, `SELECT value_encrypted, is_secret FROM ops.kv_settings WHERE key = $1`, key).Scan(&raw, &isSecret)

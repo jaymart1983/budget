@@ -86,7 +86,7 @@ export interface SSOApp {
 	origin: string;
 }
 
-export const PLATFORM_VERSION = 'v0.13.1';
+export const PLATFORM_VERSION = 'v0.14.0';
 
 export interface PasskeyCredential {
 	id: string;

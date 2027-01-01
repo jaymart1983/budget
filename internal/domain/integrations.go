@@ -30,12 +30,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 )
 
 const (
 	defaultGeminiModel      = "gemini-3.8-flash"
-	geminiAPIBase           = "https://generativelanguage.googleapis.com/v1beta/models"
 	gmailIMAPHost           = "imap.gmail.com"
 	gmailIMAPPort           = 993
 	googleOAuthTokenURL     = "https://oauth2.googleapis.com/token"
@@ -291,7 +291,7 @@ func (d *Domain) wasSimpleFINRecentlySynced(ctx context.Context, window time.Dur
 
 func (d *Domain) drainQueuedIntakeDocs(ctx context.Context, limit int) int {
 	apiKey, _ := d.resolveGeminiConfig(ctx)
-	if apiKey == "" {
+	if !ai.IsConfigured(apiKey) {
 		return 0
 	}
 	rows, err := d.db.Query(ctx, `
@@ -328,7 +328,7 @@ func (d *Domain) drainQueuedIntakeDocs(ctx context.Context, limit int) int {
 
 func (d *Domain) runDueAssetValuations(ctx context.Context, limit int) int {
 	apiKey, _ := d.resolveGeminiConfig(ctx)
-	if apiKey == "" {
+	if !ai.IsConfigured(apiKey) {
 		return 0
 	}
 	rows, err := d.db.Query(ctx, `
@@ -400,6 +400,20 @@ type geminiCitation struct {
 	URI   string `json:"uri"`
 }
 
+type aiThreadIDCtxKey struct{}
+
+// withAIThreadID attaches a persistent AI chat thread identifier to ctx for X-MWAP-Thread-ID scoping.
+func withAIThreadID(ctx context.Context, threadID string) context.Context {
+	return context.WithValue(ctx, aiThreadIDCtxKey{}, strings.TrimSpace(threadID))
+}
+
+func aiThreadIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(aiThreadIDCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 func (d *Domain) callGeminiRaw(
 	ctx context.Context,
 	systemPrompt string,
@@ -410,15 +424,13 @@ func (d *Domain) callGeminiRaw(
 ) (map[string]any, string, []geminiCitation, string, error) {
 	apiKey, model := d.resolveGeminiConfig(ctx)
 	apiKey = strings.TrimSpace(apiKey)
-	if apiKey == "" {
-		return nil, "", nil, "", errors.New("Gemini API key is not configured in Settings > AI.")
+	if !ai.IsConfigured(apiKey) {
+		return nil, "", nil, "", errors.New("AI provider is not configured (neither agy bridge nor Gemini API key is available).")
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {
 		model = defaultGeminiModel
 	}
-
-	endpoint := fmt.Sprintf("%s/%s:generateContent", geminiAPIBase, url.PathEscape(model))
 
 	genConfig := map[string]any{
 		"temperature": 0.1,
@@ -453,36 +465,36 @@ func (d *Domain) callGeminiRaw(
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, "", nil, model, err
+	appSlug := "budget"
+	if d.cfg != nil && strings.TrimSpace(d.cfg.AppSlug) != "" {
+		appSlug = strings.TrimSpace(d.cfg.AppSlug)
 	}
-	req.Header.Set("x-goog-api-key", apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", nil, model, fmt.Errorf("Gemini request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, "", nil, model, fmt.Errorf("Gemini response read failed: %w", err)
+	opts := ai.GeminiCallOptions{
+		Config:       ai.FromPlatformConfig(d.cfg),
+		AppSlug:      appSlug,
+		UserID:       currentAuthUserID(ctx),
+		ThreadID:     aiThreadIDFromContext(ctx),
+		GeminiAPIKey: apiKey,
+		HTTPClient:   &http.Client{Timeout: timeout},
 	}
 
-	if resp.StatusCode >= 400 {
-		errDetail := fmt.Sprintf("HTTP %d", resp.StatusCode)
+	rawResp, err := ai.DoGeminiGenerateContent(reqCtx, opts, model, bodyBytes)
+	if err != nil {
+		return nil, "", nil, model, fmt.Errorf("AI request failed: %w", err)
+	}
+	respBody := rawResp.Body
+
+	if rawResp.StatusCode >= 400 {
+		errDetail := fmt.Sprintf("HTTP %d", rawResp.StatusCode)
 		var errObj map[string]any
 		if json.Unmarshal(respBody, &errObj) == nil {
 			if eMap, ok := errObj["error"].(map[string]any); ok {
 				if msg := toString(eMap["message"]); msg != "" {
-					errDetail = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)
+					errDetail = fmt.Sprintf("HTTP %d: %s", rawResp.StatusCode, msg)
 				}
 			}
 		}
-		return nil, "", nil, model, fmt.Errorf("Gemini API error (%s)", errDetail)
+		return nil, "", nil, model, fmt.Errorf("AI provider error (%s)", errDetail)
 	}
 
 	var data map[string]any
@@ -5191,8 +5203,13 @@ func (d *Domain) handleGetIntegrationsStatus(w http.ResponseWriter, r *http.Requ
 		mcpURL = d.cfg.MCPResourceURL()
 	}
 
+	apiKey, _ := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"simplefin_configured": sfConnected,
+		"ai_enabled":           aiEnabled,
+		"gemini_configured":    aiEnabled,
 		"last_sync":            lastSync,
 		"sync_runs":            runs,
 		"recent_sync_runs":     runs,
@@ -5382,6 +5399,7 @@ func (d *Domain) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 func (d *Domain) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	apiKey, model := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
 
 	dbKey, hasDB := d.getKVSetting(ctx, "gemini_api_key")
 	keySource := "none"
@@ -5389,10 +5407,13 @@ func (d *Domain) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 		keySource = "database"
 	} else if apiKey != "" {
 		keySource = "env_or_file"
+	} else if aiEnabled {
+		keySource = "agy_bridge"
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"gemini_configured": apiKey != "",
+		"ai_enabled":        aiEnabled,
+		"gemini_configured": aiEnabled,
 		"key_source":        keySource,
 		"gemini_model":      model,
 		"default_model":     defaultGeminiModel,
@@ -5441,9 +5462,11 @@ func (d *Domain) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 	})
 
 	apiKey, model := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
-		"gemini_configured": apiKey != "",
+		"ai_enabled":        aiEnabled,
+		"gemini_configured": aiEnabled,
 		"gemini_model":      model,
 		"default_model":     defaultGeminiModel,
 		"available_models":  availableGeminiModels,

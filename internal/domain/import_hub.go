@@ -856,7 +856,8 @@ Return STRICT JSON:
 		string(histJSON),
 	)
 
-	if parsed, _, err := d.callGeminiJSON(ctx, sysPrompt, userPrompt, "", nil, false); err == nil && parsed != nil {
+	chatCtx := withAIThreadID(ctx, fmt.Sprintf("import-session-%d", sid))
+	if parsed, _, err := d.callGeminiJSON(chatCtx, sysPrompt, userPrompt, "", nil, false); err == nil && parsed != nil {
 		if rep := strings.TrimSpace(toString(parsed["reply"])); rep != "" {
 			replyText = rep
 		}

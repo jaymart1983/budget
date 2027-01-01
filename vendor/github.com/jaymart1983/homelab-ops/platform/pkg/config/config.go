@@ -103,6 +103,9 @@ type Config struct {
 	ProfileFields ProfileFields
 
 	// Optional AI, Web Push, Comms, and WebRTC integrations.
+	AIProvider          string
+	AIBridgeURL         string
+	AIBridgeToken       string
 	GeminiAPIKey        string
 	GeminiModel         string
 	VAPIDPublicKey      string
@@ -253,6 +256,9 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		TurnstileVerifyURL:         get("TURNSTILE_VERIFY_URL", "https://challenges.cloudflare.com/turnstile/v0/siteverify"),
 		AuthStartRateLimit:         authStartRateLimit,
 		ProfileFields:              profileFields,
+		AIProvider:                 strings.ToLower(get("AI_PROVIDER", "auto")),
+		AIBridgeURL:                strings.TrimRight(get("AI_BRIDGE_URL", get("CHAT_BRIDGE_URL", "")), "/"),
+		AIBridgeToken:              get("AI_BRIDGE_TOKEN", get("CHAT_BRIDGE_TOKEN", "")),
 		GeminiAPIKey:               get("GEMINI_API_KEY", ""),
 		GeminiModel:                get("GEMINI_MODEL", "gemini-2.5-flash"),
 		VAPIDPublicKey:             get("VAPID_PUBLIC_KEY", ""),
@@ -380,6 +386,21 @@ func (c *Config) Validate() error {
 		pu, err := url.Parse(c.AuthPolicyHubURL)
 		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
 			return fmt.Errorf("AUTH_POLICY_HUB_URL %q must be a valid http(s) URL", c.AuthPolicyHubURL)
+		}
+	}
+
+	if c.AIProvider == "" {
+		c.AIProvider = "auto"
+	}
+	switch c.AIProvider {
+	case "auto", "agy", "gemini":
+	default:
+		return fmt.Errorf("AI_PROVIDER %q must be auto, agy, or gemini", c.AIProvider)
+	}
+	if c.AIBridgeURL != "" {
+		bu, err := url.Parse(c.AIBridgeURL)
+		if err != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+			return fmt.Errorf("AI_BRIDGE_URL %q must be a valid http(s) URL", c.AIBridgeURL)
 		}
 	}
 

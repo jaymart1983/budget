@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 )
 
 var (
@@ -1248,8 +1249,8 @@ func (d *Domain) handleAccountsAIParse(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if d.geminiMultiFunc == nil {
 		apiKey, _ := d.resolveGeminiConfig(ctx)
-		if strings.TrimSpace(apiKey) == "" {
-			writeErr(w, http.StatusBadRequest, "Gemini API key is not configured. Set BUDGET_GEMINI_API_KEY (or configure it in Settings > AI) to parse account statements and screenshots.")
+		if !ai.IsConfigured(apiKey) {
+			writeErr(w, http.StatusBadRequest, "AI provider is not configured. Configure AI_PROVIDER=agy (bridge) or set BUDGET_GEMINI_API_KEY in Settings > AI to parse account statements and screenshots.")
 			return
 		}
 	}

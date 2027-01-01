@@ -17,8 +17,7 @@ SET item_kind = 'variable_bucket',
 WHERE item_kind = 'progressive';
 
 UPDATE fin.alternate_budget_items
-SET item_kind = 'variable_bucket',
-    updated_at = NOW()
+SET item_kind = 'variable_bucket'
 WHERE item_kind = 'progressive';
 
 -- Tighten item_kind CHECK constraints (remove 'progressive')

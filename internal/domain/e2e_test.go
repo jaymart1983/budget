@@ -1796,6 +1796,49 @@ func TestPostgresE2E(t *testing.T) {
 	if recExp.Code != http.StatusOK || !strings.Contains(recExp.Body.String(), `"item-recovery-e2e-1"`) || !strings.Contains(recExp.Body.String(), `"access-sandbox-recovery-demo"`) {
 		t.Fatalf("GET /api/plaid/items/export failed: %d %s", recExp.Code, recExp.Body.String())
 	}
+
+	// Verify migration 0027 Account Source Explorer endpoint (snapshots + transactions)
+	sfBal := 1450.25
+	plBal := 1450.25
+	if err := upsertAccountSourceSnapshot(context.Background(), pool, AccountSourceSnapshotInput{
+		AccountID:         chkID,
+		Source:            "simplefin",
+		ExternalAccountID: "sf-e2e-1",
+		InstitutionName:   "First Platypus Bank",
+		AccountName:       "Primary Checking",
+		BalanceCurrent:    &sfBal,
+		RawPayload:        map[string]any{"provider": "simplefin"},
+	}); err != nil {
+		t.Fatalf("upsert simplefin snapshot: %v", err)
+	}
+	if err := upsertAccountSourceSnapshot(context.Background(), pool, AccountSourceSnapshotInput{
+		AccountID:         chkID,
+		Source:            "plaid",
+		ExternalAccountID: "pl-e2e-1",
+		InstitutionName:   "First Platypus Bank",
+		AccountName:       "Primary Checking",
+		BalanceCurrent:    &plBal,
+		RawPayload:        map[string]any{"provider": "plaid"},
+	}); err != nil {
+		t.Fatalf("upsert plaid snapshot: %v", err)
+	}
+	if err := upsertAccountSourceTransaction(context.Background(), pool, AccountSourceTxInput{
+		AccountID:    chkID,
+		Source:       "plaid",
+		ExternalTxID: "pl-tx-e2e-1",
+		PostedDate:   "2026-05-10",
+		Amount:       -42.50,
+		MerchantName: "Corner Coffee",
+		Description:  "Coffee Purchase",
+		Category:     "Dining",
+		RawPayload:   map[string]any{"transaction_id": "pl-tx-e2e-1"},
+	}); err != nil {
+		t.Fatalf("upsert plaid explorer tx: %v", err)
+	}
+	recExplorer := doReq(http.MethodGet, "/api/accounts/"+itoa(chkID)+"/explorer?source=all", "")
+	if recExplorer.Code != http.StatusOK || !strings.Contains(recExplorer.Body.String(), `"simplefin"`) || !strings.Contains(recExplorer.Body.String(), `"pl-tx-e2e-1"`) {
+		t.Fatalf("GET /api/accounts/%d/explorer failed: %d %s", chkID, recExplorer.Code, recExplorer.Body.String())
+	}
 }
 
 func extractID(m map[string]any) int64 {

@@ -358,7 +358,11 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		a["visibility"] = vis
 		a["is_owner"] = ownerID == "" || ownerID == uid
 		a["transactions_hidden"] = !CanUserViewAccountTransactions(vis, ownerID, uid)
-		a["is_plaid"] = a["plaid_item_id"] != nil
+		isSF, isPlaid, connectedSources := ComputeAccountConnectedSources(a)
+		a["is_simplefin"] = isSF
+		a["is_plaid"] = isPlaid
+		a["connected_sources"] = connectedSources
+		a["has_explorer"] = len(connectedSources) > 0
 
 		posted := round2(toFloat(a["current_balance"]))
 		if a["balance_current"] != nil {

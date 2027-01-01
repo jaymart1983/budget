@@ -103,6 +103,7 @@ func New(d Deps) *Domain {
 func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
 	d.registerHouseholdRoutes(mux)
 	d.registerAccountAndLedgerRoutes(mux)
+	d.registerAccountExplorerRoutes(mux)
 	d.registerAccountLoanAIRoutes(mux)
 	d.registerBudgetRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)

@@ -190,6 +190,50 @@ export interface BalanceClarity {
 	balance_subtitle: string;
 }
 
+export interface AccountSourceSnapshot {
+	id: number;
+	account_id: number;
+	source: 'simplefin' | 'plaid';
+	external_account_id: string;
+	institution_name: string;
+	account_name: string;
+	balance_current?: number | null;
+	balance_available?: number | null;
+	pending_total: number;
+	balance_includes_pending: boolean;
+	raw_payload: Record<string, unknown>;
+	synced_at: string;
+}
+
+export interface AccountSourceTransaction {
+	id: number;
+	account_id: number;
+	source: 'simplefin' | 'plaid';
+	external_tx_id: string;
+	posted_date: string;
+	amount: number;
+	description: string;
+	merchant_name: string;
+	pending: boolean;
+	category: string;
+	matched_transaction_id?: number | null;
+	is_matched?: boolean;
+	ledger_source?: string | null;
+	obfuscated?: boolean;
+	raw_payload: Record<string, unknown>;
+	synced_at: string;
+}
+
+export interface AccountExplorerResponse {
+	account: Account;
+	connected_sources: ('simplefin' | 'plaid')[];
+	source: 'simplefin' | 'plaid' | 'all';
+	snapshots: Partial<Record<'simplefin' | 'plaid', AccountSourceSnapshot>>;
+	transactions: AccountSourceTransaction[];
+	transactions_hidden: boolean;
+	obfuscated: boolean;
+}
+
 export interface Account {
 	id: number;
 	institution_id?: number | null;
@@ -218,7 +262,10 @@ export interface Account {
 	interest_rate?: number | null;
 	is_asset: boolean;
 	is_synced?: boolean;
+	is_simplefin?: boolean;
 	is_plaid?: boolean;
+	connected_sources?: ('simplefin' | 'plaid')[];
+	has_explorer?: boolean;
 	plaid_item_id?: number | null;
 	household_id?: number | null;
 	visibility?: 'full' | 'obfuscated' | 'balance_only';

@@ -29,8 +29,12 @@
 		mask?: string;
 		type?: string;
 		subtype?: string;
-		current_balance: number;
+		mapped_type?: string;
+		current_balance?: number;
+		balance_current?: number;
 		available_balance?: number | null;
+		balance_available?: number | null;
+		suggested_existing_account_id?: number | null;
 	}
 
 	interface MappingDraft {
@@ -43,6 +47,7 @@
 		available_balance?: number | null;
 		mode: 'create' | 'attach' | 'skip';
 		existing_account_id: string;
+		auto_matched: boolean;
 		visibility: 'full' | 'obfuscated' | 'balance_only';
 	}
 
@@ -348,23 +353,41 @@
 
 					mappingItemId = exRes.plaid_item_id;
 					mappingInstitution = exRes.institution_name || instName;
+					const normInst = (instName || '').toLowerCase().trim();
 					mappingRows = (exRes.accounts ?? []).map((pa) => {
-						// Auto-suggest matching existing account by last-4 mask if present
-						const match = pa.mask
-							? existingAccounts.find(
-									(ea) => ea.last_four && ea.last_four === pa.mask && !ea.plaid_item_id
-								)
-							: undefined;
+						// 1. Honor server-computed institution/mask/name match suggestion
+						let match: Account | undefined;
+						if (pa.suggested_existing_account_id) {
+							match = existingAccounts.find((ea) => ea.id === pa.suggested_existing_account_id);
+						}
+						// 2. Fallback client-side match by mask or institution + name overlap
+						if (!match && pa.mask) {
+							match = existingAccounts.find(
+								(ea) => ea.last_four && ea.last_four === pa.mask && !ea.plaid_item_id
+							);
+						}
+						if (!match && normInst) {
+							const pName = (pa.name || pa.official_name || '').toLowerCase();
+							match = existingAccounts.find((ea) => {
+								if (ea.plaid_item_id) return false;
+								const eaInst = (ea.institution_name || '').toLowerCase();
+								const instHit = eaInst && (eaInst.includes(normInst) || normInst.includes(eaInst));
+								const typeHit = !pa.mapped_type || ea.account_type === pa.mapped_type;
+								const nameHit = pName && ea.name.toLowerCase().includes(pName.split(' ')[0]);
+								return instHit && (typeHit || nameHit);
+							});
+						}
 						return {
 							plaid_account_id: pa.plaid_account_id,
 							name: pa.name || pa.official_name || 'Account',
 							mask: pa.mask || '',
 							subtype: pa.subtype || '',
 							type: pa.type || '',
-							current_balance: Number(pa.current_balance || 0),
-							available_balance: pa.available_balance ?? null,
+							current_balance: Number(pa.balance_current ?? pa.current_balance ?? 0),
+							available_balance: pa.balance_available ?? pa.available_balance ?? null,
 							mode: match ? 'attach' : 'create',
 							existing_account_id: match ? String(match.id) : '',
+							auto_matched: Boolean(match),
 							visibility: 'full'
 						};
 					});
@@ -901,6 +924,11 @@
 									<span class="dim mono" style="font-size: 12px;">••••{row.mask}</span>
 								{/if}
 								<span class="badge">{row.subtype || row.type || 'account'}</span>
+								{#if row.auto_matched && row.mode === 'attach'}
+									<span class="badge badge-green" title="Auto-matched to existing SimpleFIN/manual account">
+										Auto-matched (1 Unified Record)
+									</span>
+								{/if}
 							</div>
 							<span class="num muted" style="font-size: 12.5px;">
 								Current Balance: {fmtMoney(row.current_balance)}

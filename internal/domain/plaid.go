@@ -548,12 +548,28 @@ func (d *Domain) handlePlaidExchange(w http.ResponseWriter, r *http.Request) {
 
 	scope := d.resolveUserHouseholdScope(ctx)
 	existingAccounts, _ := queryRowsMaps(ctx, d.db, `
-		SELECT id, code, name, account_type, current_balance, visibility, plaid_account_id
-		FROM fin.accounts
-		WHERE is_active = TRUE
-		  AND `+accountVisibleSQL("fin.accounts", "$1", "$2")+`
-		ORDER BY name ASC
+		SELECT a.id, a.code, a.name, a.account_type, a.last_four, a.current_balance,
+		       a.visibility, a.plaid_account_id, COALESCE(i.name, 'Manual') AS institution_name
+		FROM fin.accounts a
+		LEFT JOIN fin.institutions i ON i.id = a.institution_id
+		WHERE a.is_active = TRUE
+		  AND `+accountVisibleSQL("a", "$1", "$2")+`
+		ORDER BY a.name ASC
 	`, scope.UserID, scope.HouseholdID)
+
+	// Attach suggested existing SimpleFIN/manual account match to every discovered Plaid account
+	for _, pa := range plaidAccounts {
+		suggID := SuggestMatchingSimpleFINAccount(
+			instName,
+			toString(pa["name"]),
+			toString(pa["mask"]),
+			toString(pa["mapped_type"]),
+			existingAccounts,
+		)
+		if suggID > 0 {
+			pa["suggested_existing_account_id"] = suggID
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
@@ -963,10 +979,39 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 			desc = merch
 		}
 		rawBytes, _ := json.Marshal(raw)
+		plaidCat := ""
+		if pfc, ok := raw["personal_finance_category"].(map[string]any); ok {
+			plaidCat = strings.TrimSpace(toString(pfc["primary"]))
+		}
+		if plaidCat == "" {
+			if cats, ok := raw["category"].([]any); ok && len(cats) > 0 {
+				plaidCat = strings.TrimSpace(toString(cats[0]))
+			}
+		}
+		recordSourceTx := func(matchedID int64) {
+			var mp *int64
+			if matchedID > 0 {
+				mp = &matchedID
+			}
+			_ = upsertAccountSourceTransaction(ctx, tx, AccountSourceTxInput{
+				AccountID:            finAcctID,
+				Source:               "plaid",
+				ExternalTxID:         pTxID,
+				PostedDate:           dt,
+				Amount:               amt,
+				Description:          desc,
+				MerchantName:         merch,
+				Pending:              isPending,
+				Category:             plaidCat,
+				MatchedTransactionID: mp,
+				RawPayload:           raw,
+			})
+		}
 
 		// 1. Replace pending transaction in-place when posted transaction arrives
 		if pendingTxID != "" {
-			tag, uErr := tx.Exec(ctx, `
+			var replacedID int64
+			uErr := tx.QueryRow(ctx, `
 				UPDATE fin.transactions
 				SET plaid_transaction_id = $1,
 				    plaid_pending_transaction_id = $2,
@@ -978,8 +1023,10 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 				    raw_payload = $8::jsonb,
 				    updated_at = NOW()
 				WHERE account_id = $9 AND plaid_transaction_id = $2
-			`, pTxID, pendingTxID, dt, amt, merch, desc, isPending, string(rawBytes), finAcctID)
-			if uErr == nil && tag.RowsAffected() > 0 {
+				RETURNING id
+			`, pTxID, pendingTxID, dt, amt, merch, desc, isPending, string(rawBytes), finAcctID).Scan(&replacedID)
+			if uErr == nil && replacedID > 0 {
+				recordSourceTx(replacedID)
 				return false, nil
 			}
 		}
@@ -1004,10 +1051,12 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 				    updated_at = NOW()
 				WHERE id = $4
 			`, pTxID, pendingTxID, isPending, existingID)
+			recordSourceTx(existingID)
 			return false, nil
 		}
 
 		// 3. Upsert by plaid_transaction_id
+		var ledgerTxID int64
 		var wasInserted bool
 		err := tx.QueryRow(ctx, `
 			INSERT INTO fin.transactions (
@@ -1024,8 +1073,11 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 				is_pending = EXCLUDED.is_pending,
 				raw_payload = EXCLUDED.raw_payload,
 				updated_at = NOW()
-			RETURNING (xmax = 0) AS was_inserted
-		`, finAcctID, pTxID, pendingTxID, dt, amt, merch, desc, isPending, string(rawBytes)).Scan(&wasInserted)
+			RETURNING id, (xmax = 0) AS was_inserted
+		`, finAcctID, pTxID, pendingTxID, dt, amt, merch, desc, isPending, string(rawBytes)).Scan(&ledgerTxID, &wasInserted)
+		if err == nil {
+			recordSourceTx(ledgerTxID)
+		}
 		return wasInserted, err
 	}
 
@@ -1092,8 +1144,11 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 				bals, _ := am["balances"].(map[string]any)
 				curBal := round2(toFloat(bals["current"]))
 				var availArg any
+				var availPtr *float64
 				if bals["available"] != nil {
-					availArg = round2(toFloat(bals["available"]))
+					av := round2(toFloat(bals["available"]))
+					availArg = av
+					availPtr = &av
 				}
 				_, _ = tx.Exec(ctx, `
 					UPDATE fin.accounts
@@ -1106,6 +1161,19 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 					    updated_at = NOW()
 					WHERE id = $3
 				`, curBal, availArg, finAcctID)
+
+				// Record Plaid source snapshot for unified Account Data Explorer
+				_ = upsertAccountSourceSnapshot(ctx, tx, AccountSourceSnapshotInput{
+					AccountID:              finAcctID,
+					Source:                 "plaid",
+					ExternalAccountID:      pAcctID,
+					InstitutionName:        instName,
+					AccountName:            toString(am["name"]),
+					BalanceCurrent:         &curBal,
+					BalanceAvailable:       availPtr,
+					BalanceIncludesPending: false,
+					RawPayload:             am,
+				})
 			}
 		}
 
@@ -1113,7 +1181,7 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 		hasMore = toBool(resp["has_more"])
 	}
 
-	// Recompute pending_total for every account linked to this Plaid item
+	// Recompute pending_total for every account linked to this Plaid item (both fin.accounts & explorer snapshot)
 	for _, finAcctID := range acctByPlaid {
 		_, _ = tx.Exec(ctx, `
 			UPDATE fin.accounts
@@ -1124,6 +1192,7 @@ func (d *Domain) syncPlaidItem(ctx context.Context, plaidItemDBID int64) (map[st
 			updated_at = NOW()
 			WHERE id = $1
 		`, finAcctID)
+		refreshSourceSnapshotPendingTotal(ctx, tx, finAcctID, "plaid")
 	}
 
 	_, err = tx.Exec(ctx, `

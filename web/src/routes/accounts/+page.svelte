@@ -10,6 +10,7 @@
 		type Account
 	} from '$lib/api';
 	import AccountAiModal from '$lib/components/AccountAiModal.svelte';
+	import AccountExplorerModal from '$lib/components/AccountExplorerModal.svelte';
 	import PlaidConnectPanel from '$lib/components/PlaidConnectPanel.svelte';
 	import { appState } from '$lib/state.svelte';
 
@@ -69,6 +70,14 @@
 
 	// AI Modal
 	let aiModalOpen = $state(false);
+	// Account Detail & Data Explorer Modal
+	let explorerAccount = $state<Account | null>(null);
+	let explorerInitialTab = $state<'overview' | 'explorer'>('overview');
+
+	function openAccountModal(acc: Account, tab: 'overview' | 'explorer' = 'overview') {
+		explorerAccount = acc;
+		explorerInitialTab = tab;
+	}
 	let aiTargetAccount = $state<Account | null>(null);
 
 	// Balance Update Modal
@@ -575,13 +584,35 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-sky">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
 										{#if acc.is_owner !== false}
 											<select
 												class="input vis-select"
@@ -676,13 +707,35 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-violet">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
 										{#if acc.is_owner !== false}
 											<select
 												class="input vis-select"
@@ -784,13 +837,36 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-amber">{acc.code}</span>
-										<strong style="font-size: 16px;">{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											style="font-size: 16px;"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
 										{#if acc.is_owner !== false}
 											<select
 												class="input vis-select"
@@ -1022,13 +1098,35 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-green">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_plaid ? 'badge badge-sky' : acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_plaid ? 'Plaid Synced' : acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
 										{#if acc.is_owner !== false}
 											<select
 												class="input vis-select"
@@ -1355,6 +1453,18 @@
 	onApplied={loadAccounts}
 />
 
+<!-- Unified SimpleFIN + Plaid Account Detail & Data Explorer Modal -->
+<AccountExplorerModal
+	account={explorerAccount}
+	initialTab={explorerInitialTab}
+	onClose={() => (explorerAccount = null)}
+	onUpdateBalance={openBalanceModal}
+	onEdit={openEditModal}
+	onUpdateAi={openAiForAccount}
+	onVisibilityChange={updateAccountVisibility}
+	onSynced={loadAccounts}
+/>
+
 <style>
 	.sync-bar {
 		padding: 12px 16px;
@@ -1364,6 +1474,23 @@
 		border-radius: 12px;
 		border: 1px solid var(--border);
 		background: var(--surface-raised, transparent);
+	}
+	.acct-name-btn {
+		background: transparent;
+		border: 0;
+		padding: 0;
+		color: inherit;
+		font: inherit;
+		font-weight: 700;
+		cursor: pointer;
+		text-align: left;
+	}
+	.acct-name-btn:hover {
+		text-decoration: underline;
+	}
+	.explorer-btn {
+		padding: 2px 7px;
+		font-size: 11.5px;
 	}
 	.mod-pill {
 		font-size: 11px;

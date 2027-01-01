@@ -1308,6 +1308,20 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		`, acctID, acct.BalanceDate, acct.Balance, acct.AvailableBalance); err != nil {
 			return failRun(err)
 		}
+
+		// Record SimpleFIN source snapshot for unified Account Data Explorer
+		sfCur := acct.Balance
+		_ = upsertAccountSourceSnapshot(ctx, tx, AccountSourceSnapshotInput{
+			AccountID:              acctID,
+			Source:                 "simplefin",
+			ExternalAccountID:      acct.ExternalID,
+			InstitutionName:        acct.InstitutionName,
+			AccountName:            acct.Name,
+			BalanceCurrent:         &sfCur,
+			BalanceAvailable:       acct.AvailableBalance,
+			BalanceIncludesPending: false,
+			RawPayload:             acct,
+		})
 	}
 
 	for _, h := range data.Holdings {
@@ -1341,6 +1355,7 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 			continue
 		}
 		rawBytes, _ := json.Marshal(t.RawPayload)
+		var ledgerTxID int64
 		var wasInserted bool
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO fin.transactions (
@@ -1361,16 +1376,37 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 				is_pending = EXCLUDED.is_pending,
 				raw_payload = EXCLUDED.raw_payload,
 				updated_at = NOW()
-			RETURNING (xmax = 0) AS was_inserted
+			RETURNING id, (xmax = 0) AS was_inserted
 		`, acctID, t.ExternalID, t.PostedDate, t.TransactedDate, t.Amount,
-			t.MerchantName, t.Description, t.IsPending, string(rawBytes)).Scan(&wasInserted); err != nil {
+			t.MerchantName, t.Description, t.IsPending, string(rawBytes)).Scan(&ledgerTxID, &wasInserted); err != nil {
 			return failRun(err)
 		}
+		var matchedPtr *int64
+		if ledgerTxID > 0 {
+			matchedPtr = &ledgerTxID
+		}
+		_ = upsertAccountSourceTransaction(ctx, tx, AccountSourceTxInput{
+			AccountID:            acctID,
+			Source:               "simplefin",
+			ExternalTxID:         t.ExternalID,
+			PostedDate:           t.PostedDate.Format("2006-01-02"),
+			Amount:               t.Amount,
+			Description:          t.Description,
+			MerchantName:         t.MerchantName,
+			Pending:              t.IsPending,
+			MatchedTransactionID: matchedPtr,
+			RawPayload:           t.RawPayload,
+		})
 		if wasInserted {
 			txAdded++
 		} else {
 			txUpdated++
 		}
+	}
+
+	// Recompute SimpleFIN source snapshot pending_total for every synced account
+	for _, acctID := range acctIDByExt {
+		refreshSourceSnapshotPendingTotal(ctx, tx, acctID, "simplefin")
 	}
 
 	// Auto-archive SimpleFIN accounts that are completely absent from a clean, zero-error sync.

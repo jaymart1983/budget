@@ -1539,7 +1539,7 @@ func TestPostgresE2E(t *testing.T) {
 		PendingSettlement *map[string]any `json:"pending_settlement"`
 	}
 	_ = json.NewDecoder(recHome1.Body).Decode(&home1)
-	if home1.PendingSettlement == nil || toString((*home1.PendingSettlement)["budget_month"]) != "2027-09" || toString((*home1.PendingSettlement)["status"]) != "pending" {
+	if home1.PendingSettlement == nil || toString((*home1.PendingSettlement)["month"]) != "2027-09" || toString((*home1.PendingSettlement)["status"]) != "pending" {
 		t.Fatalf("expected pending 2027-09 settlement on 2027-10 Budget Home, got %+v", home1.PendingSettlement)
 	}
 

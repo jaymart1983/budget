@@ -43,7 +43,7 @@
 		available_balance?: number | null;
 		mode: 'create' | 'attach' | 'skip';
 		existing_account_id: string;
-		visibility: 'full' | 'balance_only' | 'private';
+		visibility: 'full' | 'obfuscated' | 'balance_only';
 	}
 
 	interface PlaidConfigResponse {
@@ -670,9 +670,9 @@
 									aria-label="Visibility for {row.name}"
 									bind:value={row.visibility}
 								>
-									<option value="full">Full Visibility (Household)</option>
-									<option value="balance_only">Balance Only (Hide Transactions)</option>
-									<option value="private">Private (Only Me)</option>
+									<option value="full">Full (Household)</option>
+									<option value="obfuscated">Obfuscated (Blur Merchants)</option>
+									<option value="balance_only">Balance Only (Hide Txs)</option>
 								</select>
 							{/if}
 						</div>

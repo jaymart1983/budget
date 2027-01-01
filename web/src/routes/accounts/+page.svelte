@@ -431,7 +431,7 @@
 				body: JSON.stringify({ visibility: vis })
 			});
 			const label =
-				vis === 'private' ? 'Private' : vis === 'balance_only' ? 'Balance Only' : 'Full Visibility';
+				vis === 'obfuscated' ? 'Obfuscated' : vis === 'balance_only' ? 'Balance' : 'Full';
 			appState.notify(`Set "${acc.name}" visibility to ${label}`);
 			appState.bumpDataVersion();
 			await loadAccounts();
@@ -591,12 +591,14 @@
 												onchange={(e) =>
 													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
 											>
-												<option value="full">Full Visibility</option>
-												<option value="balance_only">Balance Only</option>
-												<option value="private">Private</option>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
 											</select>
 										{:else if acc.transactions_hidden}
-											<span class="badge badge-amber">Balance Only</span>
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
 										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
@@ -690,12 +692,14 @@
 												onchange={(e) =>
 													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
 											>
-												<option value="full">Full Visibility</option>
-												<option value="balance_only">Balance Only</option>
-												<option value="private">Private</option>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
 											</select>
 										{:else if acc.transactions_hidden}
-											<span class="badge badge-amber">Balance Only</span>
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
 										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
@@ -796,12 +800,14 @@
 												onchange={(e) =>
 													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
 											>
-												<option value="full">Full Visibility</option>
-												<option value="balance_only">Balance Only</option>
-												<option value="private">Private</option>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
 											</select>
 										{:else if acc.transactions_hidden}
-											<span class="badge badge-amber">Balance Only</span>
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
 										{/if}
 										{#if acc.debt_profile?.loan_type && acc.debt_profile.loan_type !== 'other'}
 											<span class="badge">{acc.debt_profile.loan_type}</span>
@@ -1032,12 +1038,14 @@
 												onchange={(e) =>
 													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
 											>
-												<option value="full">Full Visibility</option>
-												<option value="balance_only">Balance Only</option>
-												<option value="private">Private</option>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
 											</select>
 										{:else if acc.transactions_hidden}
-											<span class="badge badge-amber">Balance Only</span>
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
 										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">

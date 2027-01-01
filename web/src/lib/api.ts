@@ -17,6 +17,50 @@ export interface UserProfile {
 	timezone?: string;
 }
 
+export interface HouseholdRecord {
+	id: number;
+	name: string;
+	owner_user_id?: string | null;
+	owner_name?: string;
+	owner_email?: string;
+	is_owner?: boolean;
+	created_at?: string;
+}
+
+export interface HouseholdMember {
+	id: number;
+	household_id: number;
+	user_id?: string | null;
+	invited_email: string;
+	email: string;
+	display_name?: string;
+	avatar_url?: string;
+	role: 'owner' | 'member';
+	status: 'invited' | 'active' | 'declined';
+	is_self?: boolean;
+	joined_at?: string | null;
+	created_at?: string;
+}
+
+export interface PendingHouseholdInvite {
+	id: number;
+	household_id: number;
+	household_name: string;
+	invited_email: string;
+	invited_by_name: string;
+	invited_by_email?: string;
+	created_at?: string;
+}
+
+export interface HouseholdResponse {
+	independent: boolean;
+	household: HouseholdRecord | null;
+	members: HouseholdMember[];
+	active_member_count: number;
+	can_transfer_owner: boolean;
+	pending_invites: PendingHouseholdInvite[];
+}
+
 export interface ProfileFields {
 	phone: boolean;
 	address: boolean;
@@ -176,7 +220,8 @@ export interface Account {
 	is_synced?: boolean;
 	is_plaid?: boolean;
 	plaid_item_id?: number | null;
-	visibility?: 'full' | 'balance_only' | 'private';
+	household_id?: number | null;
+	visibility?: 'full' | 'obfuscated' | 'balance_only';
 	owner_user_id?: string | null;
 	is_owner?: boolean;
 	transactions_hidden?: boolean;
@@ -231,6 +276,7 @@ export interface Transaction {
 	amount: number;
 	running_balance?: number | null;
 	running_balance_pending?: boolean;
+	obfuscated?: boolean;
 	merchant_name: string;
 	description: string;
 	category_id?: number | null;

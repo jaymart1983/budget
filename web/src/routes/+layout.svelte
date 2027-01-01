@@ -4,7 +4,14 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { ProfileMenu, PwaInstallBanner } from '@mwap/ui';
-	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
+	import {
+		apiFetch,
+		ApiError,
+		shiftMonth,
+		type AuthMeResponse,
+		type HouseholdResponse,
+		type PendingHouseholdInvite
+	} from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import DocumentIntakeModal from '$lib/components/DocumentIntakeModal.svelte';
@@ -12,6 +19,8 @@
 	let { children } = $props();
 	let mobileDrawerOpen = $state(false);
 	let signingOut = $state(false);
+	let pendingInvites = $state<PendingHouseholdInvite[]>([]);
+	let busyInviteId = $state<number | null>(null);
 
 	interface NavItem {
 		href: string;
@@ -151,6 +160,16 @@
 				// Ignore optional preference fetch error
 			}
 
+			// Load pending household invites for immediate Accept / Decline banner
+			try {
+				const hh = await apiFetch<HouseholdResponse>('/api/household', {
+					skipAuthRedirect: true
+				});
+				pendingInvites = Array.isArray(hh?.pending_invites) ? hh.pending_invites : [];
+			} catch {
+				// Ignore optional household fetch error
+			}
+
 			// Mobile PWA default: land straight on Budget -> This Month on first visit to /
 			const isMobile = window.innerWidth <= 860;
 			const alreadyRouted = window.sessionStorage.getItem('budget_mobile_landed') === '1';
@@ -158,6 +177,27 @@
 				window.sessionStorage.setItem('budget_mobile_landed', '1');
 				await goto('/budget', { replaceState: true });
 			}
+		}
+	}
+
+	async function handleInviteAction(inv: PendingHouseholdInvite, action: 'accept' | 'decline') {
+		busyInviteId = inv.id;
+		try {
+			await apiFetch(`/api/household/invites/${inv.id}/${action}`, { method: 'POST' });
+			pendingInvites = pendingInvites.filter((p) => p.id !== inv.id);
+			appState.notify(
+				action === 'accept'
+					? `Joined "${inv.household_name}" household!`
+					: `Declined invite to "${inv.household_name}"`
+			);
+			appState.bumpDataVersion();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : `Failed to ${action} household invite`,
+				'err'
+			);
+		} finally {
+			busyInviteId = null;
 		}
 	}
 
@@ -308,6 +348,37 @@
 			</header>
 
 			<PwaInstallBanner appName="Finance" logoSrc="/icon-192.png" />
+
+			{#if pendingInvites.length > 0}
+				<div class="hh-invite-strip">
+					{#each pendingInvites as inv (inv.id)}
+						<div class="hh-invite-banner">
+							<span>
+								<strong>Pending Household Invite:</strong>
+								{inv.invited_by_name} invited you to join <strong>{inv.household_name}</strong>
+							</span>
+							<div class="row" style="gap: 8px;">
+								<button
+									type="button"
+									class="btn btn-primary btn-xs"
+									disabled={busyInviteId === inv.id}
+									onclick={() => handleInviteAction(inv, 'accept')}
+								>
+									Accept
+								</button>
+								<button
+									type="button"
+									class="btn btn-ghost btn-xs"
+									disabled={busyInviteId === inv.id}
+									onclick={() => handleInviteAction(inv, 'decline')}
+								>
+									Decline
+								</button>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
 
 			<main class="content">
 				{#if showMonthPicker}

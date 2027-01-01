@@ -256,7 +256,9 @@ func NormalizePlaidTxAmount(plaidAmount float64) float64 {
 func (d *Domain) handleGetPlaidConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := d.loadPlaidConfig(ctx)
-	uid := currentAuthUserID(ctx)
+	scope := d.resolveUserHouseholdScope(ctx)
+	uid := scope.UserID
+	hhID := scope.HouseholdID
 
 	items, err := queryRowsMaps(ctx, d.db, `
 		SELECT p.id, p.owner_user_id, p.item_id, p.institution_id, p.institution_name,
@@ -264,10 +266,10 @@ func (d *Domain) handleGetPlaidConfig(w http.ResponseWriter, r *http.Request) {
 		       (SELECT COUNT(*) FROM fin.accounts a WHERE a.plaid_item_id = p.id AND a.is_active = TRUE) AS account_count
 		FROM fin.plaid_items p
 		WHERE p.owner_user_id IS NULL OR p.owner_user_id::text = $1 OR EXISTS (
-			SELECT 1 FROM fin.accounts a WHERE a.plaid_item_id = p.id AND `+accountVisibleSQL("a", "$1")+`
+			SELECT 1 FROM fin.accounts a WHERE a.plaid_item_id = p.id AND `+accountVisibleSQL("a", "$1", "$2")+`
 		)
 		ORDER BY p.created_at DESC
-	`, uid)
+	`, uid, hhID)
 	if err != nil {
 		items = []map[string]any{}
 	}
@@ -275,7 +277,9 @@ func (d *Domain) handleGetPlaidConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plaid_env":                 cfg.Env,
 		"is_sandbox":                cfg.Env == "sandbox",
+		"configured":                cfg.IsConfigured(),
 		"is_configured":             cfg.IsConfigured(),
+		"plaid_client_id":           cfg.ClientID,
 		"has_client_id":             cfg.ClientID != "",
 		"has_sandbox_secret":        cfg.SandboxSecret != "",
 		"has_production_secret":     cfg.ProductionSecret != "",
@@ -485,17 +489,21 @@ func (d *Domain) handlePlaidExchange(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	scope := d.resolveUserHouseholdScope(ctx)
 	existingAccounts, _ := queryRowsMaps(ctx, d.db, `
 		SELECT id, code, name, account_type, current_balance, visibility, plaid_account_id
 		FROM fin.accounts
 		WHERE is_active = TRUE
-		  AND `+accountVisibleSQL("fin.accounts", "$1")+`
+		  AND `+accountVisibleSQL("fin.accounts", "$1", "$2")+`
 		ORDER BY name ASC
-	`, uid)
+	`, scope.UserID, scope.HouseholdID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
+		"plaid_item_id":     toInt64(itemRow["id"]),
+		"institution_name":  instName,
 		"item":              itemRow,
+		"accounts":          plaidAccounts,
 		"plaid_accounts":    plaidAccounts,
 		"existing_accounts": existingAccounts,
 	})
@@ -512,13 +520,18 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Mappings []struct {
 			PlaidAccountID    string   `json:"plaid_account_id"`
-			Mode              string   `json:"mode"` // "create" | "attach" | "skip"
+			Mode              string   `json:"mode"`   // "create" | "attach" | "skip"
+			Action            string   `json:"action"` // alias for mode
 			ExistingAccountID *int64   `json:"existing_account_id"`
 			Name              string   `json:"name"`
 			AccountType       string   `json:"account_type"`
-			Visibility        string   `json:"visibility"` // "full" | "balance_only" | "private"
+			Type              string   `json:"type"`
+			Subtype           string   `json:"subtype"`
+			Visibility        string   `json:"visibility"` // "full" | "obfuscated" | "balance_only"
 			BalanceCurrent    float64  `json:"balance_current"`
+			CurrentBalance    float64  `json:"current_balance"`
 			BalanceAvailable  *float64 `json:"balance_available"`
+			AvailableBalance  *float64 `json:"available_balance"`
 			Mask              string   `json:"mask"`
 		} `json:"mappings"`
 	}
@@ -532,10 +545,14 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "Plaid item not found")
 		return
 	}
-	uid := currentAuthUserID(ctx)
+	scope := d.resolveUserHouseholdScope(ctx)
 	var ownerArg any
-	if uid != "" {
-		ownerArg = uid
+	if scope.UserID != "" {
+		ownerArg = scope.UserID
+	}
+	var hhArg any
+	if scope.HouseholdID > 0 {
+		hhArg = scope.HouseholdID
 	}
 
 	tx, err := d.db.Begin(ctx)
@@ -556,7 +573,11 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 
 	linked := 0
 	for _, m := range req.Mappings {
-		if m.Mode == "skip" || strings.TrimSpace(m.PlaidAccountID) == "" {
+		mode := strings.ToLower(strings.TrimSpace(m.Mode))
+		if mode == "" {
+			mode = strings.ToLower(strings.TrimSpace(m.Action))
+		}
+		if mode == "skip" || strings.TrimSpace(m.PlaidAccountID) == "" {
 			continue
 		}
 		vis := strings.ToLower(strings.TrimSpace(m.Visibility))
@@ -564,33 +585,43 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 			vis = "full"
 		}
 		acctType := strings.TrimSpace(m.AccountType)
+		if acctType == "" && (m.Type != "" || m.Subtype != "") {
+			acctType, _ = MapPlaidAccountType(m.Type, m.Subtype)
+		}
 		if acctType == "" {
 			acctType = "checking"
 		}
 		isAsset := !alLiabilityAccountTypes[acctType]
+		balCur := m.BalanceCurrent
+		if balCur == 0 && m.CurrentBalance != 0 {
+			balCur = m.CurrentBalance
+		}
 		var availArg any
 		if m.BalanceAvailable != nil {
 			availArg = round2(*m.BalanceAvailable)
+		} else if m.AvailableBalance != nil {
+			availArg = round2(*m.AvailableBalance)
 		}
 
-		if m.Mode == "attach" && m.ExistingAccountID != nil && *m.ExistingAccountID > 0 {
+		if mode == "attach" && m.ExistingAccountID != nil && *m.ExistingAccountID > 0 {
 			_, uErr := tx.Exec(ctx, `
 				UPDATE fin.accounts
 				SET plaid_item_id = $1,
 				    plaid_account_id = $2,
 				    owner_user_id = COALESCE(owner_user_id, $3),
-				    visibility = $4,
-				    current_balance = $5,
-				    balance_current = $5,
-				    available_balance = COALESCE($6, available_balance),
-				    balance_available = COALESCE($6, balance_available),
+				    household_id = COALESCE(household_id, $4),
+				    visibility = $5,
+				    current_balance = $6,
+				    balance_current = $6,
+				    available_balance = COALESCE($7, available_balance),
+				    balance_available = COALESCE($7, balance_available),
 				    balance_includes_pending = FALSE,
 				    is_active = TRUE,
 				    is_archived = FALSE,
 				    last_synced_at = NOW(),
 				    updated_at = NOW()
-				WHERE id = $7
-			`, plaidItemDBID, m.PlaidAccountID, ownerArg, vis, round2(m.BalanceCurrent), availArg, *m.ExistingAccountID)
+				WHERE id = $8
+			`, plaidItemDBID, m.PlaidAccountID, ownerArg, hhArg, vis, round2(balCur), availArg, *m.ExistingAccountID)
 			if uErr != nil {
 				writeErr(w, http.StatusInternalServerError, uErr.Error())
 				return
@@ -620,12 +651,13 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 					institution_id, code, name, account_type, current_balance, available_balance,
 					balance_current, balance_available, balance_includes_pending,
 					is_asset, include_in_net_worth, is_active, is_archived,
-					owner_user_id, visibility, plaid_item_id, plaid_account_id, last_synced_at
+					owner_user_id, household_id, visibility, plaid_item_id, plaid_account_id, last_synced_at
 				)
-				VALUES ($1, $2, $3, $4, $5, $6, $5, $6, FALSE, $7, TRUE, TRUE, FALSE, $8, $9, $10, $11, NOW())
+				VALUES ($1, $2, $3, $4, $5, $6, $5, $6, FALSE, $7, TRUE, TRUE, FALSE, $8, $9, $10, $11, $12, NOW())
 				ON CONFLICT (plaid_account_id) WHERE plaid_account_id IS NOT NULL AND plaid_account_id <> ''
 				DO UPDATE SET
 					plaid_item_id = EXCLUDED.plaid_item_id,
+					household_id = COALESCE(fin.accounts.household_id, EXCLUDED.household_id),
 					visibility = EXCLUDED.visibility,
 					current_balance = EXCLUDED.current_balance,
 					balance_current = EXCLUDED.balance_current,
@@ -634,7 +666,7 @@ func (d *Domain) handlePlaidMapAccounts(w http.ResponseWriter, r *http.Request) 
 					is_active = TRUE,
 					is_archived = FALSE,
 					updated_at = NOW()
-			`, instArg, code, name, acctType, round2(m.BalanceCurrent), availArg, isAsset, ownerArg, vis, plaidItemDBID, m.PlaidAccountID)
+			`, instArg, code, name, acctType, round2(balCur), availArg, isAsset, ownerArg, hhArg, vis, plaidItemDBID, m.PlaidAccountID)
 			if iErr != nil {
 				writeErr(w, http.StatusInternalServerError, iErr.Error())
 				return

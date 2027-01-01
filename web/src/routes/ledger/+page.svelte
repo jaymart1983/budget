@@ -1006,21 +1006,32 @@
 							{@const isNonCashflow = tx.is_cashflow_account === false}
 							<tr
 								class="clickable-tx-row"
-								onclick={() => (editingTx = tx)}
+								onclick={() => {
+									if (!tx.obfuscated) editingTx = tx;
+								}}
 							>
 								<td class="num muted" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 								<td>
 									<span class="badge badge-sky">{tx.account_code || `#${tx.account_id}`}</span>
 								</td>
 								<td>
-									<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
-									{#if tx.description && tx.description !== tx.merchant_name}
-										<div class="dim" style="font-size: 12px;">{tx.description}</div>
-									{/if}
-									{#if tx.budget_line_name}
-										<div style="margin-top: 3px;">
-											<span class="badge badge-sky">Budget: {tx.budget_line_name}</span>
+									{#if tx.obfuscated}
+										<div class="row" style="gap: 6px; align-items: center;">
+											<span class="obfuscated-pill" title="Merchant hidden by account owner (Obfuscated mode)">
+												••••••••••
+											</span>
+											<span class="badge badge-violet" style="font-size: 10px;">Obfuscated</span>
 										</div>
+									{:else}
+										<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
+										{#if tx.description && tx.description !== tx.merchant_name}
+											<div class="dim" style="font-size: 12px;">{tx.description}</div>
+										{/if}
+										{#if tx.budget_line_name}
+											<div style="margin-top: 3px;">
+												<span class="badge badge-sky">Budget: {tx.budget_line_name}</span>
+											</div>
+										{/if}
 									{/if}
 								</td>
 								<td onclick={(e) => e.stopPropagation()}>
@@ -1112,10 +1123,16 @@
 					<button
 						type="button"
 						class="mobile-tx-card"
-						onclick={() => (editingTx = tx)}
+						onclick={() => {
+							if (!tx.obfuscated) editingTx = tx;
+						}}
 					>
 						<div class="mobile-tx-top">
-							<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+							{#if tx.obfuscated}
+								<span class="obfuscated-pill" title="Obfuscated by account owner">••••••••••</span>
+							{:else}
+								<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+							{/if}
 							<div class="stack" style="align-items: flex-end; gap: 1px;">
 								<strong
 									class="mobile-tx-amt num"

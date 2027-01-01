@@ -1,7 +1,24 @@
 <script lang="ts">
 	import { apiFetch } from '../api.js';
 	import { createStreamHub } from '../stream.js';
+	import AiChatComposer, { type AiComposerModel } from './AiChatComposer.svelte';
 	import SafeMarkdown from './SafeMarkdown.svelte';
+
+	interface Props {
+		placeholder?: string;
+		models?: AiComposerModel[];
+		selectedModel?: string;
+		allowAttachments?: boolean;
+		onAttach?: (files: File[]) => void;
+	}
+
+	let {
+		placeholder = 'Ask anything...',
+		models = [],
+		selectedModel = $bindable(''),
+		allowAttachments,
+		onAttach
+	}: Props = $props();
 
 	interface ThreadItem {
 		id: string;
@@ -60,18 +77,15 @@
 		await selectThread(th.id);
 	}
 
-	async function send(e: SubmitEvent) {
-		e.preventDefault();
-		if (!draft.trim() || sending) return;
+	async function handleSend({ text }: { text: string; attachments: File[]; model: string }) {
+		if (!text.trim() || sending) return;
 		if (!activeId) await newThread();
-		const text = draft.trim();
-		draft = '';
 		sending = true;
 		streamingText = '';
 		try {
 			await apiFetch(`/api/threads/${encodeURIComponent(activeId)}/messages`, {
 				method: 'POST',
-				body: JSON.stringify({ content: text })
+				body: JSON.stringify({ content: text.trim() })
 			});
 			await selectThread(activeId);
 			await loadThreads();
@@ -168,12 +182,18 @@
 			{/each}
 		</div>
 
-		<form class="composer" onsubmit={send}>
-			<input class="mwap-input" placeholder="Ask the assistant…" bind:value={draft} disabled={sending} />
-			<button type="submit" class="mwap-btn mwap-btn-primary" disabled={sending || !draft.trim()}>
-				{sending ? 'Sending…' : 'Send'}
-			</button>
-		</form>
+		<div class="composer">
+			<AiChatComposer
+				bind:value={draft}
+				{placeholder}
+				loading={sending}
+				{models}
+				bind:selectedModel
+				allowAttachments={allowAttachments ?? Boolean(onAttach)}
+				{onAttach}
+				onSend={handleSend}
+			/>
+		</div>
 	</section>
 </div>
 
@@ -256,7 +276,8 @@
 		gap: var(--sp-2);
 	}
 	.composer {
-		display: flex;
-		gap: var(--sp-2);
+		display: block;
+		width: 100%;
+		min-width: 0;
 	}
 </style>

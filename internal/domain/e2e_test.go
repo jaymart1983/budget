@@ -1707,9 +1707,23 @@ func TestPostgresE2E(t *testing.T) {
 		t.Fatalf("expected Sample Annual Property Tax to be absent ($0, no sinking fund) in non-due April 2027")
 	}
 
-	// 14. Verify migration 0025 features:
-	//     Account Visibility Modes ('full' | 'balance_only' | 'private'), Ledger Running Balance,
-	//     Encrypted Plaid Config & CSRF-exempt Webhook endpoint.
+	// 14. Verify migrations 0025 & 0026 features:
+	//     Households, 3-Tier Visibility ('full' | 'obfuscated' | 'balance_only'; reject 'private'),
+	//     Ledger Running Balance, Encrypted Plaid Config & CSRF-exempt Webhook endpoint.
+	recHH := doReq(http.MethodGet, "/api/household", "")
+	if recHH.Code != http.StatusOK {
+		t.Fatalf("GET /api/household failed: %d %s", recHH.Code, recHH.Body.String())
+	}
+	// Reject legacy 'private' visibility
+	recPriv := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"private"}`)
+	if recPriv.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting 'private' visibility, got %d %s", recPriv.Code, recPriv.Body.String())
+	}
+	// Verify 'obfuscated' & 'balance_only' accepted
+	recObf := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"obfuscated"}`)
+	if recObf.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility obfuscated failed: %d %s", recObf.Code, recObf.Body.String())
+	}
 	recVis := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"balance_only"}`)
 	if recVis.Code != http.StatusOK {
 		t.Fatalf("PATCH account visibility failed: %d %s", recVis.Code, recVis.Body.String())

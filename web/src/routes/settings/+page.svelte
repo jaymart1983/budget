@@ -18,6 +18,7 @@
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import CategoryManager from '$lib/components/CategoryManager.svelte';
 	import PlaidConnectPanel from '$lib/components/PlaidConnectPanel.svelte';
+	import HouseholdManager from '$lib/components/HouseholdManager.svelte';
 
 	// -------------------------------------------------------------------------
 	// Types
@@ -1380,6 +1381,9 @@
 	<!-- ===================================================================== -->
 	<!-- TAB 3: HOUSEHOLD & APPEARANCE                                         -->
 	<!-- ===================================================================== -->
+
+	<!-- Independent Users + Configurable Household & Members -->
+	<HouseholdManager />
 
 	<!-- Theme Picker Gallery -->
 	<section class="card stack">

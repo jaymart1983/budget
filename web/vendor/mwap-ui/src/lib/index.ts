@@ -61,6 +61,7 @@ export { default as Dialog } from './components/Dialog.svelte';
 export { default as ThemePicker } from './components/ThemePicker.svelte';
 export { default as SignInCard } from './components/SignInCard.svelte';
 export { default as ConnectedAiPanel } from './components/ConnectedAiPanel.svelte';
+export { default as AiChatComposer, type AiComposerModel } from './components/AiChatComposer.svelte';
 export { default as AiThreadPanel } from './components/AiThreadPanel.svelte';
 export { default as SafeMarkdown } from './components/SafeMarkdown.svelte';
 export { default as ChatPanel, type ChatRoom, type ChatMessage } from './components/ChatPanel.svelte';

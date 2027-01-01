@@ -101,6 +101,7 @@ func New(d Deps) *Domain {
 
 // RegisterRoutes mounts all Budget domain routes onto mux.
 func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
+	d.registerHouseholdRoutes(mux)
 	d.registerAccountAndLedgerRoutes(mux)
 	d.registerAccountLoanAIRoutes(mux)
 	d.registerBudgetRoutes(mux)

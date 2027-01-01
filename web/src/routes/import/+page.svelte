@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { AiChatComposer, type AiComposerModel } from '@mwap/ui';
 	import { apiFetch, ApiError, fmtDateTime, fmtMoney, fmtSignedMoney, type Account } from '$lib/api';
 	import { appState } from '$lib/state.svelte';
+
+	const composerModels: AiComposerModel[] = [
+		{ id: 'gemini-3.8-flash', label: 'Budget AI', tier: 'Gemini' }
+	];
 
 	interface ImportFileSummary {
 		filename: string;
@@ -175,12 +180,11 @@
 		}
 	}
 
-	async function sendChat(e: SubmitEvent) {
-		e.preventDefault();
-		if (!activeSession || !chatInput.trim() || sendingChat) return;
+	async function sendChatFromComposer(payload: { text: string; attachments: File[]; model: string }) {
+		const msg = payload.text.trim();
+		if (!activeSession || !msg || sendingChat) return;
 		sendingChat = true;
 		errorMsg = '';
-		const msg = chatInput.trim();
 		chatInput = '';
 		try {
 			const res = await apiFetch<{ session: ImportSession }>(
@@ -579,17 +583,17 @@
 					{/each}
 				</div>
 
-				<form class="chat-form" onsubmit={sendChat}>
-					<input
-						type="text"
-						placeholder="Ask AI to adjust rows, change category/account, or explain…"
-						disabled={sendingChat}
+				<div class="composer-wrap">
+					<AiChatComposer
 						bind:value={chatInput}
+						placeholder="Ask AI to adjust rows, change category/account, or explain…"
+						loading={sendingChat}
+						models={composerModels}
+						allowAttachments={false}
+						ariaLabel="Ask Budget AI about imported items"
+						onSend={sendChatFromComposer}
 					/>
-					<button type="submit" class="btn btn-primary btn-sm" disabled={sendingChat || !chatInput.trim()}>
-						{sendingChat ? '…' : 'Send'}
-					</button>
-				</form>
+				</div>
 			</aside>
 		</div>
 	{/if}

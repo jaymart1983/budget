@@ -11,14 +11,25 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Per-User Account Ownership & Visibility Enforcement
-// ('full' | 'balance_only' | 'private')
+// Independent Users + Household Isolation + 3-Tier Account Visibility
+// ('full' | 'obfuscated' | 'balance_only') — 'private' is explicitly rejected
 // ---------------------------------------------------------------------------
 
 var validAccountVisibilities = map[string]bool{
 	"full":         true,
+	"obfuscated":   true,
 	"balance_only": true,
-	"private":      true,
+}
+
+const (
+	VisibilityFull        = "full"
+	VisibilityObfuscated  = "obfuscated"
+	VisibilityBalanceOnly = "balance_only"
+	ObfuscatedPlaceholder = "Private Transaction"
+)
+
+func IsValidAccountVisibility(v string) bool {
+	return validAccountVisibilities[strings.ToLower(strings.TrimSpace(v))]
 }
 
 func currentAuthUserID(ctx context.Context) string {
@@ -28,51 +39,108 @@ func currentAuthUserID(ctx context.Context) string {
 	return ""
 }
 
-// accountVisibleSQL returns a SQL predicate enforcing account visibility for account listings & balances:
-// - 'full' and 'balance_only' accounts are visible to all household users
-// - 'private' accounts are visible ONLY to their owner_user_id
-func accountVisibleSQL(alias, uidParam string) string {
+// accountVisibleSQL returns a SQL predicate enforcing Independent-User vs Household account isolation:
+// - If viewer is in a household (hhIDParam > 0): sees all accounts in that household + own accounts.
+// - If viewer is an independent user (hhIDParam == 0 and uidParam != ''): sees ONLY own accounts
+//   (plus legacy unowned/unlinked accounts only when uidParam == '' in unauthenticated/system contexts).
+// All 3 visibility modes ('full', 'obfuscated', 'balance_only') keep the account tile & balance visible
+// to members of the same household.
+func accountVisibleSQL(alias, uidParam, hhIDParam string) string {
 	return fmt.Sprintf(
-		"(COALESCE(%s.visibility, 'full') <> 'private' OR %s.owner_user_id IS NULL OR %s.owner_user_id::text = %s)",
-		alias, alias, alias, uidParam,
+		"((%s = '' AND %s = 0) OR (%s.owner_user_id IS NOT NULL AND %s.owner_user_id::text = %s) OR (%s > 0 AND %s.household_id = %s))",
+		uidParam, hhIDParam,
+		alias, alias, uidParam,
+		hhIDParam, alias, hhIDParam,
 	)
 }
 
-// transactionsVisibleSQL returns a SQL predicate enforcing strict transaction privacy:
-// - 'full' accounts expose individual transactions to all household users
-// - 'balance_only' and 'private' accounts expose ZERO individual transactions to non-owners
-func transactionsVisibleSQL(alias, uidParam string) string {
+// transactionsVisibleSQL returns a SQL predicate enforcing both household isolation AND
+// strict 3-tier transaction visibility:
+// - 'full' and 'obfuscated' accounts return individual transaction rows to household members
+//   (with 'obfuscated' scrubbed server-side via RedactTransactionMap before JSON serialization).
+// - 'balance_only' accounts return ZERO individual transactions to non-owners.
+func transactionsVisibleSQL(alias, uidParam, hhIDParam string) string {
 	return fmt.Sprintf(
-		"(COALESCE(%s.visibility, 'full') = 'full' OR %s.owner_user_id IS NULL OR %s.owner_user_id::text = %s)",
-		alias, alias, alias, uidParam,
+		"(%s AND (COALESCE(%s.visibility, 'full') IN ('full', 'obfuscated') OR %s.owner_user_id IS NULL OR %s.owner_user_id::text = %s OR %s = ''))",
+		accountVisibleSQL(alias, uidParam, hhIDParam),
+		alias, alias, alias, uidParam, uidParam,
 	)
 }
 
-// CanUserViewAccount evaluates pure Go account-level visibility rules (for tests & handlers).
-func CanUserViewAccount(visibility, ownerUserID, viewerUserID string) bool {
-	vis := strings.ToLower(strings.TrimSpace(visibility))
-	if vis == "" {
-		vis = "full"
-	}
-	if vis != "private" {
+// CanUserAccessAccountInScope evaluates pure Go household + independent-user isolation.
+func CanUserAccessAccountInScope(acctHouseholdID int64, acctOwnerID string, viewer HouseholdScope) bool {
+	vUID := strings.TrimSpace(viewer.UserID)
+	oUID := strings.TrimSpace(acctOwnerID)
+	if vUID == "" && viewer.HouseholdID == 0 {
 		return true
 	}
-	if strings.TrimSpace(ownerUserID) == "" {
+	if oUID != "" && oUID == vUID {
 		return true
 	}
-	return strings.TrimSpace(ownerUserID) == strings.TrimSpace(viewerUserID)
+	if viewer.HouseholdID > 0 && acctHouseholdID > 0 && acctHouseholdID == viewer.HouseholdID {
+		return true
+	}
+	return false
 }
 
-// CanUserViewAccountTransactions evaluates pure Go transaction-level visibility rules.
+// CanUserViewAccount evaluates whether viewer can see the account tile/balance.
+func CanUserViewAccount(acctHouseholdID int64, acctOwnerID string, viewer HouseholdScope) bool {
+	return CanUserAccessAccountInScope(acctHouseholdID, acctOwnerID, viewer)
+}
+
+// CanUserViewAccountTransactions evaluates pure Go transaction-level visibility rules
+// (assuming the account is already in the viewer's household/independent scope).
 func CanUserViewAccountTransactions(visibility, ownerUserID, viewerUserID string) bool {
 	vis := strings.ToLower(strings.TrimSpace(visibility))
-	if vis == "" || vis == "full" {
+	if vis == "" || vis == VisibilityFull || vis == VisibilityObfuscated {
 		return true
 	}
-	if strings.TrimSpace(ownerUserID) == "" {
+	if strings.TrimSpace(ownerUserID) == "" || strings.TrimSpace(viewerUserID) == "" {
 		return true
 	}
 	return strings.TrimSpace(ownerUserID) == strings.TrimSpace(viewerUserID)
+}
+
+// ShouldObfuscateTransaction returns true iff the account is set to 'obfuscated'
+// and the viewer is NOT the account owner.
+func ShouldObfuscateTransaction(visibility, ownerUserID, viewerUserID string) bool {
+	vis := strings.ToLower(strings.TrimSpace(visibility))
+	if vis != VisibilityObfuscated {
+		return false
+	}
+	oUID := strings.TrimSpace(ownerUserID)
+	vUID := strings.TrimSpace(viewerUserID)
+	if oUID == "" || vUID == "" {
+		return false
+	}
+	return oUID != vUID
+}
+
+// RedactTransactionMap scrubs sensitive merchant/description/memo/notes fields server-side
+// for non-owners viewing an 'obfuscated' account while preserving exact amount, date,
+// running balance, and category. Never leaks raw strings in API JSON!
+func RedactTransactionMap(tx map[string]any, visibility, ownerUserID, viewerUserID string) bool {
+	if !ShouldObfuscateTransaction(visibility, ownerUserID, viewerUserID) {
+		tx["obfuscated"] = false
+		return false
+	}
+	tx["obfuscated"] = true
+	tx["merchant_name"] = ObfuscatedPlaceholder
+	tx["description"] = ""
+	tx["notes"] = ""
+	if _, ok := tx["raw_merchant"]; ok {
+		tx["raw_merchant"] = ""
+	}
+	if _, ok := tx["budget_line_name"]; ok {
+		tx["budget_line_name"] = nil
+	}
+	if _, ok := tx["receipt_id"]; ok {
+		tx["receipt_id"] = nil
+	}
+	if _, ok := tx["has_receipt"]; ok {
+		tx["has_receipt"] = false
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -104,18 +172,6 @@ type RunningBalanceEntry struct {
 
 // ComputeRunningBalances computes the exact account running balance immediately after each transaction.
 // Input txs MUST be ordered newest-first (posted_date DESC, id DESC) for a single account.
-//
-// Sign convention:
-// - Checking / Savings / Asset (or negatively stored CC balance):
-//     outflow is negative (-$50), inflow is positive (+$100).
-//     Walking backward from authoritative postedBalance:
-//       rowBalance = cur; nextOlder = cur - tx.Amount.
-// - Positively stored Liability (Credit Card / Loan where current_balance >= 0 represents amount owed):
-//     charge is negative (-$50 increases owed balance by +$50), payment is positive (+$200 reduces debt by $200).
-//     Walking backward from authoritative postedBalance:
-//       rowBalance = cur; nextOlder = cur + tx.Amount.
-// - Pending transactions sit chronologically above posted transactions and show projected balance
-//   including pending (with IsPending = true).
 func ComputeRunningBalances(acct RunningBalanceAccount, txsDesc []RunningBalanceTx) map[int64]RunningBalanceEntry {
 	out := make(map[int64]RunningBalanceEntry, len(txsDesc))
 	if len(txsDesc) == 0 {
@@ -125,8 +181,6 @@ func ComputeRunningBalances(acct RunningBalanceAccount, txsDesc []RunningBalance
 	isLiability := alLiabilityAccountTypes[strings.ToLower(strings.TrimSpace(acct.AccountType))]
 	positiveDebt := isLiability && acct.PostedBalance >= 0
 
-	// Helper: signed effect of tx.Amount on the displayed account balance
-	// (how much the transaction CHANGED the displayed balance when it occurred)
 	deltaFor := func(amt float64) float64 {
 		if positiveDebt {
 			return round2(-amt)
@@ -134,7 +188,6 @@ func ComputeRunningBalances(acct RunningBalanceAccount, txsDesc []RunningBalance
 		return round2(amt)
 	}
 
-	// Separate pending vs posted while preserving newest-first order
 	pendingDesc := make([]RunningBalanceTx, 0)
 	postedDesc := make([]RunningBalanceTx, 0, len(txsDesc))
 	var sumPendingDelta float64
@@ -147,7 +200,6 @@ func ComputeRunningBalances(acct RunningBalanceAccount, txsDesc []RunningBalance
 		}
 	}
 
-	// Authoritative posted balance (strip pending delta if provider's balance already included pending)
 	postedAnchor := round2(acct.PostedBalance)
 	if acct.BalanceIncludesPending {
 		postedAnchor = round2(postedAnchor - sumPendingDelta)
@@ -229,7 +281,6 @@ func (d *Domain) enrichTransactionsWithRunningBalances(ctx context.Context, txs 
 		}
 	}
 
-	// Fetch all transactions from minDate forward for those accounts so backward walk from today's balance is exact
 	histRows, err := queryRowsMaps(ctx, d.db, `
 		SELECT id, account_id, posted_date, amount, COALESCE(is_pending, FALSE) AS is_pending
 		FROM fin.transactions

@@ -640,7 +640,11 @@
 												<div class="drill-tx-row">
 													<div class="drill-tx-info">
 														<div class="drill-tx-title">
-															{tx.merchant_name || tx.description}
+															{#if tx.obfuscated}
+																<span class="obfuscated-pill" title="Obfuscated by account owner">••••••••••</span>
+															{:else}
+																{tx.merchant_name || tx.description}
+															{/if}
 														</div>
 														<div class="drill-tx-meta">
 															<span class="num">{fmtDate(tx.posted_date)}</span>
@@ -756,7 +760,16 @@
 								>
 									<td class="muted num" style="white-space: nowrap;">{fmtDate(tx.posted_date)}</td>
 									<td>
-										<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
+										{#if tx.obfuscated}
+											<div class="row" style="gap: 6px; align-items: center;">
+												<span class="obfuscated-pill" title="Merchant hidden by account owner (Obfuscated mode)">
+													••••••••••
+												</span>
+												<span class="badge badge-violet" style="font-size: 10px;">Obfuscated</span>
+											</div>
+										{:else}
+											<div style="font-weight: 600;">{tx.merchant_name || tx.description}</div>
+										{/if}
 										<div class="row" style="gap: 5px; margin-top: 2px;">
 											{#if tx.account_name || tx.account_code}
 												<span class="dim" style="font-size: 11.5px;">
@@ -808,7 +821,11 @@
 							onclick={() => void openTxEditModal(tx)}
 						>
 							<div class="mobile-tx-top">
-								<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+								{#if tx.obfuscated}
+									<span class="obfuscated-pill" title="Obfuscated by account owner">••••••••••</span>
+								{:else}
+									<span class="mobile-tx-merchant">{tx.merchant_name || tx.description}</span>
+								{/if}
 								<strong
 									class="mobile-tx-amt num"
 									class:dim={isNonCashflow}

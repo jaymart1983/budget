@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -29,12 +30,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 )
 
 const (
 	defaultGeminiModel      = "gemini-3.8-flash"
-	geminiAPIBase           = "https://generativelanguage.googleapis.com/v1beta/models"
 	gmailIMAPHost           = "imap.gmail.com"
 	gmailIMAPPort           = 993
 	googleOAuthTokenURL     = "https://oauth2.googleapis.com/token"
@@ -178,6 +179,21 @@ func (d *Domain) RegisterJobs() {
 		},
 	})
 
+	plaidIntervalHours := 6
+	if d.db != nil {
+		if cfg := d.loadPlaidConfig(context.Background()); cfg.SyncIntervalHours > 0 {
+			plaidIntervalHours = cfg.SyncIntervalHours
+		}
+	}
+	d.jobs.Register(jobs.Job{
+		Name:     "plaid-sync",
+		Interval: time.Duration(plaidIntervalHours) * time.Hour,
+		Run: func(ctx context.Context) error {
+			_, err := d.syncAllPlaidItems(ctx)
+			return err
+		},
+	})
+
 	d.jobs.Register(jobs.Job{
 		Name:     "reconciler",
 		Interval: 60 * time.Minute,
@@ -221,6 +237,8 @@ func (d *Domain) StartStartupTasks(ctx context.Context) {
 
 		taskCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
+
+		d.restorePlaidFromEnvIfConfigured(taskCtx)
 
 		if err := d.runScheduledSimpleFINCycle(taskCtx); err != nil {
 			d.logger.Warn("startup simplefin cycle finished with error", "err", err)
@@ -273,7 +291,7 @@ func (d *Domain) wasSimpleFINRecentlySynced(ctx context.Context, window time.Dur
 
 func (d *Domain) drainQueuedIntakeDocs(ctx context.Context, limit int) int {
 	apiKey, _ := d.resolveGeminiConfig(ctx)
-	if apiKey == "" {
+	if !ai.IsConfigured(apiKey) {
 		return 0
 	}
 	rows, err := d.db.Query(ctx, `
@@ -310,7 +328,7 @@ func (d *Domain) drainQueuedIntakeDocs(ctx context.Context, limit int) int {
 
 func (d *Domain) runDueAssetValuations(ctx context.Context, limit int) int {
 	apiKey, _ := d.resolveGeminiConfig(ctx)
-	if apiKey == "" {
+	if !ai.IsConfigured(apiKey) {
 		return 0
 	}
 	rows, err := d.db.Query(ctx, `
@@ -382,6 +400,20 @@ type geminiCitation struct {
 	URI   string `json:"uri"`
 }
 
+type aiThreadIDCtxKey struct{}
+
+// withAIThreadID attaches a persistent AI chat thread identifier to ctx for X-MWAP-Thread-ID scoping.
+func withAIThreadID(ctx context.Context, threadID string) context.Context {
+	return context.WithValue(ctx, aiThreadIDCtxKey{}, strings.TrimSpace(threadID))
+}
+
+func aiThreadIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(aiThreadIDCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 func (d *Domain) callGeminiRaw(
 	ctx context.Context,
 	systemPrompt string,
@@ -392,15 +424,13 @@ func (d *Domain) callGeminiRaw(
 ) (map[string]any, string, []geminiCitation, string, error) {
 	apiKey, model := d.resolveGeminiConfig(ctx)
 	apiKey = strings.TrimSpace(apiKey)
-	if apiKey == "" {
-		return nil, "", nil, "", errors.New("Gemini API key is not configured in Settings > AI.")
+	if !ai.IsConfigured(apiKey) {
+		return nil, "", nil, "", errors.New("AI provider is not configured (neither agy bridge nor Gemini API key is available).")
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {
 		model = defaultGeminiModel
 	}
-
-	endpoint := fmt.Sprintf("%s/%s:generateContent", geminiAPIBase, url.PathEscape(model))
 
 	genConfig := map[string]any{
 		"temperature": 0.1,
@@ -435,36 +465,36 @@ func (d *Domain) callGeminiRaw(
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, "", nil, model, err
+	appSlug := "budget"
+	if d.cfg != nil && strings.TrimSpace(d.cfg.AppSlug) != "" {
+		appSlug = strings.TrimSpace(d.cfg.AppSlug)
 	}
-	req.Header.Set("x-goog-api-key", apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", nil, model, fmt.Errorf("Gemini request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, "", nil, model, fmt.Errorf("Gemini response read failed: %w", err)
+	opts := ai.GeminiCallOptions{
+		Config:       ai.FromPlatformConfig(d.cfg),
+		AppSlug:      appSlug,
+		UserID:       currentAuthUserID(ctx),
+		ThreadID:     aiThreadIDFromContext(ctx),
+		GeminiAPIKey: apiKey,
+		HTTPClient:   &http.Client{Timeout: timeout},
 	}
 
-	if resp.StatusCode >= 400 {
-		errDetail := fmt.Sprintf("HTTP %d", resp.StatusCode)
+	rawResp, err := ai.DoGeminiGenerateContent(reqCtx, opts, model, bodyBytes)
+	if err != nil {
+		return nil, "", nil, model, fmt.Errorf("AI request failed: %w", err)
+	}
+	respBody := rawResp.Body
+
+	if rawResp.StatusCode >= 400 {
+		errDetail := fmt.Sprintf("HTTP %d", rawResp.StatusCode)
 		var errObj map[string]any
 		if json.Unmarshal(respBody, &errObj) == nil {
 			if eMap, ok := errObj["error"].(map[string]any); ok {
 				if msg := toString(eMap["message"]); msg != "" {
-					errDetail = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)
+					errDetail = fmt.Sprintf("HTTP %d: %s", rawResp.StatusCode, msg)
 				}
 			}
 		}
-		return nil, "", nil, model, fmt.Errorf("Gemini API error (%s)", errDetail)
+		return nil, "", nil, model, fmt.Errorf("AI provider error (%s)", errDetail)
 	}
 
 	var data map[string]any
@@ -1290,6 +1320,20 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		`, acctID, acct.BalanceDate, acct.Balance, acct.AvailableBalance); err != nil {
 			return failRun(err)
 		}
+
+		// Record SimpleFIN source snapshot for unified Account Data Explorer
+		sfCur := acct.Balance
+		_ = upsertAccountSourceSnapshot(ctx, tx, AccountSourceSnapshotInput{
+			AccountID:              acctID,
+			Source:                 "simplefin",
+			ExternalAccountID:      acct.ExternalID,
+			InstitutionName:        acct.InstitutionName,
+			AccountName:            acct.Name,
+			BalanceCurrent:         &sfCur,
+			BalanceAvailable:       acct.AvailableBalance,
+			BalanceIncludesPending: false,
+			RawPayload:             acct,
+		})
 	}
 
 	for _, h := range data.Holdings {
@@ -1317,12 +1361,14 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		holdingsSynced++
 	}
 
+	var syncedTxIDs []int64
 	for _, t := range data.Transactions {
 		acctID, ok := acctIDByExt[t.AccountExternalID]
 		if !ok {
 			continue
 		}
 		rawBytes, _ := json.Marshal(t.RawPayload)
+		var ledgerTxID int64
 		var wasInserted bool
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO fin.transactions (
@@ -1343,15 +1389,82 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 				is_pending = EXCLUDED.is_pending,
 				raw_payload = EXCLUDED.raw_payload,
 				updated_at = NOW()
-			RETURNING (xmax = 0) AS was_inserted
+			RETURNING id, (xmax = 0) AS was_inserted
 		`, acctID, t.ExternalID, t.PostedDate, t.TransactedDate, t.Amount,
-			t.MerchantName, t.Description, t.IsPending, string(rawBytes)).Scan(&wasInserted); err != nil {
+			t.MerchantName, t.Description, t.IsPending, string(rawBytes)).Scan(&ledgerTxID, &wasInserted); err != nil {
 			return failRun(err)
 		}
+		var matchedPtr *int64
+		if ledgerTxID > 0 {
+			matchedPtr = &ledgerTxID
+			syncedTxIDs = append(syncedTxIDs, ledgerTxID)
+		}
+		_ = upsertAccountSourceTransaction(ctx, tx, AccountSourceTxInput{
+			AccountID:            acctID,
+			Source:               "simplefin",
+			ExternalTxID:         t.ExternalID,
+			PostedDate:           t.PostedDate.Format("2006-01-02"),
+			Amount:               t.Amount,
+			Description:          t.Description,
+			MerchantName:         t.MerchantName,
+			Pending:              t.IsPending,
+			MatchedTransactionID: matchedPtr,
+			RawPayload:           t.RawPayload,
+		})
 		if wasInserted {
 			txAdded++
 		} else {
 			txUpdated++
+		}
+	}
+
+	// Recompute SimpleFIN source snapshot pending_total for every synced account
+	for _, acctID := range acctIDByExt {
+		refreshSourceSnapshotPendingTotal(ctx, tx, acctID, "simplefin")
+	}
+
+	// Auto-archive SimpleFIN accounts that are completely absent from a clean, zero-error sync.
+	// Guard: NEVER auto-archive if SimpleFIN returned any error or zero accounts!
+	accountsArchived := 0
+	if len(data.Errors) == 0 && len(data.Accounts) > 0 {
+		returnedExtIDs := make([]string, 0, len(data.Accounts))
+		for _, a := range data.Accounts {
+			if id := strings.TrimSpace(a.ExternalID); id != "" {
+				returnedExtIDs = append(returnedExtIDs, id)
+			}
+		}
+		if len(returnedExtIDs) > 0 {
+			archivedRows, aErr := tx.Query(ctx, `
+				UPDATE fin.accounts a
+				SET is_archived = TRUE,
+				    is_active = FALSE,
+				    updated_at = NOW()
+				FROM fin.institutions i
+				WHERE a.institution_id = i.id
+				  AND i.provider = 'simplefin'
+				  AND a.external_id IS NOT NULL
+				  AND TRIM(a.external_id) <> ''
+				  AND a.is_active = TRUE
+				  AND COALESCE(a.is_archived, FALSE) = FALSE
+				  AND NOT (a.external_id = ANY($1))
+				  AND NOT EXISTS (
+				      SELECT 1 FROM fin.debt_profiles dp
+				      WHERE dp.account_id = a.id AND dp.auto_amortize = TRUE
+				  )
+				RETURNING a.id, a.name, a.external_id
+			`, returnedExtIDs)
+			if aErr == nil {
+				for archivedRows.Next() {
+					var aid int64
+					var aname, aext string
+					if archivedRows.Scan(&aid, &aname, &aext) == nil {
+						accountsArchived++
+						slog.Info("auto-archived SimpleFIN account absent from clean sync",
+							"account_id", aid, "account_name", aname, "external_id", aext)
+					}
+				}
+				archivedRows.Close()
+			}
 		}
 	}
 
@@ -1373,16 +1486,63 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		return failRun(err)
 	}
 
+	if len(syncedTxIDs) > 0 {
+		d.EvaluateTransactionFlows(ctx, nil, syncedTxIDs)
+	}
+
 	return map[string]any{
 		"sync_run_id":             syncRunID,
 		"status":                  "succeeded",
 		"accounts_synced":         len(acctIDByExt),
 		"accounts_hidden_skipped": accountsHiddenSkipped,
+		"accounts_archived":       accountsArchived,
 		"transactions_added":      txAdded,
 		"transactions_updated":    txUpdated,
 		"holdings_synced":         holdingsSynced,
 		"errors":                  data.Errors,
 	}, nil
+}
+
+// SimpleFINTrackedAccount represents an active SimpleFIN-linked account evaluated for archival.
+type SimpleFINTrackedAccount struct {
+	ID           int64
+	Name         string
+	ExternalID   string
+	IsActive     bool
+	IsArchived   bool
+	AutoAmortize bool
+}
+
+// FindSimpleFINAccountsToArchive returns IDs of active SimpleFIN-linked accounts absent from
+// a clean, zero-error SimpleFIN sync. Returns nil if syncErrors is non-empty or returnedExtIDs is empty.
+func FindSimpleFINAccountsToArchive(
+	existing []SimpleFINTrackedAccount,
+	returnedExtIDs []string,
+	syncErrors []string,
+) []int64 {
+	if len(syncErrors) > 0 || len(returnedExtIDs) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(returnedExtIDs))
+	for _, id := range returnedExtIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			present[trimmed] = true
+		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	var toArchive []int64
+	for _, a := range existing {
+		ext := strings.TrimSpace(a.ExternalID)
+		if ext == "" || !a.IsActive || a.IsArchived || a.AutoAmortize {
+			continue
+		}
+		if !present[ext] {
+			toArchive = append(toArchive, a.ID)
+		}
+	}
+	return toArchive
 }
 
 // ============================================================================
@@ -4070,6 +4230,7 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		ORDER BY sort_order ASC, id ASC
 	`)
 
+	scope := d.resolveUserHouseholdScope(ctx)
 	spendingByCat, _ := queryRowsMaps(ctx, d.db, `
 		SELECT COALESCE(c.name, 'Uncategorized') AS category,
 		       COALESCE(c.group_name, 'Other') AS group_name,
@@ -4079,13 +4240,14 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 		  AND t.is_transfer = FALSE
 		  AND t.amount < 0
 		  AND t.posted_date >= $1 AND t.posted_date < $2
 		GROUP BY 1, 2
 		ORDER BY total_spent DESC
 		LIMIT 25
-	`, mStart, mEnd)
+	`, mStart, mEnd, scope.UserID, scope.HouseholdID)
 
 	var totalIncome float64
 	if incRow, err := queryRowMap(ctx, d.db, `
@@ -4093,10 +4255,11 @@ func (d *Domain) runMonthlyBudgetReview(ctx context.Context, monthStart time.Tim
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 		  AND t.is_transfer = FALSE
 		  AND t.amount > 0
 		  AND t.posted_date >= $1 AND t.posted_date < $2
-	`, mStart, mEnd); err == nil {
+	`, mStart, mEnd, scope.UserID, scope.HouseholdID); err == nil {
 		totalIncome = round2(toFloat(incRow["total_income"]))
 	}
 
@@ -5046,8 +5209,13 @@ func (d *Domain) handleGetIntegrationsStatus(w http.ResponseWriter, r *http.Requ
 		mcpURL = d.cfg.MCPResourceURL()
 	}
 
+	apiKey, _ := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"simplefin_configured": sfConnected,
+		"ai_enabled":           aiEnabled,
+		"gemini_configured":    aiEnabled,
 		"last_sync":            lastSync,
 		"sync_runs":            runs,
 		"recent_sync_runs":     runs,
@@ -5237,6 +5405,7 @@ func (d *Domain) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 func (d *Domain) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	apiKey, model := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
 
 	dbKey, hasDB := d.getKVSetting(ctx, "gemini_api_key")
 	keySource := "none"
@@ -5244,10 +5413,13 @@ func (d *Domain) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 		keySource = "database"
 	} else if apiKey != "" {
 		keySource = "env_or_file"
+	} else if aiEnabled {
+		keySource = "agy_bridge"
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"gemini_configured": apiKey != "",
+		"ai_enabled":        aiEnabled,
+		"gemini_configured": aiEnabled,
 		"key_source":        keySource,
 		"gemini_model":      model,
 		"default_model":     defaultGeminiModel,
@@ -5296,9 +5468,11 @@ func (d *Domain) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 	})
 
 	apiKey, model := d.resolveGeminiConfig(ctx)
+	aiEnabled := ai.IsConfigured(apiKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
-		"gemini_configured": apiKey != "",
+		"ai_enabled":        aiEnabled,
+		"gemini_configured": aiEnabled,
 		"gemini_model":      model,
 		"default_model":     defaultGeminiModel,
 		"available_models":  availableGeminiModels,

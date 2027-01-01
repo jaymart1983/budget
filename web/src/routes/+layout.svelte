@@ -4,7 +4,14 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { ProfileMenu, PwaInstallBanner } from '@mwap/ui';
-	import { apiFetch, shiftMonth, type AuthMeResponse } from '$lib/api';
+	import {
+		apiFetch,
+		ApiError,
+		shiftMonth,
+		type AuthMeResponse,
+		type HouseholdResponse,
+		type PendingHouseholdInvite
+	} from '$lib/api';
 	import { appState, THEMES, type ThemeId } from '$lib/state.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import DocumentIntakeModal from '$lib/components/DocumentIntakeModal.svelte';
@@ -12,6 +19,8 @@
 	let { children } = $props();
 	let mobileDrawerOpen = $state(false);
 	let signingOut = $state(false);
+	let pendingInvites = $state<PendingHouseholdInvite[]>([]);
+	let busyInviteId = $state<number | null>(null);
 
 	interface NavItem {
 		href: string;
@@ -45,8 +54,15 @@
 			matchPrefixes: ['/accounts']
 		},
 		{
+			href: '/taxes',
+			label: 'Taxes',
+			shortLabel: 'Taxes',
+			icon: 'tax',
+			matchPrefixes: ['/taxes']
+		},
+		{
 			href: '/income-taxes',
-			label: 'Income & Taxes',
+			label: 'Income & W-4',
 			shortLabel: 'Income',
 			icon: 'tax',
 			matchPrefixes: ['/income-taxes']
@@ -64,6 +80,13 @@
 			shortLabel: 'Retirement',
 			icon: 'trend',
 			matchPrefixes: ['/retirement']
+		},
+		{
+			href: '/import',
+			label: 'Import',
+			shortLabel: 'Import',
+			icon: 'upload',
+			matchPrefixes: ['/import']
 		},
 		{ href: '/settings', label: 'Settings', shortLabel: 'Settings', icon: 'cog' }
 	];
@@ -144,6 +167,16 @@
 				// Ignore optional preference fetch error
 			}
 
+			// Load pending household invites for immediate Accept / Decline banner
+			try {
+				const hh = await apiFetch<HouseholdResponse>('/api/household', {
+					skipAuthRedirect: true
+				});
+				pendingInvites = Array.isArray(hh?.pending_invites) ? hh.pending_invites : [];
+			} catch {
+				// Ignore optional household fetch error
+			}
+
 			// Mobile PWA default: land straight on Budget -> This Month on first visit to /
 			const isMobile = window.innerWidth <= 860;
 			const alreadyRouted = window.sessionStorage.getItem('budget_mobile_landed') === '1';
@@ -151,6 +184,27 @@
 				window.sessionStorage.setItem('budget_mobile_landed', '1');
 				await goto('/budget', { replaceState: true });
 			}
+		}
+	}
+
+	async function handleInviteAction(inv: PendingHouseholdInvite, action: 'accept' | 'decline') {
+		busyInviteId = inv.id;
+		try {
+			await apiFetch(`/api/household/invites/${inv.id}/${action}`, { method: 'POST' });
+			pendingInvites = pendingInvites.filter((p) => p.id !== inv.id);
+			appState.notify(
+				action === 'accept'
+					? `Joined "${inv.household_name}" household!`
+					: `Declined invite to "${inv.household_name}"`
+			);
+			appState.bumpDataVersion();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : `Failed to ${action} household invite`,
+				'err'
+			);
+		} finally {
+			busyInviteId = null;
 		}
 	}
 
@@ -219,6 +273,8 @@
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
 						{:else if item.icon === 'trend'}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8" /><path d="M14 7h7v7" /></svg>
+						{:else if item.icon === 'upload'}
+							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>
 						{:else}
 							<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
 						{/if}
@@ -282,13 +338,9 @@
 					<span class="topbar-theme-wrap">
 						<ThemePicker compact={true} />
 					</span>
-					<button
-						type="button"
-						class="btn btn-primary btn-sm topbar-scan-btn"
-						onclick={() => appState.openIntake('auto')}
-					>
-						+ Scan
-					</button>
+					<a class="btn btn-primary btn-sm topbar-scan-btn" href="/import">
+						+ Import
+					</a>
 					<div class="topbar-profile-pin">
 						<ProfileMenu
 							user={appState.user}
@@ -303,6 +355,37 @@
 			</header>
 
 			<PwaInstallBanner appName="Finance" logoSrc="/icon-192.png" />
+
+			{#if pendingInvites.length > 0}
+				<div class="hh-invite-strip">
+					{#each pendingInvites as inv (inv.id)}
+						<div class="hh-invite-banner">
+							<span>
+								<strong>Pending Household Invite:</strong>
+								{inv.invited_by_name} invited you to join <strong>{inv.household_name}</strong>
+							</span>
+							<div class="row" style="gap: 8px;">
+								<button
+									type="button"
+									class="btn btn-primary btn-xs"
+									disabled={busyInviteId === inv.id}
+									onclick={() => handleInviteAction(inv, 'accept')}
+								>
+									Accept
+								</button>
+								<button
+									type="button"
+									class="btn btn-ghost btn-xs"
+									disabled={busyInviteId === inv.id}
+									onclick={() => handleInviteAction(inv, 'decline')}
+								>
+									Decline
+								</button>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
 
 			<main class="content">
 				{#if showMonthPicker}
@@ -389,6 +472,8 @@
 									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8h20z" /></svg>
 								{:else if item.icon === 'trend'}
 									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8" /><path d="M14 7h7v7" /></svg>
+								{:else if item.icon === 'upload'}
+									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>
 								{:else}
 									<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
 								{/if}

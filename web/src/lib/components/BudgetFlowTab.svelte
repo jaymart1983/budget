@@ -1,35 +1,17 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { apiFetch, ApiError, fmtMoney, fmtSignedMoney, monthLabel, type Account } from '$lib/api';
+	import {
+		FlowBuilder,
+		type FlowEdge,
+		type FlowGraph,
+		type FlowNode,
+		type FlowNodeTypeDef,
+		type FlowTab
+	} from '@mwap/ui';
+	import { apiFetch, ApiError, fmtMoney, monthLabel, type Account } from '$lib/api';
 	import MoneyInput from '$lib/components/MoneyInput.svelte';
 	import { appState } from '$lib/state.svelte';
 
-	export interface FlowNode {
-		id: string;
-		kind: 'input' | 'formula' | 'condition' | 'rule' | 'split' | 'reserve' | 'output' | string;
-		title: string;
-		subtitle: string;
-		x: number;
-		y: number;
-		enabled: boolean;
-		config: Record<string, unknown>;
-	}
-
-	export interface FlowEdge {
-		id: string;
-		from: string;
-		to: string;
-		label: string;
-		branch?: string;
-	}
-
-	export interface BudgetFlowGraph {
-		version: number;
-		nodes: FlowNode[];
-		edges: FlowEdge[];
-	}
-
-	export interface FlowLiveInputs {
+	interface FlowLiveInputs {
 		checking_balance: number;
 		expected_first_paychecks: number;
 		remaining_this_month: number;
@@ -38,20 +20,20 @@
 		cc_budget_total: number;
 	}
 
-	export interface FlowNodeRuntime {
+	interface FlowNodeRuntime {
 		value: number;
 		display: string;
 		active: boolean;
 		note?: string;
 	}
 
-	export interface FlowEdgeRuntime {
+	interface FlowEdgeRuntime {
 		amount: number;
 		display: string;
 		active: boolean;
 	}
 
-	export interface FlowEvaluationResult {
+	interface FlowEvaluationResult {
 		raw_surplus: number;
 		checking_cushion: number;
 		distributable_surplus: number;
@@ -66,13 +48,102 @@
 		edge_values: Record<string, FlowEdgeRuntime>;
 	}
 
-	interface FlowPayload {
+	interface BudgetFlowPayload {
 		month: string;
 		name: string;
 		persisted: boolean;
-		graph: BudgetFlowGraph;
+		graph: FlowGraph;
 		live_inputs: FlowLiveInputs;
 		evaluation: FlowEvaluationResult;
+	}
+
+	interface AutomationFlowDTO {
+		id: string;
+		name: string;
+		description: string;
+		kind: 'surplus_cashflow' | 'transaction_rule' | string;
+		enabled: boolean;
+		locked: boolean;
+		graph: FlowGraph;
+		sort_order: number;
+		last_run_at?: string | null;
+	}
+
+	interface CategoryOption {
+		id: number;
+		name: string;
+		group_name: string;
+		kind: string;
+	}
+
+	interface BudgetItemOption {
+		id: number;
+		name: string;
+		item_kind: string;
+		expected_amount: number;
+	}
+
+	interface HouseholdMemberOption {
+		id: string;
+		name: string;
+		email: string;
+		phone: string;
+	}
+
+	interface FlowsListPayload {
+		flows: AutomationFlowDTO[];
+		categories: CategoryOption[];
+		budget_items: BudgetItemOption[];
+		household_members: HouseholdMemberOption[];
+		comms_status: { sms: string; email: string };
+	}
+
+	interface PlannedActionPreview {
+		node_id: string;
+		kind: string;
+		title: string;
+		recipients?: string[];
+		subject?: string;
+		body?: string;
+		category_name?: string;
+		budget_item_name?: string;
+	}
+
+	interface TestRunMatch {
+		transaction_id: number;
+		posted_date: string;
+		account_name: string;
+		merchant_name: string;
+		amount: number;
+		category_name: string;
+		is_pending: boolean;
+		actions: PlannedActionPreview[];
+	}
+
+	interface TestRunResponse {
+		ok: boolean;
+		dry_run: boolean;
+		kind: string;
+		days?: number;
+		evaluated?: number;
+		matched?: number;
+		summary?: string;
+		matches?: TestRunMatch[];
+		evaluation?: FlowEvaluationResult;
+	}
+
+	interface FlowRunEntry {
+		id: string;
+		flow_id: string;
+		transaction_id?: number | null;
+		status: string;
+		summary: string;
+		details: Record<string, unknown>;
+		created_at: string;
+		merchant_name?: string;
+		account_name?: string;
+		amount?: number | null;
+		posted_date?: string;
 	}
 
 	interface Props {
@@ -83,12 +154,7 @@
 
 	let { monthIso, accounts, onFlowSaved }: Props = $props();
 
-	const NODE_W = 248;
-	const NODE_H = 88;
-	const CANVAS_W = 1280;
-	const CANVAS_H = 720;
-
-	const BUILTIN_IDS = new Set([
+	const BUILTIN_CASHFLOW_IDS = new Set([
 		'in_checking',
 		'in_paychecks',
 		'in_remaining',
@@ -105,10 +171,196 @@
 		'out_snowball'
 	]);
 
+	const TEMPLATE_VARS = [
+		'{{merchant}}',
+		'{{amount}}',
+		'{{account}}',
+		'{{date}}',
+		'{{category}}',
+		'{{status}}'
+	];
+
+	// Node Type Palettes: Surplus Cashflow vs Transaction Automation Rules
+	const SURPLUS_NODE_TYPES: FlowNodeTypeDef[] = [
+		{
+			kind: 'input',
+			label: 'Input',
+			accent: 'var(--ok)',
+			inputs: [],
+			outputs: [{ id: 'out', label: 'Out' }],
+			creatable: false
+		},
+		{
+			kind: 'formula',
+			label: 'Formula',
+			accent: 'var(--info, #0284c7)',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [{ id: 'out', label: 'Out' }],
+			creatable: false
+		},
+		{
+			kind: 'condition',
+			label: 'Condition',
+			accent: 'var(--warn)',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [{ id: 'out', label: 'Branch' }],
+			creatable: false
+		},
+		{
+			kind: 'rule',
+			label: 'Rule',
+			accent: '#7c3aed',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [{ id: 'out', label: 'Out' }],
+			creatable: false
+		},
+		{
+			kind: 'split',
+			label: 'Split %',
+			accent: '#0d9488',
+			description: 'Route a percentage of remaining surplus to a custom destination',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [{ id: 'out', label: 'Out' }],
+			defaultTitle: 'Custom Surplus Split',
+			defaultSubtitle: 'Percentage allocation',
+			defaultConfig: { percent: 15 },
+			creatable: true
+		},
+		{
+			kind: 'reserve',
+			label: 'Reserve $',
+			accent: '#d97706',
+			description: 'Hold a fixed dollar reserve from distributable surplus',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [{ id: 'out', label: 'Out' }],
+			defaultTitle: 'Fixed Dollar Reserve',
+			defaultSubtitle: 'Reserve target',
+			defaultConfig: { fixed_amount: 500 },
+			creatable: true
+		},
+		{
+			kind: 'output',
+			label: 'Destination',
+			accent: 'var(--accent)',
+			description: 'Named destination bucket for remaining flow',
+			inputs: [{ id: 'in', label: 'In' }],
+			outputs: [],
+			defaultTitle: 'Savings Goal',
+			defaultSubtitle: 'Custom destination',
+			defaultConfig: { percent: 10 },
+			creatable: true
+		}
+	];
+
+	const TRANSACTION_NODE_TYPES: FlowNodeTypeDef[] = [
+		{
+			kind: 'account_source',
+			label: 'Account Selector',
+			accent: 'var(--ok)',
+			description: 'Watch 1 or more accounts or quick presets (All Credit Cards, All Checking, Any Account)',
+			inputs: [],
+			outputs: [{ id: 'on_transaction', label: 'On Transaction', type: 'tx' }],
+			defaultTitle: 'Account Selector',
+			defaultSubtitle: 'All Credit Cards',
+			defaultConfig: { preset: 'all_credit_cards', account_ids: [] },
+			creatable: true
+		},
+		{
+			kind: 'tx_condition',
+			label: 'Tx Condition',
+			accent: 'var(--warn)',
+			description: 'Filter by amount, uncategorized/category, merchant contains/regex, pending, debit/credit',
+			inputs: [{ id: 'in', label: 'Tx', type: 'tx' }],
+			outputs: [{ id: 'match', label: 'Match', type: 'tx' }],
+			defaultTitle: 'Transaction Condition',
+			defaultSubtitle: 'Amount > $1 & Uncategorized',
+			defaultConfig: {
+				amount_enabled: true,
+				amount_op: '>',
+				amount_value: 1,
+				category_mode: 'uncategorized',
+				category_id: null,
+				merchant_mode: 'any',
+				merchant_pattern: '',
+				pending_mode: 'any',
+				direction: 'any'
+			},
+			creatable: true
+		},
+		{
+			kind: 'action_sms',
+			label: 'Send SMS',
+			accent: 'var(--accent)',
+			description: 'Send Telnyx SMS alert with {{merchant}}, {{amount}}, {{account}}, {{date}}, {{category}}',
+			inputs: [{ id: 'in', label: 'Match', type: 'tx' }],
+			outputs: [],
+			defaultTitle: 'Send SMS',
+			defaultSubtitle: 'Telnyx SMS alert',
+			defaultConfig: {
+				recipients: '',
+				member_user_ids: [],
+				template: 'Budget Alert: Uncategorized {{account}} charge of {{amount}} at {{merchant}} on {{date}}.'
+			},
+			creatable: true
+		},
+		{
+			kind: 'action_email',
+			label: 'Send Email',
+			accent: 'var(--info, #0284c7)',
+			description: 'Send formatted email alert via platform comms',
+			inputs: [{ id: 'in', label: 'Match', type: 'tx' }],
+			outputs: [],
+			defaultTitle: 'Send Email',
+			defaultSubtitle: 'Email notification',
+			defaultConfig: {
+				recipients: '',
+				member_user_ids: [],
+				subject: 'Budget Alert: {{merchant}} ({{amount}})',
+				body: 'Transaction detected on {{account}}: {{merchant}} for {{amount}} on {{date}} ({{category}}).'
+			},
+			creatable: true
+		},
+		{
+			kind: 'action_categorize',
+			label: 'Auto-Categorize',
+			accent: '#7c3aed',
+			description: 'Automatically assign a category to matched transactions',
+			inputs: [{ id: 'in', label: 'Match', type: 'tx' }],
+			outputs: [],
+			defaultTitle: 'Auto-Categorize',
+			defaultSubtitle: 'Set category',
+			defaultConfig: { category_id: null, category_name: '', only_if_uncategorized: true },
+			creatable: true
+		},
+		{
+			kind: 'action_attach_budget',
+			label: 'Attach Budget Item',
+			accent: '#0d9488',
+			description: 'Link matched transaction to a monthly budget item',
+			inputs: [{ id: 'in', label: 'Match', type: 'tx' }],
+			outputs: [],
+			defaultTitle: 'Attach to Budget Item',
+			defaultSubtitle: 'Link to budget line',
+			defaultConfig: { budget_item_id: null, budget_item_name: '' },
+			creatable: true
+		}
+	];
+
 	let loading = $state(true);
 	let errorMsg = $state('');
-	let flowName = $state('Household Cashflow Engine');
-	let graph = $state<BudgetFlowGraph>({ version: 1, nodes: [], edges: [] });
+	let flowTabs = $state<FlowTab[]>([]);
+	let activeTabId = $state('');
+	let selectedNodeId = $state<string | null>(null);
+	let selectedEdgeId = $state<string | null>(null);
+	let dirtyTabIds = $state<Record<string, boolean>>({});
+
+	// Metadata from /api/flows
+	let categories = $state<CategoryOption[]>([]);
+	let budgetItems = $state<BudgetItemOption[]>([]);
+	let householdMembers = $state<HouseholdMemberOption[]>([]);
+	let commsStatus = $state<{ sms: string; email: string }>({ sms: 'log', email: 'log' });
+
+	// Cashflow live state for Tab 1 (Surplus & CC Payoff)
 	let liveInputs = $state<FlowLiveInputs>({
 		checking_balance: 0,
 		expected_first_paychecks: 0,
@@ -126,80 +378,86 @@
 		cc_budget_total: 0
 	});
 	let evaluation = $state<FlowEvaluationResult | null>(null);
-
-	let viewMode = $state<'canvas' | 'list'>('canvas');
-	let selectedNodeId = $state<string>('cond_cc_check');
 	let simulateOpen = $state(false);
-	let dirty = $state(false);
-	let saving = $state(false);
-	let resetting = $state(false);
-	let simulating = $state(false);
-
-	// Canvas zoom & pan state
-	let zoom = $state(0.92);
-	let panX = $state(12);
-	let panY = $state(12);
-
-	// Drag state
-	let draggingNodeId = $state<string | null>(null);
-	let dragOffsetX = 0;
-	let dragOffsetY = 0;
-	let panning = $state(false);
-	let panStartX = 0;
-	let panStartY = 0;
-	let panOrigX = 0;
-	let panOrigY = 0;
-
-	// Wire connector draft
-	let connectTargetId = $state('');
-	let connectLabel = $state('Flow');
-
 	let simTimer: ReturnType<typeof setTimeout> | null = null;
+
+	// Dry-run Test Results & Run History Drawer
+	let testResult = $state<TestRunResponse | null>(null);
+	let runsDrawerOpen = $state(false);
+	let runsLoading = $state(false);
+	let flowRuns = $state<FlowRunEntry[]>([]);
+	let creatingTemplate = $state(false);
+
+	let activeTab = $derived.by(
+		() => flowTabs.find((t) => t.id === activeTabId) ?? flowTabs[0] ?? null
+	);
+	let isSurplusTab = $derived(activeTab?.kind === 'surplus_cashflow');
+	let activeNodeTypes = $derived(isSurplusTab ? SURPLUS_NODE_TYPES : TRANSACTION_NODE_TYPES);
+	let activeDirty = $derived(activeTab ? Boolean(dirtyTabIds[activeTab.id]) : false);
 
 	let checkingAccounts = $derived(
 		accounts.filter((a) => a.account_type === 'checking' || a.account_type === 'savings')
 	);
+	let activeAccounts = $derived(accounts.filter((a) => a.is_active !== false));
 
-	let selectedNode = $derived.by(
-		() => graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[0] ?? null
-	);
+	function normalizeGraphForUI(g: FlowGraph | undefined, kind: string): FlowGraph {
+		const nodes: FlowNode[] = (g?.nodes ?? []).map((n) => ({
+			...n,
+			enabled: n.enabled !== false,
+			config: n.config ? { ...n.config } : {}
+		}));
+		const edges: FlowEdge[] = (g?.edges ?? []).map((e) => {
+			if (kind === 'surplus_cashflow' && evaluation?.edge_values?.[e.id]) {
+				const rt = evaluation.edge_values[e.id];
+				return { ...e, active: rt.active, label: rt.display || e.label };
+			}
+			return { ...e };
+		});
+		return { version: g?.version ?? 1, nodes, edges };
+	}
 
-	let selectedNodeEdges = $derived.by(() =>
-		selectedNode ? graph.edges.filter((e) => e.from === selectedNode.id) : []
-	);
-
-	let nodeById = $derived.by(() => {
-		const m = new Map<string, FlowNode>();
-		for (const n of graph.nodes) m.set(n.id, n);
-		return m;
-	});
-
-	onMount(() => {
-		if (typeof window !== 'undefined' && window.innerWidth < 860) {
-			viewMode = 'list';
-		}
-	});
-
-	async function loadFlow(silent = false) {
+	async function loadAllFlows(silent = false) {
 		if (!silent) loading = true;
 		errorMsg = '';
 		try {
-			const res = await apiFetch<FlowPayload>(
-				`/api/budget/flow?month=${encodeURIComponent(monthIso)}`
-			);
-			flowName = res.name || 'Household Cashflow Engine';
-			graph = res.graph;
-			liveInputs = { ...res.live_inputs };
+			const [flowsRes, budgetFlowRes] = await Promise.all([
+				apiFetch<FlowsListPayload>('/api/flows'),
+				apiFetch<BudgetFlowPayload>(`/api/budget/flow?month=${encodeURIComponent(monthIso)}`)
+			]);
+
+			categories = flowsRes.categories ?? [];
+			budgetItems = flowsRes.budget_items ?? [];
+			householdMembers = flowsRes.household_members ?? [];
+			commsStatus = flowsRes.comms_status ?? { sms: 'log', email: 'log' };
+
+			liveInputs = { ...budgetFlowRes.live_inputs };
 			if (!simulateOpen) {
-				simInputs = { ...res.live_inputs };
+				simInputs = { ...budgetFlowRes.live_inputs };
 			}
-			evaluation = res.evaluation;
-			dirty = false;
-			if (!graph.nodes.some((n) => n.id === selectedNodeId) && graph.nodes.length > 0) {
-				selectedNodeId = graph.nodes[0].id;
+			evaluation = budgetFlowRes.evaluation;
+
+			const mapped: FlowTab[] = (flowsRes.flows ?? []).map((f) => ({
+				id: f.id,
+				name: f.name,
+				description: f.description,
+				enabled: f.enabled,
+				locked: f.locked || f.kind === 'surplus_cashflow',
+				kind: f.kind,
+				graph: normalizeGraphForUI(
+					f.kind === 'surplus_cashflow' && budgetFlowRes.graph?.nodes?.length
+						? budgetFlowRes.graph
+						: f.graph,
+					f.kind
+				)
+			}));
+
+			flowTabs = mapped;
+			if (!activeTabId || !mapped.some((t) => t.id === activeTabId)) {
+				activeTabId = mapped[0]?.id ?? '';
 			}
+			dirtyTabIds = {};
 		} catch (err) {
-			errorMsg = err instanceof ApiError ? err.detail : 'Failed to load Budget Flow & Rules.';
+			errorMsg = err instanceof ApiError ? err.detail : 'Failed to load automation flows.';
 		} finally {
 			if (!silent) loading = false;
 		}
@@ -208,1465 +466,1543 @@
 	$effect(() => {
 		void monthIso;
 		void appState.dataVersion;
-		void loadFlow(graph.nodes.length > 0);
+		void loadAllFlows(flowTabs.length > 0);
 	});
 
-	function scheduleSimulate() {
+	$effect(() => {
+		// Clear test preview & refresh runs drawer if open when switching tabs
+		const id = activeTabId;
+		testResult = null;
+		if (runsDrawerOpen && id) {
+			void loadFlowRuns(id);
+		}
+	});
+
+	function scheduleCashflowSim(nextGraph: FlowGraph) {
+		if (!isSurplusTab) return;
 		if (simTimer) clearTimeout(simTimer);
 		simTimer = setTimeout(() => {
-			void runSimulation();
-		}, 160);
+			void runCashflowSimulation(nextGraph);
+		}, 180);
 	}
 
-	async function runSimulation() {
-		if (graph.nodes.length === 0) return;
-		simulating = true;
+	async function runCashflowSimulation(targetGraph?: FlowGraph) {
+		const g = targetGraph ?? activeTab?.graph;
+		if (!g || g.nodes.length === 0) return;
 		try {
 			const body: Record<string, unknown> = {
 				month: monthIso,
-				graph
+				graph: g
 			};
 			if (simulateOpen) {
 				body.inputs_override = simInputs;
 			}
 			const res = await apiFetch<{ evaluation: FlowEvaluationResult }>(
 				'/api/budget/flow/simulate',
-				{
-					method: 'POST',
-					body: JSON.stringify(body)
-				}
+				{ method: 'POST', body: JSON.stringify(body) }
 			);
 			evaluation = res.evaluation;
 		} catch {
 			// Ignore transient preview errors while typing
-		} finally {
-			simulating = false;
 		}
 	}
 
-	async function saveFlow() {
-		saving = true;
+	function handleGraphChange(nextGraph: FlowGraph) {
+		if (!activeTab) return;
+		dirtyTabIds = { ...dirtyTabIds, [activeTab.id]: true };
+		if (activeTab.kind === 'surplus_cashflow') {
+			scheduleCashflowSim(nextGraph);
+		}
+	}
+
+	async function handleSaveActiveFlow(graphToSave: FlowGraph) {
+		if (!activeTab) return;
 		try {
-			const res = await apiFetch<FlowPayload>('/api/budget/flow', {
-				method: 'PUT',
-				body: JSON.stringify({
-					name: flowName.trim() || 'Household Cashflow Engine',
-					month: monthIso,
-					graph
-				})
-			});
-			graph = res.graph;
-			liveInputs = { ...res.live_inputs };
-			if (!simulateOpen) {
-				simInputs = { ...res.live_inputs };
-				evaluation = res.evaluation;
+			const res = await apiFetch<{ ok: boolean; flow: AutomationFlowDTO }>(
+				`/api/flows/${encodeURIComponent(activeTab.id)}`,
+				{
+					method: 'PUT',
+					body: JSON.stringify({
+						name: activeTab.name,
+						description: activeTab.description ?? '',
+						enabled: activeTab.enabled,
+						graph: graphToSave,
+						month: monthIso
+					})
+				}
+			);
+			dirtyTabIds = { ...dirtyTabIds, [activeTab.id]: false };
+			if (activeTab.kind === 'surplus_cashflow') {
+				appState.notify('Surplus & CC Payoff flow saved — Budget Home updated live');
+				await onFlowSaved();
+				await runCashflowSimulation(res.flow.graph);
+			} else {
+				appState.notify(`Saved automation flow "${res.flow.name}"`);
 			}
-			dirty = false;
-			appState.notify('Budget Flow saved — Budget Home updated live');
-			await onFlowSaved();
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to save flow', 'err');
-		} finally {
-			saving = false;
 		}
 	}
 
-	async function resetFlow() {
-		if (!confirm('Reset the Budget Flow & Rules back to the default household rules?')) return;
-		resetting = true;
+	async function handleResetSurplusFlow() {
+		if (!isSurplusTab) return;
+		if (!confirm('Reset Surplus & CC Payoff back to default household rules?')) return;
 		try {
-			const res = await apiFetch<FlowPayload>(
+			const res = await apiFetch<BudgetFlowPayload>(
 				`/api/budget/flow/reset?month=${encodeURIComponent(monthIso)}`,
 				{ method: 'POST', body: '{}' }
 			);
-			flowName = res.name;
-			graph = res.graph;
+			evaluation = res.evaluation;
 			liveInputs = { ...res.live_inputs };
 			simInputs = { ...res.live_inputs };
 			simulateOpen = false;
-			evaluation = res.evaluation;
-			dirty = false;
-			selectedNodeId = 'cond_cc_check';
-			appState.notify('Reset to Default Flow');
+			if (activeTab) {
+				flowTabs = flowTabs.map((t) =>
+					t.id === activeTab.id
+						? { ...t, graph: normalizeGraphForUI(res.graph, 'surplus_cashflow') }
+						: t
+				);
+				dirtyTabIds = { ...dirtyTabIds, [activeTab.id]: false };
+			}
+			appState.notify('Reset to Default Cashflow Rules');
 			await onFlowSaved();
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to reset flow', 'err');
+		}
+	}
+
+	async function createNewFlowTab(template?: string) {
+		creatingTemplate = true;
+		try {
+			const payload: Record<string, unknown> = template
+				? { template }
+				: { name: `Rule Flow ${flowTabs.length}` };
+			const res = await apiFetch<{ ok: boolean; flow: AutomationFlowDTO }>('/api/flows', {
+				method: 'POST',
+				body: JSON.stringify(payload)
+			});
+			const f = res.flow;
+			const created: FlowTab = {
+				id: f.id,
+				name: f.name,
+				description: f.description,
+				enabled: f.enabled,
+				locked: f.locked,
+				kind: f.kind,
+				graph: normalizeGraphForUI(f.graph, f.kind)
+			};
+			flowTabs = [...flowTabs, created];
+			activeTabId = created.id;
+			selectedNodeId = created.graph.nodes[0]?.id ?? null;
+			appState.notify(`Created flow "${created.name}"`);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to create flow', 'err');
 		} finally {
-			resetting = false;
+			creatingTemplate = false;
 		}
 	}
 
-	// ---------------------------------------------------------------------------
-	// Node & Edge Mutations
-	// ---------------------------------------------------------------------------
-
-	function updateNodeField(nodeId: string, patch: Partial<FlowNode>) {
-		graph = {
-			...graph,
-			nodes: graph.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
-		};
-		dirty = true;
-		scheduleSimulate();
+	async function handleRenameTab(id: string, name: string) {
+		try {
+			await apiFetch(`/api/flows/${encodeURIComponent(id)}`, {
+				method: 'PUT',
+				body: JSON.stringify({ name })
+			});
+			appState.notify(`Renamed flow to "${name}"`);
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to rename flow', 'err');
+		}
 	}
 
-	function updateNodeConfig(nodeId: string, key: string, value: unknown) {
-		graph = {
-			...graph,
-			nodes: graph.nodes.map((n) => {
-				if (n.id !== nodeId) return n;
-				const nextCfg = { ...(n.config ?? {}), [key]: value };
-				let nextTitle = n.title;
-				let nextSub = n.subtitle;
-				if (nodeId === 'cond_cc_check') {
-					const op = String(nextCfg.operator ?? '>');
-					const th = Number(nextCfg.threshold ?? 0);
-					const sp = Number(nextCfg.split_pct ?? 100);
-					nextTitle = `IF Credit Card Balance ${op} ${fmtMoney(th, true)}`;
-					nextSub = `Split ${Math.round(sp)}% + CC Budget${nextCfg.cap_at_balance ? ', Cap at Balance' : ''}`;
-				} else if (nodeId === 'rule_settlement') {
-					const dt = Number(nextCfg.debit_threshold ?? 1000);
-					nextSub = `HOLD prior-month card until Checking debit >= ${fmtMoney(dt, true)}`;
-				} else if (nodeId === 'rule_automatch') {
-					const tol = Number(nextCfg.day_tolerance ?? 3);
-					nextSub = `Match term + min/max $ within ±${tol} days`;
+	async function handleToggleTabEnabled(id: string, enabled: boolean) {
+		try {
+			await apiFetch(`/api/flows/${encodeURIComponent(id)}`, {
+				method: 'PUT',
+				body: JSON.stringify({ enabled })
+			});
+			appState.notify(enabled ? 'Automation flow enabled' : 'Automation flow paused');
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update flow status', 'err');
+		}
+	}
+
+	async function handleDeleteTab(id: string) {
+		try {
+			await apiFetch(`/api/flows/${encodeURIComponent(id)}`, { method: 'DELETE' });
+			appState.notify('Automation flow deleted');
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Failed to delete flow', 'err');
+			await loadAllFlows(true);
+		}
+	}
+
+	async function handleTestRun(tab?: FlowTab) {
+		const target = tab ?? activeTab;
+		if (!target) return;
+		try {
+			const res = await apiFetch<TestRunResponse>(
+				`/api/flows/${encodeURIComponent(target.id)}/test`,
+				{
+					method: 'POST',
+					body: JSON.stringify({ graph: target.graph, days: 30 })
 				}
-				return { ...n, title: nextTitle, subtitle: nextSub, config: nextCfg };
-			})
-		};
-		dirty = true;
-		scheduleSimulate();
-	}
-
-	function addCustomNode(kind: 'condition' | 'split' | 'reserve' | 'output') {
-		const id = `custom_${kind}_${Date.now().toString(36)}`;
-		const customCount = graph.nodes.filter((n) => !BUILTIN_IDS.has(n.id)).length;
-		const presets: Record<string, { title: string; subtitle: string; cfg: Record<string, unknown> }> = {
-			condition: {
-				title: 'IF Surplus > $500',
-				subtitle: 'Custom conditional branch',
-				cfg: { operator: '>', threshold: 500, split_pct: 50 }
-			},
-			split: {
-				title: 'Savings Split (25%)',
-				subtitle: 'Route % of remaining surplus',
-				cfg: { split_pct: 25, max_cap: 0 }
-			},
-			reserve: {
-				title: 'Emergency Reserve',
-				subtitle: 'Set aside fixed dollar reserve',
-				cfg: { amount: 250 }
-			},
-			output: {
-				title: 'Custom Destination',
-				subtitle: 'Target account / goal',
-				cfg: { amount: 0 }
+			);
+			testResult = res;
+			if (res.evaluation) {
+				evaluation = res.evaluation;
 			}
-		};
-		const p = presets[kind];
-		const newNode: FlowNode = {
-			id,
-			kind,
-			title: p.title,
-			subtitle: p.subtitle,
-			x: 980,
-			y: 500 + customCount * 104,
-			enabled: true,
-			config: p.cfg
-		};
-		const newEdge: FlowEdge = {
-			id: `e_${id}`,
-			from: 'cond_cc_check',
-			to: id,
-			label: kind === 'reserve' ? 'Reserve' : kind === 'split' ? 'Split' : 'Flow'
-		};
-		graph = {
-			...graph,
-			nodes: [...graph.nodes, newNode],
-			edges: [...graph.edges, newEdge]
-		};
-		selectedNodeId = id;
-		dirty = true;
-		scheduleSimulate();
-	}
-
-	function deleteCustomNode(nodeId: string) {
-		if (BUILTIN_IDS.has(nodeId)) return;
-		graph = {
-			...graph,
-			nodes: graph.nodes.filter((n) => n.id !== nodeId),
-			edges: graph.edges.filter((e) => e.from !== nodeId && e.to !== nodeId)
-		};
-		selectedNodeId = 'cond_cc_check';
-		dirty = true;
-		scheduleSimulate();
-	}
-
-	function addWire(fromId: string, toId: string) {
-		if (!fromId || !toId || fromId === toId) return;
-		if (graph.edges.some((e) => e.from === fromId && e.to === toId)) return;
-		const id = `e_${fromId}_${toId}_${Date.now().toString(36)}`;
-		graph = {
-			...graph,
-			edges: [
-				...graph.edges,
-				{ id, from: fromId, to: toId, label: connectLabel.trim() || 'Flow' }
-			]
-		};
-		connectTargetId = '';
-		dirty = true;
-		scheduleSimulate();
-	}
-
-	function removeWire(edgeId: string) {
-		graph = {
-			...graph,
-			edges: graph.edges.filter((e) => e.id !== edgeId)
-		};
-		dirty = true;
-		scheduleSimulate();
-	}
-
-	// ---------------------------------------------------------------------------
-	// Canvas Drag / Pan / Bezier Wire Geometry
-	// ---------------------------------------------------------------------------
-
-	function startNodeDrag(e: PointerEvent, node: FlowNode) {
-		e.stopPropagation();
-		selectedNodeId = node.id;
-		draggingNodeId = node.id;
-		dragOffsetX = e.clientX / zoom - node.x;
-		dragOffsetY = e.clientY / zoom - node.y;
-		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-	}
-
-	function onNodePointerMove(e: PointerEvent) {
-		if (!draggingNodeId) return;
-		const nx = Math.max(8, Math.min(CANVAS_W - NODE_W - 8, Math.round(e.clientX / zoom - dragOffsetX)));
-		const ny = Math.max(8, Math.min(CANVAS_H - NODE_H - 8, Math.round(e.clientY / zoom - dragOffsetY)));
-		graph = {
-			...graph,
-			nodes: graph.nodes.map((n) => (n.id === draggingNodeId ? { ...n, x: nx, y: ny } : n))
-		};
-		dirty = true;
-	}
-
-	function stopNodeDrag() {
-		draggingNodeId = null;
-	}
-
-	function startPan(e: PointerEvent) {
-		if ((e.target as HTMLElement).closest('.flow-node')) return;
-		panning = true;
-		panStartX = e.clientX;
-		panStartY = e.clientY;
-		panOrigX = panX;
-		panOrigY = panY;
-		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-	}
-
-	function onCanvasPointerMove(e: PointerEvent) {
-		if (draggingNodeId) {
-			onNodePointerMove(e);
-			return;
-		}
-		if (!panning) return;
-		panX = panOrigX + (e.clientX - panStartX);
-		panY = panOrigY + (e.clientY - panStartY);
-	}
-
-	function stopPan() {
-		panning = false;
-		draggingNodeId = null;
-	}
-
-	function fitView() {
-		zoom = 0.88;
-		panX = 12;
-		panY = 12;
-	}
-
-	function wireGeometry(edge: FlowEdge): { d: string; mx: number; my: number } | null {
-		const src = nodeById.get(edge.from);
-		const dst = nodeById.get(edge.to);
-		if (!src || !dst) return null;
-		const x1 = src.x + NODE_W;
-		const y1 = src.y + NODE_H / 2;
-		const x2 = dst.x;
-		const y2 = dst.y + NODE_H / 2;
-		const dx = Math.max(54, Math.abs(x2 - x1) * 0.48);
-		const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-		const mx = (x1 + x2) / 2;
-		const my = (y1 + y2) / 2;
-		return { d, mx, my };
-	}
-
-	function nodeKindBadge(kind: string): string {
-		switch (kind) {
-			case 'input':
-				return 'Input';
-			case 'formula':
-				return 'Formula';
-			case 'condition':
-				return 'IF / THEN';
-			case 'rule':
-				return 'Rule';
-			case 'split':
-				return 'Split';
-			case 'reserve':
-				return 'Reserve';
-			default:
-				return 'Output';
+			appState.notify(res.summary || 'Dry-run test completed');
+			if (runsDrawerOpen) {
+				void loadFlowRuns(target.id);
+			}
+		} catch (err) {
+			appState.notify(err instanceof ApiError ? err.detail : 'Test run failed', 'err');
 		}
 	}
 
-	function toggleSimulate() {
-		simulateOpen = !simulateOpen;
-		if (simulateOpen) {
-			simInputs = { ...liveInputs };
+	async function loadFlowRuns(flowId: string) {
+		runsLoading = true;
+		try {
+			const res = await apiFetch<{ runs: FlowRunEntry[] }>(
+				`/api/flows/${encodeURIComponent(flowId)}/runs`
+			);
+			flowRuns = res.runs ?? [];
+		} catch {
+			flowRuns = [];
+		} finally {
+			runsLoading = false;
 		}
-		void runSimulation();
+	}
+
+	function toggleRunsDrawer() {
+		runsDrawerOpen = !runsDrawerOpen;
+		if (runsDrawerOpen && activeTab) {
+			void loadFlowRuns(activeTab.id);
+		}
+	}
+
+	// Helpers for cleanly patching node config inside custom inspector
+	function patchConfig(
+		node: FlowNode,
+		update: (patch: Partial<FlowNode>) => void,
+		cfgPatch: Record<string, unknown>,
+		subtitleOverride?: string
+	) {
+		const nextCfg = { ...(node.config ?? {}), ...cfgPatch };
+		const patch: Partial<FlowNode> = { config: nextCfg };
+		if (subtitleOverride !== undefined) {
+			patch.subtitle = subtitleOverride;
+		}
+		update(patch);
+	}
+
+	function toggleAccountInConfig(
+		node: FlowNode,
+		update: (patch: Partial<FlowNode>) => void,
+		accountId: number
+	) {
+		const existing = Array.isArray(node.config?.account_ids)
+			? (node.config.account_ids as number[]).map(Number)
+			: [];
+		const next = existing.includes(accountId)
+			? existing.filter((id) => id !== accountId)
+			: [...existing, accountId];
+		patchConfig(
+			node,
+			update,
+			{ preset: 'custom', account_ids: next },
+			next.length === 0 ? 'No accounts selected' : `${next.length} account(s) selected`
+		);
+	}
+
+	function toggleMemberInConfig(
+		node: FlowNode,
+		update: (patch: Partial<FlowNode>) => void,
+		memberId: string
+	) {
+		const existing = Array.isArray(node.config?.member_user_ids)
+			? (node.config.member_user_ids as string[]).map(String)
+			: [];
+		const next = existing.includes(memberId)
+			? existing.filter((id) => id !== memberId)
+			: [...existing, memberId];
+		patchConfig(node, update, { member_user_ids: next });
+	}
+
+	function appendTemplateVar(
+		node: FlowNode,
+		update: (patch: Partial<FlowNode>) => void,
+		field: 'template' | 'body' | 'subject',
+		token: string
+	) {
+		const current = String(node.config?.[field] ?? '');
+		const next = current ? `${current} ${token}` : token;
+		patchConfig(node, update, { [field]: next });
+	}
+
+	function summarizeRuleNode(node: FlowNode): string {
+		const cfg = node.config ?? {};
+		if (node.kind === 'account_source') {
+			const preset = String(cfg.preset ?? 'custom');
+			if (preset === 'all_credit_cards') return 'All Credit Cards';
+			if (preset === 'all_checking') return 'All Checking';
+			if (preset === 'any_account') return 'Any Account';
+			const ids = Array.isArray(cfg.account_ids) ? cfg.account_ids : [];
+			return ids.length > 0 ? `${ids.length} selected account(s)` : 'Select accounts…';
+		}
+		if (node.kind === 'tx_condition') {
+			const parts: string[] = [];
+			if (cfg.amount_enabled !== false) {
+				parts.push(`Amt ${String(cfg.amount_op ?? '>')} $${Number(cfg.amount_value ?? 0).toFixed(2)}`);
+			}
+			const cm = String(cfg.category_mode ?? 'any');
+			if (cm === 'uncategorized') parts.push('Uncategorized');
+			else if (cm === 'specific') parts.push('Specific cat');
+			else if (cm === 'not_specific') parts.push('Excl. cat');
+			if (String(cfg.merchant_pattern ?? '').trim()) {
+				parts.push(`"${String(cfg.merchant_pattern).trim()}"`);
+			}
+			return parts.join(' • ') || 'All transactions';
+		}
+		if (node.kind === 'action_sms') {
+			const rec = String(cfg.recipients ?? '').trim();
+			const mem = Array.isArray(cfg.member_user_ids) ? cfg.member_user_ids.length : 0;
+			const count = (rec ? rec.split(/[,;\n]/).filter(Boolean).length : 0) + mem;
+			return count > 0 ? `SMS → ${count} recipient(s)` : 'Configure SMS recipient';
+		}
+		if (node.kind === 'action_email') {
+			const rec = String(cfg.recipients ?? '').trim();
+			const mem = Array.isArray(cfg.member_user_ids) ? cfg.member_user_ids.length : 0;
+			const count = (rec ? rec.split(/[,;\n]/).filter(Boolean).length : 0) + mem;
+			return count > 0 ? `Email → ${count} recipient(s)` : 'Configure Email recipient';
+		}
+		if (node.kind === 'action_categorize') {
+			return String(cfg.category_name ?? '') || 'Select category…';
+		}
+		if (node.kind === 'action_attach_budget') {
+			return String(cfg.budget_item_name ?? '') || 'Select budget item…';
+		}
+		return node.subtitle ?? '';
 	}
 </script>
 
-<div class="flow-shell">
-	<!-- Top Toolbar -->
-	<section class="card card-compact flow-toolbar">
-		<div class="row-between" style="gap: 10px; flex-wrap: wrap;">
-			<div class="row" style="gap: 8px; flex-wrap: wrap;">
-				<h2 style="margin: 0; font-size: 18px; letter-spacing: -0.02em;">Flow &amp; Rules</h2>
-				{#if simulateOpen}
-					<span class="badge badge-amber">What-If Sandbox (Unsaved)</span>
-				{:else}
-					<span class="badge badge-green">Live Engine · {monthLabel(monthIso)}</span>
-				{/if}
-				{#if dirty}
-					<span class="badge badge-amber">Unsaved Changes</span>
-				{/if}
-			</div>
-
-			<div class="row" style="gap: 6px; flex-wrap: wrap;">
-				<div class="seg-group" role="group" aria-label="Flow View Mode">
-					<button
-						type="button"
-						class="seg-btn"
-						class:active={viewMode === 'canvas'}
-						onclick={() => (viewMode = 'canvas')}
-					>
-						Canvas
-					</button>
-					<button
-						type="button"
-						class="seg-btn"
-						class:active={viewMode === 'list'}
-						onclick={() => (viewMode = 'list')}
-					>
-						List View
-					</button>
-				</div>
-
-				{#if viewMode === 'canvas'}
-					<div class="seg-group" role="group" aria-label="Zoom Controls">
-						<button
-							type="button"
-							class="seg-btn"
-							title="Zoom out"
-							onclick={() => (zoom = Math.max(0.55, Math.round((zoom - 0.1) * 100) / 100))}
-						>
-							−
-						</button>
-						<button type="button" class="seg-btn num" title="Fit view" onclick={fitView}>
-							{Math.round(zoom * 100)}%
-						</button>
-						<button
-							type="button"
-							class="seg-btn"
-							title="Zoom in"
-							onclick={() => (zoom = Math.min(1.35, Math.round((zoom + 0.1) * 100) / 100))}
-						>
-							+
-						</button>
-					</div>
-				{/if}
-
-				<button
-					type="button"
-					class="btn btn-sm"
-					class:btn-amber-active={simulateOpen}
-					onclick={toggleSimulate}
-				>
-					{simulateOpen ? 'Exit What-If' : 'Simulate / What-If'}
-				</button>
-
-				<button type="button" class="btn btn-sm" disabled={resetting} onclick={resetFlow}>
-					{resetting ? 'Resetting…' : 'Reset to Default'}
-				</button>
-
-				<button
-					type="button"
-					class="btn btn-primary btn-sm"
-					disabled={saving}
-					onclick={saveFlow}
-				>
-					{saving ? 'Saving…' : 'Save Flow'}
-				</button>
-			</div>
-		</div>
-
-		<!-- Quick Add Node + Live Output Summary Strip -->
-		<div class="flow-subbar">
-			<div class="row" style="gap: 6px; flex-wrap: wrap;">
-				<span class="dim" style="font-size: 12px; font-weight: 600;">+ Add Node:</span>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => addCustomNode('condition')}>
-					+ IF/THEN
-				</button>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => addCustomNode('split')}>
-					+ Split %
-				</button>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => addCustomNode('reserve')}>
-					+ Reserve $
-				</button>
-				<button type="button" class="btn btn-ghost btn-xs" onclick={() => addCustomNode('output')}>
-					+ Destination
-				</button>
-			</div>
-
-			{#if evaluation}
-				<div class="flow-live-pills num">
-					<span class="live-pill">
-						<span class="dim">Raw Surplus</span>
-						<strong class:pos={evaluation.raw_surplus >= 0} class:neg={evaluation.raw_surplus < 0}>
-							{fmtSignedMoney(evaluation.raw_surplus)}
-						</strong>
-					</span>
-					{#if evaluation.checking_cushion > 0}
-						<span class="live-pill">
-							<span class="dim">Cushion</span>
-							<strong class="warn">{fmtMoney(evaluation.checking_cushion)}</strong>
-						</span>
-					{/if}
-					<span class="live-pill">
-						<span class="dim">Est. CC Payment</span>
-						<strong style="color: var(--sky);">{fmtMoney(evaluation.est_cc_payment)}</strong>
-					</span>
-					<span class="live-pill">
-						<span class="dim">Snowball</span>
-						<strong class="pos">{fmtMoney(Math.max(0, evaluation.snowball_surplus))}</strong>
-					</span>
-				</div>
-			{/if}
-		</div>
-
-		<!-- Optional What-If Simulation Sandbox Bar -->
-		{#if simulateOpen}
-			<div class="whatif-bar">
-				<div class="row-between" style="margin-bottom: 8px;">
-					<div>
-						<strong style="font-size: 13px;">What-If Sandbox</strong>
-						<span class="dim" style="font-size: 12px; margin-left: 8px;">
-							Test hypothetical balances without modifying your live data
-						</span>
-					</div>
-					<button
-						type="button"
-						class="btn btn-ghost btn-xs"
-						onclick={() => {
-							simInputs = { ...liveInputs };
-							void runSimulation();
-						}}
-					>
-						Reset Inputs to Live
-					</button>
-				</div>
-				<div class="whatif-grid">
-					<div class="field">
-						<label for="wi-chk">Checking Balance</label>
-						<MoneyInput id="wi-chk" bind:value={simInputs.checking_balance} />
-					</div>
-					<div class="field">
-						<label for="wi-pay">1st Paychecks</label>
-						<MoneyInput id="wi-pay" bind:value={simInputs.expected_first_paychecks} />
-					</div>
-					<div class="field">
-						<label for="wi-rem">Remaining This Mo</label>
-						<MoneyInput id="wi-rem" bind:value={simInputs.remaining_this_month} />
-					</div>
-					<div class="field">
-						<label for="wi-nxt">Next Month Budget</label>
-						<MoneyInput id="wi-nxt" bind:value={simInputs.next_month_budget_total} />
-					</div>
-					<div class="field">
-						<label for="wi-cc">Credit Card Bal</label>
-						<MoneyInput id="wi-cc" bind:value={simInputs.credit_card_balance} />
-					</div>
-					<div class="field">
-						<label for="wi-ccb">CC Budget Items</label>
-						<MoneyInput id="wi-ccb" bind:value={simInputs.cc_budget_total} />
-					</div>
-				</div>
-				<div class="row" style="justify-content: flex-end; margin-top: 8px;">
-					<button
-						type="button"
-						class="btn btn-primary btn-xs"
-						disabled={simulating}
-						onclick={runSimulation}
-					>
-						{simulating ? 'Simulating…' : 'Apply What-If Values'}
-					</button>
-				</div>
-			</div>
-		{/if}
-	</section>
-
+<section class="stack flow-page">
 	{#if errorMsg}
 		<div class="banner banner-red">
 			<span>{errorMsg}</span>
-			<button type="button" class="btn btn-xs" onclick={() => loadFlow()}>Retry</button>
+			<button type="button" class="btn btn-xs" onclick={() => loadAllFlows()}>Retry</button>
 		</div>
 	{/if}
 
-	{#if loading && graph.nodes.length === 0}
-		<div class="card">
-			<p class="muted" style="margin: 0;">Loading visual Budget Flow &amp; Rules…</p>
-		</div>
-	{:else}
-		<div class="flow-workspace">
-			<!-- LEFT / MAIN: Interactive Node-RED SVG Canvas OR Accessible List View -->
-			{#if viewMode === 'canvas'}
-				<div
-					class="canvas-viewport"
-					role="application"
-					aria-label="Interactive Budget Flow Graph"
-					onpointerdown={startPan}
-					onpointermove={onCanvasPointerMove}
-					onpointerup={stopPan}
-					onpointercancel={stopPan}
+	<!-- Top Header Strip -->
+	<div class="card flow-header-card">
+		<div class="flow-header-row">
+			<div>
+				<h2 style="margin: 0;">Flow &amp; Rules Automation Engine</h2>
+				<p class="muted small" style="margin: 2px 0 0;">
+					Multi-tab visual canvas: live <strong>Surplus &amp; CC Payoff</strong> cashflow rules +
+					unlimited <strong>Transaction Automation Flows</strong> hooked into SimpleFIN &amp; Plaid sync.
+				</p>
+			</div>
+
+			<div class="flow-header-actions">
+				<span class="comms-pill" title="Active outbound messaging providers (platform/pkg/comms)">
+					SMS: <strong>{commsStatus.sms}</strong> · Email: <strong>{commsStatus.email}</strong>
+				</span>
+				<button
+					type="button"
+					class="btn btn-sm"
+					disabled={creatingTemplate}
+					onclick={() => createNewFlowTab('uncategorized_cc_alert')}
+					title="Create a ready-to-use Uncategorized Credit Card Charge ($1+) SMS Alert flow"
 				>
-					<div
-						class="canvas-stage"
-						style="width: {CANVAS_W}px; height: {CANVAS_H}px; transform: translate({panX}px, {panY}px) scale({zoom});"
+					+ Uncategorized CC Alert ($1+)
+				</button>
+				{#if activeDirty}
+					<span class="dirty-badge">Unsaved changes</span>
+				{/if}
+			</div>
+		</div>
+
+		{#if isSurplusTab && evaluation}
+			<div class="cashflow-kpi-strip">
+				<div class="kpi-chip">
+					<span class="kpi-label">Raw Surplus ({monthLabel(monthIso)})</span>
+					<strong class="num" class:pos={evaluation.raw_surplus >= 0} class:neg={evaluation.raw_surplus < 0}>
+						{fmtMoney(evaluation.raw_surplus)}
+					</strong>
+				</div>
+				<div class="kpi-chip">
+					<span class="kpi-label">Est. CC Payment</span>
+					<strong class="num">{fmtMoney(evaluation.est_cc_payment)}</strong>
+				</div>
+				<div class="kpi-chip">
+					<span class="kpi-label">Snowball Surplus</span>
+					<strong class="num pos">{fmtMoney(evaluation.snowball_surplus)}</strong>
+				</div>
+				<div class="kpi-chip">
+					<span class="kpi-label">Checking Cushion</span>
+					<strong class="num">{fmtMoney(evaluation.checking_cushion)}</strong>
+				</div>
+				<button
+					type="button"
+					class="btn btn-xs"
+					onclick={() => {
+						simulateOpen = !simulateOpen;
+						if (!simulateOpen) {
+							simInputs = { ...liveInputs };
+							void runCashflowSimulation();
+						}
+					}}
+				>
+					{simulateOpen ? 'Close What-If' : 'What-If Simulator'}
+				</button>
+			</div>
+
+			{#if simulateOpen}
+				<div class="sim-bar">
+					<label class="sim-field">
+						<span>Checking Balance</span>
+						<MoneyInput
+							bind:value={simInputs.checking_balance}
+							onchange={() => activeTab && scheduleCashflowSim(activeTab.graph)}
+						/>
+					</label>
+					<label class="sim-field">
+						<span>1st-of-Mo Paychecks</span>
+						<MoneyInput
+							bind:value={simInputs.expected_first_paychecks}
+							onchange={() => activeTab && scheduleCashflowSim(activeTab.graph)}
+						/>
+					</label>
+					<label class="sim-field">
+						<span>Remaining This Month</span>
+						<MoneyInput
+							bind:value={simInputs.remaining_this_month}
+							onchange={() => activeTab && scheduleCashflowSim(activeTab.graph)}
+						/>
+					</label>
+					<label class="sim-field">
+						<span>Next Month Budget</span>
+						<MoneyInput
+							bind:value={simInputs.next_month_budget_total}
+							onchange={() => activeTab && scheduleCashflowSim(activeTab.graph)}
+						/>
+					</label>
+					<label class="sim-field">
+						<span>Credit Card Balance</span>
+						<MoneyInput
+							bind:value={simInputs.credit_card_balance}
+							onchange={() => activeTab && scheduleCashflowSim(activeTab.graph)}
+						/>
+					</label>
+					<button
+						type="button"
+						class="btn btn-xs"
+						onclick={() => {
+							simInputs = { ...liveInputs };
+							void runCashflowSimulation();
+						}}
 					>
-						<!-- SVG Bezier Wires Layer -->
-						<svg
-							class="wires-svg"
-							width={CANVAS_W}
-							height={CANVAS_H}
-							viewBox="0 0 {CANVAS_W} {CANVAS_H}"
-							aria-hidden="true"
-						>
-							{#each graph.edges as edge (edge.id)}
-								{@const geom = wireGeometry(edge)}
-								{@const rt = evaluation?.edge_values?.[edge.id]}
-								{#if geom}
-									<path
-										d={geom.d}
-										class="wire-path"
-										class:wire-then={edge.branch === 'then'}
-										class:wire-else={edge.branch === 'else'}
-										class:wire-reserve={edge.branch === 'reserve'}
-										class:wire-inactive={rt && !rt.active}
-									/>
-									<g transform="translate({geom.mx}, {geom.my})">
-										<rect
-											x="-54"
-											y="-11"
-											width="108"
-											height="22"
-											rx="11"
-											class="wire-pill-bg"
-											class:active={rt?.active}
-										/>
-										<text
-											x="0"
-											y="4"
-											text-anchor="middle"
-											class="wire-pill-text"
-										>
-											{rt ? rt.display : edge.label}
-										</text>
-									</g>
-								{/if}
-							{/each}
-						</svg>
+						Reset Inputs
+					</button>
+				</div>
+			{/if}
+		{/if}
+	</div>
 
-						<!-- Draggable Nodes Layer -->
-						{#each graph.nodes as node (node.id)}
-							{@const rt = evaluation?.node_values?.[node.id]}
-							{@const isSelected = selectedNode?.id === node.id}
-							<div
-								class="flow-node kind-{node.kind}"
-								class:selected={isSelected}
-								class:disabled={!node.enabled}
-								style="left: {node.x}px; top: {node.y}px; width: {NODE_W}px; min-height: {NODE_H}px;"
-								role="button"
-								tabindex="0"
-								aria-pressed={isSelected}
-								onpointerdown={(e) => startNodeDrag(e, node)}
-								onkeydown={(e) => {
-									if (e.key === 'Enter' || e.key === ' ') {
-										e.preventDefault();
-										selectedNodeId = node.id;
-									}
-								}}
-							>
-								{#if node.kind !== 'input'}
-									<span class="port port-in" aria-hidden="true"></span>
-								{/if}
-								{#if node.kind !== 'output'}
-									<span class="port port-out" aria-hidden="true"></span>
-								{/if}
+	<!-- Multi-Tab @mwap/ui v0.14.2 <FlowBuilder /> -->
+	{#if loading && flowTabs.length === 0}
+		<div class="card">
+			<p class="muted" style="margin: 0;">Loading visual flow engine…</p>
+		</div>
+	{:else if flowTabs.length > 0}
+		{#snippet toolbarExtra()}
+			<button
+				type="button"
+				class="btn btn-xs"
+				onclick={toggleRunsDrawer}
+				title="View recent execution & dry-run history for this flow"
+			>
+				{runsDrawerOpen ? 'Hide History' : 'Run History'}
+			</button>
+		{/snippet}
 
-								<div class="node-head">
-									<span class="node-kind-tag">{nodeKindBadge(node.kind)}</span>
-									<strong class="node-val num" class:dim={!rt?.active}>
-										{rt ? rt.display : '—'}
-									</strong>
-								</div>
-								<div class="node-title">{node.title}</div>
-								<div class="node-sub">{rt?.note || node.subtitle}</div>
-							</div>
+		{#snippet renderNodeBody(node: FlowNode, def: FlowNodeTypeDef | undefined)}
+			{@const cashRt = isSurplusTab ? evaluation?.node_values?.[node.id] : undefined}
+			<div class="bf-node-head">
+				<span class="bf-kind-tag">{def?.label ?? node.kind}</span>
+				{#if cashRt?.display}
+					<span class="bf-val-pill" class:active={cashRt.active}>{cashRt.display}</span>
+				{:else if node.enabled === false}
+					<span class="bf-val-pill muted">Off</span>
+				{/if}
+			</div>
+			<div class="bf-node-title">{node.title}</div>
+			<div class="bf-node-sub">
+				{#if isSurplusTab}
+					{cashRt?.note || node.subtitle || ''}
+				{:else}
+					{summarizeRuleNode(node)}
+				{/if}
+			</div>
+		{/snippet}
+
+		{#snippet renderInspector(
+			node: FlowNode,
+			update: (patch: Partial<FlowNode>) => void,
+			remove: () => void
+		)}
+			{@const isLockedBuiltin = isSurplusTab && BUILTIN_CASHFLOW_IDS.has(node.id)}
+			{@const cfg = node.config ?? {}}
+
+			<div class="bf-insp-head">
+				<div>
+					<span class="bf-kind-tag">
+						{activeNodeTypes.find((t) => t.kind === node.kind)?.label ?? node.kind}
+					</span>
+					<h3 style="margin: 4px 0 0; font-size: 0.98rem;">{node.title}</h3>
+				</div>
+				{#if !isLockedBuiltin}
+					<button type="button" class="btn btn-xs btn-danger" onclick={remove}>Delete</button>
+				{/if}
+			</div>
+
+			<label class="bf-field">
+				<span>Node Title</span>
+				<input
+					type="text"
+					value={node.title}
+					oninput={(e) => update({ title: (e.currentTarget as HTMLInputElement).value })}
+				/>
+			</label>
+
+			<label class="bf-check">
+				<input
+					type="checkbox"
+					checked={node.enabled !== false}
+					onchange={(e) => update({ enabled: (e.currentTarget as HTMLInputElement).checked })}
+				/>
+				<span>Node Enabled</span>
+			</label>
+
+			<!-- =============================================================
+			     TRANSACTION AUTOMATION NODE INSPECTORS
+			     ============================================================= -->
+			{#if node.kind === 'account_source'}
+				<label class="bf-field">
+					<span>Account Scope Preset</span>
+					<select
+						value={String(cfg.preset ?? 'custom')}
+						onchange={(e) => {
+							const p = (e.currentTarget as HTMLSelectElement).value;
+							const labels: Record<string, string> = {
+								all_credit_cards: 'All Credit Cards',
+								all_checking: 'All Checking',
+								any_account: 'Any Account',
+								custom: 'Custom Account Selection'
+							};
+							patchConfig(node, update, { preset: p }, labels[p] ?? p);
+						}}
+					>
+						<option value="all_credit_cards">All Credit Cards</option>
+						<option value="all_checking">All Checking</option>
+						<option value="any_account">Any Account</option>
+						<option value="custom">Custom Account Selection (1 or n+1)</option>
+					</select>
+				</label>
+
+				<div class="bf-field">
+					<span>Select Specific Accounts (Multi-Select)</span>
+					<div class="acct-checklist">
+						{#each activeAccounts as acct (acct.id)}
+							{@const selected =
+								Array.isArray(cfg.account_ids) &&
+								(cfg.account_ids as number[]).map(Number).includes(acct.id)}
+							<label class="acct-check-row">
+								<input
+									type="checkbox"
+									checked={selected}
+									onchange={() => toggleAccountInConfig(node, update, acct.id)}
+								/>
+								<span class="acct-name">{acct.name}</span>
+								<span class="acct-type">{acct.account_type.replace('_', ' ')}</span>
+							</label>
 						{/each}
 					</div>
 				</div>
+
+			{:else if node.kind === 'tx_condition'}
+				<label class="bf-check">
+					<input
+						type="checkbox"
+						checked={cfg.amount_enabled !== false}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								amount_enabled: (e.currentTarget as HTMLInputElement).checked
+							})
+						}
+					/>
+					<span>Filter by Transaction Amount (Abs $)</span>
+				</label>
+
+				{#if cfg.amount_enabled !== false}
+					<div class="bf-row-2">
+						<label class="bf-field">
+							<span>Operator</span>
+							<select
+								value={String(cfg.amount_op ?? '>')}
+								onchange={(e) =>
+									patchConfig(node, update, {
+										amount_op: (e.currentTarget as HTMLSelectElement).value
+									})
+								}
+							>
+								<option value=">">&gt; Greater than</option>
+								<option value=">=">&gt;= At least</option>
+								<option value="<">&lt; Less than</option>
+								<option value="<=">&lt;= At most</option>
+								<option value="=">= Exactly</option>
+							</select>
+						</label>
+						<label class="bf-field">
+							<span>Threshold ($)</span>
+							<input
+								type="number"
+								step="0.01"
+								min="0"
+								value={Number(cfg.amount_value ?? 1)}
+								oninput={(e) =>
+									patchConfig(node, update, {
+										amount_value: Number((e.currentTarget as HTMLInputElement).value) || 0
+									})
+								}
+							/>
+						</label>
+					</div>
+				{/if}
+
+				<label class="bf-field">
+					<span>Category Rule</span>
+					<select
+						value={String(cfg.category_mode ?? 'uncategorized')}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								category_mode: (e.currentTarget as HTMLSelectElement).value
+							})
+						}
+					>
+						<option value="uncategorized">Is Uncategorized</option>
+						<option value="any">Any Category</option>
+						<option value="specific">Is Specific Category</option>
+						<option value="not_specific">Is NOT Specific Category</option>
+					</select>
+				</label>
+
+				{#if cfg.category_mode === 'specific' || cfg.category_mode === 'not_specific'}
+					<label class="bf-field">
+						<span>Category</span>
+						<select
+							value={cfg.category_id ? String(cfg.category_id) : ''}
+							onchange={(e) => {
+								const id = Number((e.currentTarget as HTMLSelectElement).value) || null;
+								patchConfig(node, update, { category_id: id });
+							}}
+						>
+							<option value="">Choose category…</option>
+							{#each categories as cat (cat.id)}
+								<option value={String(cat.id)}>{cat.name} ({cat.group_name})</option>
+							{/each}
+						</select>
+					</label>
+				{/if}
+
+				<div class="bf-row-2">
+					<label class="bf-field">
+						<span>Merchant Filter</span>
+						<select
+							value={String(cfg.merchant_mode ?? 'any')}
+							onchange={(e) =>
+								patchConfig(node, update, {
+									merchant_mode: (e.currentTarget as HTMLSelectElement).value
+								})
+							}
+						>
+							<option value="any">Any Merchant</option>
+							<option value="contains">Contains</option>
+							<option value="regex">Regex</option>
+						</select>
+					</label>
+					<label class="bf-field">
+						<span>Pending State</span>
+						<select
+							value={String(cfg.pending_mode ?? 'any')}
+							onchange={(e) =>
+								patchConfig(node, update, {
+									pending_mode: (e.currentTarget as HTMLSelectElement).value
+								})
+							}
+						>
+							<option value="any">Pending or Posted</option>
+							<option value="posted_only">Posted Only</option>
+							<option value="pending_only">Pending Only</option>
+						</select>
+					</label>
+				</div>
+
+				{#if cfg.merchant_mode === 'contains' || cfg.merchant_mode === 'regex'}
+					<label class="bf-field">
+						<span>Merchant Pattern</span>
+						<input
+							type="text"
+							placeholder={cfg.merchant_mode === 'regex' ? 'e.g. coffee|bakery' : 'e.g. hardware'}
+							value={String(cfg.merchant_pattern ?? '')}
+							oninput={(e) =>
+								patchConfig(node, update, {
+									merchant_pattern: (e.currentTarget as HTMLInputElement).value
+								})
+							}
+						/>
+					</label>
+				{/if}
+
+				<label class="bf-field">
+					<span>Flow Direction</span>
+					<select
+						value={String(cfg.direction ?? 'any')}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								direction: (e.currentTarget as HTMLSelectElement).value
+							})
+						}
+					>
+						<option value="any">Debit or Credit</option>
+						<option value="debit">Debit / Spend Only</option>
+						<option value="credit">Credit / Refund / Deposit Only</option>
+					</select>
+				</label>
+
+			{:else if node.kind === 'action_sms'}
+				<label class="bf-field">
+					<span>Recipient Phone Number(s)</span>
+					<input
+						type="text"
+						placeholder="+15550100123, +15550100456"
+						value={String(cfg.recipients ?? '')}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								recipients: (e.currentTarget as HTMLInputElement).value
+							})
+						}
+					/>
+				</label>
+
+				{#if householdMembers.length > 0}
+					<div class="bf-field">
+						<span>Household Members</span>
+						<div class="acct-checklist">
+							{#each householdMembers as m (m.id)}
+								{@const checked =
+									Array.isArray(cfg.member_user_ids) &&
+									(cfg.member_user_ids as string[]).includes(m.id)}
+								<label class="acct-check-row">
+									<input
+										type="checkbox"
+										{checked}
+										onchange={() => toggleMemberInConfig(node, update, m.id)}
+									/>
+									<span class="acct-name">{m.name}</span>
+									<span class="acct-type">{m.phone || 'no phone set'}</span>
+								</label>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<label class="bf-field">
+					<span>SMS Template</span>
+					<textarea
+						rows="3"
+						value={String(cfg.template ?? '')}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								template: (e.currentTarget as HTMLTextAreaElement).value
+							})
+						}
+					></textarea>
+				</label>
+				<div class="var-chips">
+					{#each TEMPLATE_VARS as tv (tv)}
+						<button
+							type="button"
+							class="var-chip"
+							onclick={() => appendTemplateVar(node, update, 'template', tv)}
+						>
+							{tv}
+						</button>
+					{/each}
+				</div>
+
+			{:else if node.kind === 'action_email'}
+				<label class="bf-field">
+					<span>Recipient Email(s)</span>
+					<input
+						type="text"
+						placeholder="name@example.test"
+						value={String(cfg.recipients ?? '')}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								recipients: (e.currentTarget as HTMLInputElement).value
+							})
+						}
+					/>
+				</label>
+
+				{#if householdMembers.length > 0}
+					<div class="bf-field">
+						<span>Household Members</span>
+						<div class="acct-checklist">
+							{#each householdMembers as m (m.id)}
+								{@const checked =
+									Array.isArray(cfg.member_user_ids) &&
+									(cfg.member_user_ids as string[]).includes(m.id)}
+								<label class="acct-check-row">
+									<input
+										type="checkbox"
+										{checked}
+										onchange={() => toggleMemberInConfig(node, update, m.id)}
+									/>
+									<span class="acct-name">{m.name}</span>
+									<span class="acct-type">{m.email}</span>
+								</label>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<label class="bf-field">
+					<span>Subject Template</span>
+					<input
+						type="text"
+						value={String(cfg.subject ?? '')}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								subject: (e.currentTarget as HTMLInputElement).value
+							})
+						}
+					/>
+				</label>
+				<label class="bf-field">
+					<span>Body Template</span>
+					<textarea
+						rows="3"
+						value={String(cfg.body ?? '')}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								body: (e.currentTarget as HTMLTextAreaElement).value
+							})
+						}
+					></textarea>
+				</label>
+				<div class="var-chips">
+					{#each TEMPLATE_VARS as tv (tv)}
+						<button
+							type="button"
+							class="var-chip"
+							onclick={() => appendTemplateVar(node, update, 'body', tv)}
+						>
+							{tv}
+						</button>
+					{/each}
+				</div>
+
+			{:else if node.kind === 'action_categorize'}
+				<label class="bf-field">
+					<span>Target Category</span>
+					<select
+						value={cfg.category_id ? String(cfg.category_id) : ''}
+						onchange={(e) => {
+							const id = Number((e.currentTarget as HTMLSelectElement).value) || null;
+							const found = categories.find((c) => c.id === id);
+							patchConfig(
+								node,
+								update,
+								{ category_id: id, category_name: found?.name ?? '' },
+								found ? `Set → ${found.name}` : 'Select category…'
+							);
+						}}
+					>
+						<option value="">Choose category…</option>
+						{#each categories as cat (cat.id)}
+							<option value={String(cat.id)}>{cat.name} ({cat.group_name})</option>
+						{/each}
+					</select>
+				</label>
+				<label class="bf-check">
+					<input
+						type="checkbox"
+						checked={cfg.only_if_uncategorized !== false}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								only_if_uncategorized: (e.currentTarget as HTMLInputElement).checked
+							})
+						}
+					/>
+					<span>Only apply if currently uncategorized</span>
+				</label>
+
+			{:else if node.kind === 'action_attach_budget'}
+				<label class="bf-field">
+					<span>Master Budget Item</span>
+					<select
+						value={cfg.budget_item_id ? String(cfg.budget_item_id) : ''}
+						onchange={(e) => {
+							const id = Number((e.currentTarget as HTMLSelectElement).value) || null;
+							const found = budgetItems.find((b) => b.id === id);
+							patchConfig(
+								node,
+								update,
+								{ budget_item_id: id, budget_item_name: found?.name ?? '' },
+								found ? `Attach → ${found.name}` : 'Select budget item…'
+							);
+						}}
+					>
+						<option value="">Choose budget item…</option>
+						{#each budgetItems as item (item.id)}
+							<option value={String(item.id)}>
+								{item.name} ({fmtMoney(item.expected_amount)})
+							</option>
+						{/each}
+					</select>
+				</label>
+
+			<!-- =============================================================
+			     SURPLUS & CC PAYOFF BUILT-IN NODE INSPECTORS (TAB 1)
+			     ============================================================= -->
+			{:else if node.id === 'out_cushion'}
+				<label class="bf-field">
+					<span>Checking Buffer Reserve ($)</span>
+					<input
+						type="number"
+						step="50"
+						min="0"
+						value={Number(cfg.cushion_amount ?? 0)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								cushion_amount: Number((e.currentTarget as HTMLInputElement).value) || 0
+							})
+						}
+					/>
+				</label>
+
+			{:else if node.id === 'cond_cc_check'}
+				<div class="bf-row-2">
+					<label class="bf-field">
+						<span>CC Condition</span>
+						<select
+							value={String(cfg.op ?? '>')}
+							onchange={(e) =>
+								patchConfig(node, update, { op: (e.currentTarget as HTMLSelectElement).value })
+							}
+						>
+							<option value=">">&gt; Greater than</option>
+							<option value=">=">&gt;= At least</option>
+							<option value="<">&lt; Less than</option>
+							<option value="==">== Equal to</option>
+						</select>
+					</label>
+					<label class="bf-field">
+						<span>Balance Threshold ($)</span>
+						<input
+							type="number"
+							step="50"
+							min="0"
+							value={Number(cfg.threshold ?? 0)}
+							oninput={(e) =>
+								patchConfig(node, update, {
+									threshold: Number((e.currentTarget as HTMLInputElement).value) || 0
+								})
+							}
+						/>
+					</label>
+				</div>
+
+				<label class="bf-field">
+					<span>Surplus Split to CC ({Number(cfg.split_pct ?? 100)}%)</span>
+					<input
+						type="range"
+						min="0"
+						max="100"
+						step="5"
+						value={Number(cfg.split_pct ?? 100)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								split_pct: Number((e.currentTarget as HTMLInputElement).value)
+							})
+						}
+					/>
+				</label>
+
+				<label class="bf-check">
+					<input
+						type="checkbox"
+						checked={cfg.cap_at_balance !== false}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								cap_at_balance: (e.currentTarget as HTMLInputElement).checked
+							})
+						}
+					/>
+					<span>Cap CC payment at current CC balance</span>
+				</label>
+
+				<label class="bf-field">
+					<span>Optional Max Payment Cap ($; 0 = unlimited)</span>
+					<input
+						type="number"
+						step="100"
+						min="0"
+						value={Number(cfg.max_payment_cap ?? 0)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								max_payment_cap: Number((e.currentTarget as HTMLInputElement).value) || 0
+							})
+						}
+					/>
+				</label>
+
+			{:else if node.id === 'rule_settlement'}
+				<label class="bf-field">
+					<span>Auto-Clear Min Debit Threshold ($)</span>
+					<input
+						type="number"
+						step="100"
+						min="0"
+						value={Number(cfg.debit_threshold ?? 1000)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								debit_threshold: Number((e.currentTarget as HTMLInputElement).value) || 0
+							})
+						}
+					/>
+				</label>
+				<label class="bf-field">
+					<span>Primary Checking Account</span>
+					<select
+						value={cfg.account_id ? String(cfg.account_id) : ''}
+						onchange={(e) => {
+							const v = Number((e.currentTarget as HTMLSelectElement).value) || null;
+							patchConfig(node, update, { account_id: v });
+						}}
+					>
+						<option value="">Any Checking Account</option>
+						{#each checkingAccounts as ca (ca.id)}
+							<option value={String(ca.id)}>{ca.name}</option>
+						{/each}
+					</select>
+				</label>
+
+			{:else if node.id === 'rule_scaling'}
+				<label class="bf-check">
+					<input
+						type="checkbox"
+						checked={cfg.scale_five_weeks !== false}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								scale_five_weeks: (e.currentTarget as HTMLInputElement).checked
+							})
+						}
+					/>
+					<span>Auto-scale 5-week months</span>
+				</label>
+				<label class="bf-check">
+					<input
+						type="checkbox"
+						checked={cfg.scale_five_weekends !== false}
+						onchange={(e) =>
+							patchConfig(node, update, {
+								scale_five_weekends: (e.currentTarget as HTMLInputElement).checked
+							})
+						}
+					/>
+					<span>Auto-scale 5-weekend months</span>
+				</label>
+
+			{:else if node.id === 'rule_automatch'}
+				<label class="bf-field">
+					<span>Bill Auto-Match Date Tolerance (days)</span>
+					<input
+						type="number"
+						min="0"
+						max="14"
+						value={Number(cfg.day_tolerance ?? 5)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								day_tolerance: Number((e.currentTarget as HTMLInputElement).value) || 5
+							})
+						}
+					/>
+				</label>
+
+			{:else if node.kind === 'split' || node.kind === 'output'}
+				<label class="bf-field">
+					<span>Allocation % of Remaining Surplus</span>
+					<input
+						type="number"
+						min="0"
+						max="100"
+						step="1"
+						value={Number(cfg.percent ?? 10)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								percent: Number((e.currentTarget as HTMLInputElement).value) || 0
+							})
+						}
+					/>
+				</label>
+
+			{:else if node.kind === 'reserve'}
+				<label class="bf-field">
+					<span>Fixed Reserve Amount ($)</span>
+					<input
+						type="number"
+						min="0"
+						step="25"
+						value={Number(cfg.fixed_amount ?? 250)}
+						oninput={(e) =>
+							patchConfig(node, update, {
+								fixed_amount: Number((e.currentTarget as HTMLInputElement).value) || 0
+							})
+						}
+					/>
+				</label>
+			{/if}
+		{/snippet}
+
+		<FlowBuilder
+			bind:tabs={flowTabs}
+			bind:activeTabId={activeTabId}
+			tabBarPosition="top"
+			allowAddTab={true}
+			nodeTypes={activeNodeTypes}
+			bind:selectedNodeId={selectedNodeId}
+			bind:selectedEdgeId={selectedEdgeId}
+			height="640px"
+			title={isSurplusTab ? 'Cashflow Rules' : 'Event Automation'}
+			onCreateTab={() => {
+				void createNewFlowTab();
+			}}
+			onRenameTab={handleRenameTab}
+			onToggleTabEnabled={handleToggleTabEnabled}
+			onDeleteTab={handleDeleteTab}
+			onChange={handleGraphChange}
+			onSave={handleSaveActiveFlow}
+			onReset={isSurplusTab ? handleResetSurplusFlow : undefined}
+			onTestRun={handleTestRun}
+			{toolbarExtra}
+			{renderNodeBody}
+			{renderInspector}
+		/>
+	{/if}
+
+	<!-- Dry-Run Test Results Preview Panel -->
+	{#if testResult && testResult.kind === 'transaction_rule'}
+		<div class="card test-results-card">
+			<div class="panel-head">
+				<div>
+					<h3 style="margin: 0;">Dry-Run Test Preview (Zero Real SMS / Emails Sent)</h3>
+					<p class="muted small" style="margin: 2px 0 0;">{testResult.summary}</p>
+				</div>
+				<button type="button" class="btn btn-xs" onclick={() => (testResult = null)}>Close</button>
+			</div>
+
+			{#if !testResult.matches || testResult.matches.length === 0}
+				<p class="muted small" style="margin: 8px 0 0;">
+					No transactions in the last {testResult.days ?? 30} days matched this flow's account &amp;
+					condition rules.
+				</p>
 			{:else}
-				<!-- Mobile / Accessible List View -->
-				<div class="flow-list-view">
-					{#each [
-						{ label: '1. Live Inputs', kinds: ['input'] },
-						{ label: '2. Formula, IF/THEN & Operational Rules', kinds: ['formula', 'condition', 'rule', 'split', 'reserve'] },
-						{ label: '3. Live Outputs', kinds: ['output'] }
-					] as group (group.label)}
-						{@const items = graph.nodes.filter((n) => group.kinds.includes(n.kind))}
-						<section class="card card-compact">
-							<h3 class="card-title" style="margin-bottom: 10px; font-size: 14px;">{group.label}</h3>
-							<div class="list-node-stack">
-								{#each items as node (node.id)}
-									{@const rt = evaluation?.node_values?.[node.id]}
-									{@const outs = graph.edges.filter((e) => e.from === node.id)}
-									<button
-										type="button"
-										class="list-node-row kind-{node.kind}"
-										class:selected={selectedNode?.id === node.id}
-										onclick={() => (selectedNodeId = node.id)}
-									>
-										<div style="min-width: 0; flex: 1; text-align: left;">
-											<div class="row" style="gap: 6px;">
-												<span class="node-kind-tag">{nodeKindBadge(node.kind)}</span>
-												<strong style="font-size: 13.5px;">{node.title}</strong>
-												{#if !node.enabled}
-													<span class="badge">Paused</span>
-												{/if}
-											</div>
-											<div class="dim" style="font-size: 12px; margin-top: 2px;">
-												{rt?.note || node.subtitle}
-											</div>
-											{#if outs.length > 0}
-												<div class="row" style="gap: 5px; margin-top: 6px; flex-wrap: wrap;">
-													{#each outs as e (e.id)}
-														{@const target = nodeById.get(e.to)}
-														{@const ert = evaluation?.edge_values?.[e.id]}
-														{#if target}
-															<span class="badge badge-sky num" style="font-size: 11px;">
-																→ {target.title} ({ert?.display ?? e.label})
-															</span>
-														{/if}
-													{/each}
-												</div>
-											{/if}
-										</div>
-										<strong class="num" style="font-size: 15px; white-space: nowrap;">
-											{rt ? rt.display : '—'}
-										</strong>
-									</button>
+				<div class="match-list">
+					{#each testResult.matches as m (m.transaction_id)}
+						<div class="match-card">
+							<div class="match-top">
+								<strong>{m.merchant_name}</strong>
+								<span class="num">{fmtMoney(Math.abs(m.amount))}</span>
+							</div>
+							<div class="muted small">
+								{m.posted_date} · {m.account_name} · {m.category_name}
+								{#if m.is_pending} · <em>Pending</em>{/if}
+							</div>
+							<div class="match-actions">
+								{#each m.actions as act, idx (`${m.transaction_id}-${act.node_id}-${idx}`)}
+									<div class="action-preview">
+										<span class="act-badge">{act.title}</span>
+										{#if act.kind === 'action_sms'}
+											<span>
+												To: <strong>{(act.recipients ?? []).join(', ') || '(household members)'}</strong> —
+												“{act.body}”
+											</span>
+										{:else if act.kind === 'action_email'}
+											<span>
+												To: <strong>{(act.recipients ?? []).join(', ') || '(household members)'}</strong> —
+												<strong>{act.subject}</strong>: {act.body}
+											</span>
+										{:else if act.kind === 'action_categorize'}
+											<span>Set category → <strong>{act.category_name || 'Unset'}</strong></span>
+										{:else if act.kind === 'action_attach_budget'}
+											<span>Attach to budget item → <strong>{act.budget_item_name || 'Unset'}</strong></span>
+										{/if}
+									</div>
 								{/each}
 							</div>
-						</section>
+						</div>
 					{/each}
 				</div>
 			{/if}
+		</div>
+	{/if}
 
-			<!-- RIGHT: Node Inspector Panel -->
-			{#if selectedNode}
-				{@const rt = evaluation?.node_values?.[selectedNode.id]}
-				<aside class="card flow-inspector" aria-label="Node Inspector">
-					<div class="row-between" style="margin-bottom: 10px;">
-						<div>
-							<span class="node-kind-tag">{nodeKindBadge(selectedNode.kind)}</span>
-							<h3 style="margin: 4px 0 0; font-size: 15.5px;">Node Inspector</h3>
-						</div>
-						<strong class="num" style="font-size: 17px; color: var(--sky);">
-							{rt ? rt.display : '—'}
-						</strong>
-					</div>
+	<!-- Run History Drawer -->
+	{#if runsDrawerOpen && activeTab}
+		<div class="card runs-drawer">
+			<div class="panel-head">
+				<div>
+					<h3 style="margin: 0;">Run History — {activeTab.name}</h3>
+					<p class="muted small" style="margin: 2px 0 0;">
+						Live executions are strictly deduplicated per (flow, transaction) and limited to
+						transactions posted within the last 7 days.
+					</p>
+				</div>
+				<div style="display: flex; gap: 6px;">
+					<button type="button" class="btn btn-xs" onclick={() => loadFlowRuns(activeTab.id)}>
+						Refresh
+					</button>
+					<button type="button" class="btn btn-xs" onclick={() => (runsDrawerOpen = false)}>
+						Close
+					</button>
+				</div>
+			</div>
 
-					<div class="inspector-stack">
-						<div class="field">
-							<label for="insp-title">Node Label</label>
-							<input
-								id="insp-title"
-								type="text"
-								value={selectedNode.title}
-								oninput={(e) =>
-									updateNodeField(selectedNode.id, {
-										title: (e.currentTarget as HTMLInputElement).value
-									})}
-							/>
-						</div>
-
-						{#if selectedNode.kind !== 'input' && selectedNode.id !== 'fn_raw_surplus'}
-							<label class="checkbox-row" style="font-size: 13px;">
-								<input
-									type="checkbox"
-									checked={selectedNode.enabled}
-									onchange={(e) =>
-										updateNodeField(selectedNode.id, {
-											enabled: (e.currentTarget as HTMLInputElement).checked
-										})}
-								/>
-								<span>Rule Enabled</span>
-							</label>
-						{/if}
-
-						<!-- Context-Aware Rule Controls -->
-						{#if selectedNode.id === 'fn_raw_surplus' || selectedNode.id === 'out_cushion'}
-							<div class="insp-box">
-								<div class="field">
-									<label for="insp-cushion">Checking Cushion / Reserve ($)</label>
-									<input
-										id="insp-cushion"
-										type="number"
-										min="0"
-										step="50"
-										value={Number(
-											graph.nodes.find((n) => n.id === 'fn_raw_surplus')?.config?.checking_cushion ?? 0
-										)}
-										oninput={(e) =>
-											updateNodeConfig(
-												'fn_raw_surplus',
-												'checking_cushion',
-												Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
-											)}
-									/>
-								</div>
-								<p class="dim" style="margin: 6px 0 0; font-size: 11.5px;">
-									Held back inside Primary Checking before routing surplus to Credit Card or Snowball.
-								</p>
-							</div>
-						{:else if selectedNode.id === 'cond_cc_check'}
-							<div class="insp-box">
-								<div class="form-row">
-									<div class="field">
-										<label for="insp-cc-op">IF CC Balance</label>
-										<select
-											id="insp-cc-op"
-											value={String(selectedNode.config?.operator ?? '>')}
-											onchange={(e) =>
-												updateNodeConfig(
-													selectedNode.id,
-													'operator',
-													(e.currentTarget as HTMLSelectElement).value
-												)}
-										>
-											<option value=">">&gt; Greater than</option>
-											<option value=">=">&gt;= At least</option>
-											<option value="<">&lt; Less than</option>
-											<option value="==">== Equals</option>
-										</select>
-									</div>
-									<div class="field">
-										<label for="insp-cc-thresh">Threshold ($)</label>
-										<input
-											id="insp-cc-thresh"
-											type="number"
-											min="0"
-											step="50"
-											value={Number(selectedNode.config?.threshold ?? 0)}
-											oninput={(e) =>
-												updateNodeConfig(
-													selectedNode.id,
-													'threshold',
-													Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
-												)}
-										/>
-									</div>
-								</div>
-
-								<div class="field" style="margin-top: 8px;">
-									<div class="row-between">
-										<label for="insp-cc-split">THEN Surplus Split to CC</label>
-										<strong class="num">{Math.round(Number(selectedNode.config?.split_pct ?? 100))}%</strong>
-									</div>
-									<input
-										id="insp-cc-split"
-										type="range"
-										min="0"
-										max="100"
-										step="5"
-										value={Number(selectedNode.config?.split_pct ?? 100)}
-										oninput={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'split_pct',
-												Number((e.currentTarget as HTMLInputElement).value)
-											)}
-									/>
-								</div>
-
-								<label class="checkbox-row" style="font-size: 12.5px; margin-top: 8px;">
-									<input
-										type="checkbox"
-										checked={selectedNode.config?.cap_at_balance !== false}
-										onchange={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'cap_at_balance',
-												(e.currentTarget as HTMLInputElement).checked
-											)}
-									/>
-									<span>Cap payment at current Credit Card balance</span>
-								</label>
-
-								<div class="field" style="margin-top: 8px;">
-									<label for="insp-cc-cap">Optional Max Dollar Cap ($0 = no cap)</label>
-									<input
-										id="insp-cc-cap"
-										type="number"
-										min="0"
-										step="100"
-										value={Number(selectedNode.config?.max_cap ?? 0)}
-										oninput={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'max_cap',
-												Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
-											)}
-									/>
-								</div>
-							</div>
-						{:else if selectedNode.id === 'rule_settlement'}
-							<div class="insp-box">
-								<div class="field">
-									<label for="insp-settle-thresh">Auto-Clear Checking Debit Threshold ($)</label>
-									<input
-										id="insp-settle-thresh"
-										type="number"
-										min="50"
-										step="50"
-										value={Number(selectedNode.config?.debit_threshold ?? 1000)}
-										oninput={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'debit_threshold',
-												Math.max(50, Number((e.currentTarget as HTMLInputElement).value) || 1000)
-											)}
-									/>
-								</div>
-								<div class="field" style="margin-top: 8px;">
-									<label for="insp-settle-acct">Watched Checking Account</label>
-									<select
-										id="insp-settle-acct"
-										value={selectedNode.config?.account_id ? String(selectedNode.config.account_id) : ''}
-										onchange={(e) => {
-											const v = (e.currentTarget as HTMLSelectElement).value;
-											updateNodeConfig(selectedNode.id, 'account_id', v ? Number(v) : null);
-										}}
-									>
-										<option value="">Default (Primary Checking)</option>
-										{#each checkingAccounts as a (a.id)}
-											<option value={String(a.id)}>{a.name}</option>
-										{/each}
-									</select>
-								</div>
-								<p class="dim" style="margin: 6px 0 0; font-size: 11.5px;">
-									Prior-month Settlement card stays pinned on Budget Home until a Checking outflow ≥ this
-									amount clears after month-end (or you click Mark Settled).
-								</p>
-							</div>
-						{:else if selectedNode.id === 'rule_scaling'}
-							<div class="insp-box">
-								<label class="checkbox-row" style="font-size: 12.5px;">
-									<input
-										type="checkbox"
-										checked={selectedNode.config?.scale_five_weeks !== false}
-										onchange={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'scale_five_weeks',
-												(e.currentTarget as HTMLInputElement).checked
-											)}
-									/>
-									<span>Auto-scale Weekly/Biweekly items in 5-weekday months</span>
-								</label>
-								<label class="checkbox-row" style="font-size: 12.5px; margin-top: 8px;">
-									<input
-										type="checkbox"
-										checked={selectedNode.config?.scale_five_weekends !== false}
-										onchange={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'scale_five_weekends',
-												(e.currentTarget as HTMLInputElement).checked
-											)}
-									/>
-									<span>Allow opt-in 5-weekend (5/4×) monthly variable scaling</span>
-								</label>
-							</div>
-						{:else if selectedNode.id === 'rule_automatch'}
-							<div class="insp-box">
-								<div class="field">
-									<label for="insp-tol">Default Auto-Match Tolerance (±days)</label>
-									<input
-										id="insp-tol"
-										type="number"
-										min="0"
-										max="14"
-										value={Number(selectedNode.config?.day_tolerance ?? 3)}
-										oninput={(e) =>
-											updateNodeConfig(
-												selectedNode.id,
-												'day_tolerance',
-												Math.max(0, Math.min(14, Number((e.currentTarget as HTMLInputElement).value) || 0))
-											)}
-									/>
-								</div>
-							</div>
-						{:else if !BUILTIN_IDS.has(selectedNode.id)}
-							<div class="insp-box">
-								{#if selectedNode.kind === 'reserve' || selectedNode.kind === 'output'}
-									<div class="field">
-										<label for="insp-custom-amt">Target Allocation ($)</label>
-										<input
-											id="insp-custom-amt"
-											type="number"
-											min="0"
-											step="25"
-											value={Number(selectedNode.config?.amount ?? 0)}
-											oninput={(e) =>
-												updateNodeConfig(
-													selectedNode.id,
-													'amount',
-													Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
-												)}
-										/>
-									</div>
-								{:else if selectedNode.kind === 'split'}
-									<div class="field">
-										<label for="insp-custom-pct">Split Percentage (%)</label>
-										<input
-											id="insp-custom-pct"
-											type="number"
-											min="0"
-											max="100"
-											step="5"
-											value={Number(selectedNode.config?.split_pct ?? 25)}
-											oninput={(e) =>
-												updateNodeConfig(
-													selectedNode.id,
-													'split_pct',
-													Math.max(0, Math.min(100, Number((e.currentTarget as HTMLInputElement).value) || 0))
-												)}
-										/>
-									</div>
-									<div class="field" style="margin-top: 8px;">
-										<label for="insp-custom-cap">Optional Dollar Cap ($0 = none)</label>
-										<input
-											id="insp-custom-cap"
-											type="number"
-											min="0"
-											step="50"
-											value={Number(selectedNode.config?.max_cap ?? 0)}
-											oninput={(e) =>
-												updateNodeConfig(
-													selectedNode.id,
-													'max_cap',
-													Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
-												)}
-										/>
-									</div>
-								{:else if selectedNode.kind === 'condition'}
-									<div class="form-row">
-										<div class="field">
-											<label for="insp-c-op">Condition</label>
-											<select
-												id="insp-c-op"
-												value={String(selectedNode.config?.operator ?? '>')}
-												onchange={(e) =>
-													updateNodeConfig(
-														selectedNode.id,
-														'operator',
-														(e.currentTarget as HTMLSelectElement).value
-													)}
-											>
-												<option value=">">&gt;</option>
-												<option value=">=">&gt;=</option>
-												<option value="<">&lt;</option>
-												<option value="==">==</option>
-											</select>
-										</div>
-										<div class="field">
-											<label for="insp-c-th">Threshold ($)</label>
-											<input
-												id="insp-c-th"
-												type="number"
-												min="0"
-												step="50"
-												value={Number(selectedNode.config?.threshold ?? 0)}
-												oninput={(e) =>
-													updateNodeConfig(
-														selectedNode.id,
-														'threshold',
-														Number((e.currentTarget as HTMLInputElement).value) || 0
-													)}
-											/>
-										</div>
-									</div>
-								{/if}
-
-								<button
-									type="button"
-									class="btn btn-danger btn-xs"
-									style="margin-top: 10px; width: 100%;"
-									onclick={() => deleteCustomNode(selectedNode.id)}
-								>
-									Delete Custom Node
-								</button>
-							</div>
-						{:else}
-							<p class="dim" style="margin: 0; font-size: 12.5px;">
-								Live input/output node fed automatically by {monthLabel(monthIso)} accounts and budget
-								lines. Use <strong>Simulate / What-If</strong> to test alternate values.
-							</p>
-						{/if}
-
-						<!-- Outgoing Wires Section -->
-						<div class="insp-wires">
-							<div class="dim" style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;">
-								Outgoing Wires ({selectedNodeEdges.length})
-							</div>
-							{#if selectedNodeEdges.length > 0}
-								<div class="wire-list">
-									{#each selectedNodeEdges as e (e.id)}
-										{@const target = nodeById.get(e.to)}
-										{@const ert = evaluation?.edge_values?.[e.id]}
-										<div class="wire-row">
-											<div style="min-width: 0; flex: 1;">
-												<div style="font-size: 12.5px; font-weight: 600;">
-													→ {target?.title ?? e.to}
-												</div>
-												<div class="dim num" style="font-size: 11px;">
-													{e.label} · {ert?.display ?? '$0.00'}
-												</div>
-											</div>
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs neg"
-												title="Disconnect wire"
-												onclick={() => removeWire(e.id)}
-											>
-												×
-											</button>
-										</div>
-									{/each}
-								</div>
-							{/if}
-
-							{#if selectedNode.kind !== 'output'}
-								<div class="row" style="gap: 6px; margin-top: 8px;">
-									<select
-										aria-label="Connect wire to target node"
-										style="flex: 1; min-width: 0; font-size: 12px;"
-										bind:value={connectTargetId}
-									>
-										<option value="">Connect to node…</option>
-										{#each graph.nodes.filter((n) => n.id !== selectedNode.id) as cand (cand.id)}
-											<option value={cand.id}>{cand.title}</option>
-										{/each}
-									</select>
-									<button
-										type="button"
-										class="btn btn-xs"
-										disabled={!connectTargetId}
-										onclick={() => addWire(selectedNode.id, connectTargetId)}
-									>
-										+ Wire
-									</button>
-								</div>
-							{/if}
-						</div>
-					</div>
-				</aside>
+			{#if runsLoading}
+				<p class="muted small" style="margin: 8px 0 0;">Loading run history…</p>
+			{:else if flowRuns.length === 0}
+				<p class="muted small" style="margin: 8px 0 0;">
+					No runs recorded yet. Click <strong>Test Run</strong> to dry-run against the last 30 days,
+					or sync SimpleFIN/Plaid to trigger live automation.
+				</p>
+			{:else}
+				<div class="table-wrap" style="margin-top: 8px;">
+					<table>
+						<thead>
+							<tr>
+								<th>When</th>
+								<th>Status</th>
+								<th>Transaction</th>
+								<th>Summary</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each flowRuns as run (run.id)}
+								<tr>
+									<td class="small muted">{new Date(run.created_at).toLocaleString()}</td>
+									<td>
+										<span class="run-status status-{run.status}">{run.status}</span>
+									</td>
+									<td class="small">
+										{#if run.merchant_name}
+											<strong>{run.merchant_name}</strong>
+											{#if run.amount !== null && run.amount !== undefined}
+												({fmtMoney(Math.abs(run.amount))})
+											{/if}
+											<div class="muted">{run.account_name} · {run.posted_date}</div>
+										{:else}
+											<span class="muted">—</span>
+										{/if}
+									</td>
+									<td class="small">{run.summary}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			{/if}
 		</div>
 	{/if}
-</div>
+</section>
 
 <style>
-	.flow-shell {
-		display: flex;
-		flex-direction: column;
-		gap: 14px;
+	.flow-page {
+		gap: 12px;
 	}
-
-	.flow-toolbar {
+	.flow-header-card {
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
 	}
-
-	.flow-subbar {
+	.flow-header-row {
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
 		flex-wrap: wrap;
-		padding-top: 8px;
-		border-top: 1px solid var(--border);
+		justify-content: space-between;
+		align-items: center;
+		gap: 10px;
 	}
-
-	.flow-live-pills {
+	.flow-header-actions {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
-		flex-wrap: wrap;
 	}
-
-	.live-pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
+	.comms-pill {
+		font-size: 0.78rem;
 		padding: 4px 10px;
 		border-radius: 999px;
 		border: 1px solid var(--border);
-		background: var(--bg-soft);
-		font-size: 12px;
-	}
-
-	.seg-group {
-		display: inline-flex;
-		border: 1px solid var(--border-strong);
-		border-radius: 8px;
-		overflow: hidden;
-		background: var(--bg-soft);
-	}
-
-	.seg-btn {
-		padding: 5px 10px;
-		border: none;
-		background: transparent;
+		background: var(--surface-2, var(--bg-subtle));
 		color: var(--text-muted);
-		font-size: 12px;
+	}
+	.dirty-badge {
+		font-size: 0.75rem;
 		font-weight: 600;
-		cursor: pointer;
+		padding: 3px 9px;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--warn) 18%, transparent);
+		color: var(--warn);
 	}
-
-	.seg-btn.active {
-		background: var(--accent);
-		color: var(--accent-ink);
+	.cashflow-kpi-strip {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+		padding-top: 8px;
+		border-top: 1px solid var(--border);
 	}
-
-	.btn-amber-active {
-		border-color: var(--amber);
-		color: var(--amber);
+	.kpi-chip {
+		display: flex;
+		flex-direction: column;
+		padding: 6px 10px;
+		border-radius: 8px;
+		background: var(--surface-2, var(--bg-subtle));
+		border: 1px solid var(--border);
+		min-width: 132px;
 	}
-
-	.whatif-bar {
-		padding: 12px;
-		border-radius: 10px;
-		border: 1px solid var(--amber);
-		background: color-mix(in srgb, var(--amber) 7%, var(--bg-soft));
+	.kpi-label {
+		font-size: 0.72rem;
+		color: var(--text-muted);
 	}
-
-	.whatif-grid {
+	.sim-bar {
 		display: grid;
-		grid-template-columns: repeat(6, minmax(0, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 		gap: 8px;
+		align-items: end;
+		padding: 10px;
+		border-radius: 8px;
+		border: 1px dashed var(--accent);
+		background: color-mix(in srgb, var(--accent) 6%, transparent);
+	}
+	.sim-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 0.76rem;
 	}
 
-	.flow-workspace {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) 310px;
-		gap: 14px;
-		align-items: start;
-	}
-
-	.canvas-viewport {
-		position: relative;
-		height: 640px;
-		border-radius: 14px;
-		border: 1px solid var(--border-strong);
-		background-color: var(--bg-soft);
-		background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
-		background-size: 22px 22px;
-		overflow: hidden;
-		cursor: grab;
-		touch-action: none;
-		user-select: none;
-	}
-
-	.canvas-viewport:active {
-		cursor: grabbing;
-	}
-
-	.canvas-stage {
-		position: relative;
-		transform-origin: 0 0;
-	}
-
-	.wires-svg {
-		position: absolute;
-		inset: 0;
-		pointer-events: none;
-		overflow: visible;
-	}
-
-	.wire-path {
-		fill: none;
-		stroke: var(--sky);
-		stroke-width: 2.5;
-		opacity: 0.85;
-	}
-
-	.wire-path.wire-then {
-		stroke: var(--sky);
-		stroke-width: 3;
-	}
-
-	.wire-path.wire-else {
-		stroke: var(--green);
-		stroke-width: 2.5;
-	}
-
-	.wire-path.wire-reserve {
-		stroke: var(--amber);
-		stroke-width: 2.5;
-	}
-
-	.wire-path.wire-inactive {
-		stroke: var(--text-dim);
-		stroke-dasharray: 5 5;
-		opacity: 0.5;
-	}
-
-	.wire-pill-bg {
-		fill: var(--surface);
-		stroke: var(--border-strong);
-		stroke-width: 1.2;
-	}
-
-	.wire-pill-bg.active {
-		stroke: var(--sky);
-	}
-
-	.wire-pill-text {
-		fill: var(--text);
-		font-size: 11px;
-		font-weight: 700;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.flow-node {
-		position: absolute;
-		padding: 10px 12px;
-		border-radius: 12px;
-		border: 1.5px solid var(--border-strong);
-		border-left-width: 4px;
-		background: var(--surface);
-		box-shadow: var(--shadow-sm);
-		cursor: move;
-		transition: box-shadow 120ms ease, border-color 120ms ease;
-	}
-
-	.flow-node.kind-input {
-		border-left-color: var(--green);
-	}
-	.flow-node.kind-formula {
-		border-left-color: var(--sky);
-	}
-	.flow-node.kind-condition {
-		border-left-color: var(--amber);
-	}
-	.flow-node.kind-rule {
-		border-left-color: var(--violet);
-	}
-	.flow-node.kind-split,
-	.flow-node.kind-reserve {
-		border-left-color: var(--sky);
-	}
-	.flow-node.kind-output {
-		border-left-color: var(--accent);
-	}
-
-	.flow-node.selected {
-		border-color: var(--accent);
-		box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-		z-index: 5;
-	}
-
-	.flow-node.disabled {
-		opacity: 0.55;
-	}
-
-	.port {
-		position: absolute;
-		top: 50%;
-		width: 10px;
-		height: 10px;
-		margin-top: -5px;
-		border-radius: 50%;
-		background: var(--surface);
-		border: 2px solid var(--sky);
-	}
-
-	.port-in {
-		left: -6px;
-	}
-
-	.port-out {
-		right: -6px;
-	}
-
-	.node-head {
+	/* Custom FlowBuilder Node Body */
+	.bf-node-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 6px;
 		margin-bottom: 4px;
 	}
-
-	.node-kind-tag {
-		font-size: 10px;
+	.bf-kind-tag {
+		font-size: 0.68rem;
 		font-weight: 700;
 		text-transform: uppercase;
-		letter-spacing: 0.05em;
-		padding: 2px 6px;
-		border-radius: 999px;
-		background: var(--bg-soft);
-		color: var(--text-muted);
-		border: 1px solid var(--border);
+		letter-spacing: 0.04em;
+		color: var(--node-accent, var(--accent));
 	}
-
-	.node-val {
-		font-size: 13px;
-		color: var(--text);
-	}
-
-	.node-title {
-		font-size: 13px;
+	.bf-val-pill {
+		font-size: 0.72rem;
 		font-weight: 700;
-		color: var(--text);
+		padding: 1px 7px;
+		border-radius: 999px;
+		background: var(--surface-2, var(--bg-subtle));
+		border: 1px solid var(--border);
+		font-variant-numeric: tabular-nums;
+	}
+	.bf-val-pill.active {
+		border-color: var(--ok);
+		color: var(--ok);
+	}
+	.bf-node-title {
+		font-weight: 700;
+		font-size: 0.88rem;
 		line-height: 1.25;
 	}
-
-	.node-sub {
-		font-size: 11px;
+	.bf-node-sub {
+		font-size: 0.74rem;
 		color: var(--text-muted);
 		margin-top: 2px;
-		line-height: 1.3;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
-	.flow-list-view {
+	/* Custom Inspector Controls */
+	.bf-insp-head {
 		display: flex;
-		flex-direction: column;
-		gap: 12px;
+		justify-content: space-between;
+		align-items: flex-start;
+		gap: 8px;
+		padding-bottom: 8px;
+		border-bottom: 1px solid var(--border);
+		margin-bottom: 10px;
 	}
-
-	.list-node-stack {
+	.bf-field {
 		display: flex;
 		flex-direction: column;
+		gap: 4px;
+		margin-bottom: 10px;
+		font-size: 0.78rem;
+	}
+	.bf-field > span {
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+	.bf-row-2 {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
 		gap: 8px;
 	}
-
-	.list-node-row {
+	.bf-check {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		width: 100%;
-		padding: 10px 12px;
-		border-radius: 10px;
-		border: 1px solid var(--border);
-		border-left: 4px solid var(--sky);
-		background: var(--bg-soft);
-		color: var(--text);
+		gap: 7px;
+		font-size: 0.82rem;
+		margin-bottom: 10px;
 		cursor: pointer;
 	}
-
-	.list-node-row.kind-input {
-		border-left-color: var(--green);
-	}
-	.list-node-row.kind-condition {
-		border-left-color: var(--amber);
-	}
-	.list-node-row.kind-rule {
-		border-left-color: var(--violet);
-	}
-	.list-node-row.kind-output {
-		border-left-color: var(--accent);
-	}
-
-	.list-node-row.selected {
-		border-color: var(--accent);
+	.acct-checklist {
+		max-height: 150px;
+		overflow-y: auto;
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 6px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
 		background: var(--surface);
 	}
-
-	.flow-inspector {
-		position: sticky;
-		top: 12px;
-	}
-
-	.inspector-stack {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-	}
-
-	.insp-box {
-		padding: 10px;
-		border-radius: 10px;
-		border: 1px solid var(--border);
-		background: var(--bg-soft);
-	}
-
-	.insp-wires {
-		padding-top: 10px;
-		border-top: 1px solid var(--border);
-	}
-
-	.wire-list {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		margin-top: 6px;
-	}
-
-	.wire-row {
+	.acct-check-row {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 6px 8px;
-		border-radius: 8px;
+		gap: 6px;
+		font-size: 0.78rem;
+		cursor: pointer;
+	}
+	.acct-name {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.acct-type {
+		font-size: 0.7rem;
+		color: var(--text-muted);
+		text-transform: capitalize;
+	}
+	.var-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		margin-bottom: 10px;
+	}
+	.var-chip {
+		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+		font-size: 0.7rem;
+		padding: 2px 6px;
+		border-radius: 6px;
 		border: 1px solid var(--border);
-		background: var(--bg-soft);
+		background: var(--surface-2, var(--bg-subtle));
+		cursor: pointer;
+	}
+	.var-chip:hover {
+		border-color: var(--accent);
 	}
 
-	@media (max-width: 1040px) {
-		.flow-workspace {
-			grid-template-columns: 1fr;
-		}
-		.flow-inspector {
-			position: static;
-		}
-		.whatif-grid {
-			grid-template-columns: repeat(3, minmax(0, 1fr));
-		}
+	/* Dry-Run Preview & Run History */
+	.panel-head {
+		display: flex;
+		justify-content: space-between;
+		align-items: flex-start;
+		gap: 10px;
 	}
-
-	@media (max-width: 640px) {
-		.whatif-grid {
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-		}
-		.canvas-viewport {
-			height: 480px;
-		}
+	.match-list {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		margin-top: 10px;
+		max-height: 360px;
+		overflow-y: auto;
+	}
+	.match-card {
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 10px;
+		background: var(--surface-2, var(--bg-subtle));
+	}
+	.match-top {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 8px;
+	}
+	.match-actions {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		margin-top: 6px;
+		padding-top: 6px;
+		border-top: 1px dashed var(--border);
+		font-size: 0.8rem;
+	}
+	.action-preview {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 6px;
+	}
+	.act-badge {
+		font-size: 0.7rem;
+		font-weight: 700;
+		padding: 1px 6px;
+		border-radius: 6px;
+		background: color-mix(in srgb, var(--accent) 16%, transparent);
+		color: var(--accent);
+	}
+	.run-status {
+		font-size: 0.72rem;
+		font-weight: 700;
+		text-transform: uppercase;
+		padding: 2px 7px;
+		border-radius: 999px;
+	}
+	.status-executed {
+		background: color-mix(in srgb, var(--ok) 18%, transparent);
+		color: var(--ok);
+	}
+	.status-dry_run {
+		background: color-mix(in srgb, var(--info, #0284c7) 18%, transparent);
+		color: var(--info, #0284c7);
+	}
+	.status-error {
+		background: color-mix(in srgb, var(--danger, #dc2626) 18%, transparent);
+		color: var(--danger, #dc2626);
+	}
+	.status-skipped,
+	.status-matched {
+		background: var(--surface-2, var(--bg-subtle));
+		color: var(--text-muted);
 	}
 </style>

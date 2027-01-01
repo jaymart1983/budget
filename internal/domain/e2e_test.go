@@ -1477,7 +1477,7 @@ func TestPostgresE2E(t *testing.T) {
 	//     Weekly 5-Friday scaling, 5-weekend scaling, Budget Home persisting prior-month settlement,
 	//     manual settle/re-open, and auto-clear on large primary Checking debit (>= $1,000).
 	recWeeklyBill := doReq(http.MethodPost, "/api/bills",
-		`{"name":"Sample Weekly Groceries","item_kind":"variable_bucket","amount_type":"variable","cadence":"weekly","schedule_mode":"weekdays","schedule_weekdays":[5],"per_occurrence_amount":300,"expected_amount":1200,"match_pattern":"SAMPLE MARKET","match_min_amount":200,"match_max_amount":400,"match_day_tolerance":2}`)
+		`{"name":"Sample Weekly Groceries","item_kind":"variable_bucket","amount_type":"variable","cadence":"weekly","schedule_mode":"weekdays","schedule_weekdays":[5],"expected_amount":1000,"match_pattern":"SAMPLE MARKET","match_min_amount":200,"match_max_amount":400,"match_day_tolerance":2}`)
 	if recWeeklyBill.Code != http.StatusCreated {
 		t.Fatalf("POST weekly Friday variable bill failed: %d %s", recWeeklyBill.Code, recWeeklyBill.Body.String())
 	}
@@ -1504,8 +1504,9 @@ func TestPostgresE2E(t *testing.T) {
 	foundWeekendScaled := false
 	for _, vb := range octPayload.VariableBuckets {
 		if toString(vb["name"]) == "Sample Weekly Groceries" {
-			if toFloat(vb["expected_amount"]) != 1500 {
-				t.Fatalf("expected 5-Friday scaled $1500 in 2027-10, got %.2f (note=%s)",
+			// $1,000 4-week monthly budget = $250/Friday -> 5-Friday Oct 2027 = $1,250!
+			if toFloat(vb["expected_amount"]) != 1250 {
+				t.Fatalf("expected 5-Friday scaled $1250 in 2027-10, got %.2f (note=%s)",
 					toFloat(vb["expected_amount"]), toString(vb["scale_note"]))
 			}
 			foundWeeklyScaled = true
@@ -1674,6 +1675,217 @@ func TestPostgresE2E(t *testing.T) {
 	_ = json.NewDecoder(recFlowReset.Body).Decode(&resetResp)
 	if resetResp.Rules.CheckingCushion != 0 || resetResp.Rules.CCSurplusSplitPct != 100 || resetResp.Rules.SettlementDebitThreshold != 1000 {
 		t.Fatalf("expected reset flow rules to restore defaults, got %+v", resetResp.Rules)
+	}
+
+	// 13. Verify PR #22 features (migration 0024):
+	//     Annual due-month auto-injection (zero 1/12th sinking fund) + Unified AI /import session lifecycle
+	recAnnual := doReq(http.MethodPost, "/api/bills",
+		`{"name":"Sample Annual Property Tax","item_kind":"sinking_fund","cadence":"annual","expected_amount":2400,"due_month":3,"due_day":15}`)
+	if recAnnual.Code != http.StatusCreated {
+		t.Fatalf("POST annual bill failed: %d %s", recAnnual.Code, recAnnual.Body.String())
+	}
+	// Create March 2027 (due month) -> full $2400 injected; Create April 2027 (non-due month) -> NOT injected ($0!)
+	_ = doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-03"}`)
+	recMar := doReq(http.MethodGet, "/api/budget/month?month=2027-03", "")
+	var marPay struct {
+		RecurringBills []map[string]any `json:"recurring_bills"`
+	}
+	_ = json.NewDecoder(recMar.Body).Decode(&marPay)
+	foundMarAnnual := false
+	for _, b := range marPay.RecurringBills {
+		if toString(b["name"]) == "Sample Annual Property Tax" && toFloat(b["expected_amount"]) == 2400 {
+			foundMarAnnual = true
+		}
+	}
+	if !foundMarAnnual {
+		t.Fatalf("expected Sample Annual Property Tax ($2400) auto-injected into March 2027 bills")
+	}
+
+	_ = doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-04"}`)
+	recApr := doReq(http.MethodGet, "/api/budget/month?month=2027-04", "")
+	if strings.Contains(recApr.Body.String(), "Sample Annual Property Tax") {
+		t.Fatalf("expected Sample Annual Property Tax to be absent ($0, no sinking fund) in non-due April 2027")
+	}
+
+	// 14. Verify migrations 0025 & 0026 features:
+	//     Households, 3-Tier Visibility ('full' | 'obfuscated' | 'balance_only'; reject 'private'),
+	//     Ledger Running Balance, Encrypted Plaid Config & CSRF-exempt Webhook endpoint.
+	recHH := doReq(http.MethodGet, "/api/household", "")
+	if recHH.Code != http.StatusOK {
+		t.Fatalf("GET /api/household failed: %d %s", recHH.Code, recHH.Body.String())
+	}
+	// Reject legacy 'private' visibility
+	recPriv := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"private"}`)
+	if recPriv.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting 'private' visibility, got %d %s", recPriv.Code, recPriv.Body.String())
+	}
+	// Verify 'obfuscated' & 'balance_only' accepted
+	recObf := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"obfuscated"}`)
+	if recObf.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility obfuscated failed: %d %s", recObf.Code, recObf.Body.String())
+	}
+	recVis := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"balance_only"}`)
+	if recVis.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility failed: %d %s", recVis.Code, recVis.Body.String())
+	}
+	var visResp struct {
+		Account map[string]any `json:"account"`
+	}
+	_ = json.NewDecoder(recVis.Body).Decode(&visResp)
+	if toString(visResp.Account["visibility"]) != "balance_only" {
+		t.Fatalf("expected account visibility 'balance_only', got %q", toString(visResp.Account["visibility"]))
+	}
+	// Restore to 'full'
+	recVisFull := doReq(http.MethodPatch, "/api/accounts/"+itoa(chkID), `{"visibility":"full"}`)
+	if recVisFull.Code != http.StatusOK {
+		t.Fatalf("PATCH account visibility back to full failed: %d %s", recVisFull.Code, recVisFull.Body.String())
+	}
+
+	// Verify GET /api/transactions returns exact running_balance field on every transaction
+	recTxRB := doReq(http.MethodGet, "/api/transactions?account_id="+itoa(chkID)+"&limit=10", "")
+	if recTxRB.Code != http.StatusOK {
+		t.Fatalf("GET /api/transactions failed: %d %s", recTxRB.Code, recTxRB.Body.String())
+	}
+	var txRBResp struct {
+		Transactions []map[string]any `json:"transactions"`
+	}
+	_ = json.NewDecoder(recTxRB.Body).Decode(&txRBResp)
+	if len(txRBResp.Transactions) == 0 {
+		t.Fatalf("expected transactions for running_balance verification")
+	}
+	if txRBResp.Transactions[0]["running_balance"] == nil {
+		t.Fatalf("expected running_balance to be populated on ledger transactions, got %+v", txRBResp.Transactions[0])
+	}
+
+	// Verify Plaid encrypted config roundtrip (Sandbox default, 0 lifetime slots used)
+	recPlaidGet := doReq(http.MethodGet, "/api/plaid/config", "")
+	if recPlaidGet.Code != http.StatusOK {
+		t.Fatalf("GET /api/plaid/config failed: %d %s", recPlaidGet.Code, recPlaidGet.Body.String())
+	}
+	recPlaidPut := doReq(http.MethodPut, "/api/plaid/config",
+		`{"plaid_env":"sandbox","plaid_client_id":"sandbox-client-demo","plaid_sandbox_secret":"sandbox-secret-demo","plaid_sync_interval_hours":6}`)
+	if recPlaidPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/plaid/config failed: %d %s", recPlaidPut.Code, recPlaidPut.Body.String())
+	}
+	recPlaidGet2 := doReq(http.MethodGet, "/api/plaid/config", "")
+	if !strings.Contains(recPlaidGet2.Body.String(), `"is_sandbox":true`) || !strings.Contains(recPlaidGet2.Body.String(), `"has_sandbox_secret":true`) {
+		t.Fatalf("expected Plaid sandbox config persisted & masked, got %s", recPlaidGet2.Body.String())
+	}
+
+	// Verify CSRF-exempt Plaid webhook endpoint accepts unknown item cleanly with 200 OK
+	whReq := httptest.NewRequest(http.MethodPost, "/webhooks/plaid", strings.NewReader(`{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"sandbox-item-none"}`))
+	whReq.Header.Set("Content-Type", "application/json")
+	whRec := httptest.NewRecorder()
+	handler.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusOK {
+		t.Fatalf("POST /webhooks/plaid expected 200, got %d %s", whRec.Code, whRec.Body.String())
+	}
+
+	// Verify admin-only Plaid item recovery backup/restore (idempotent, protects 10 lifetime slots)
+	restorePayload := `{"version":1,"items":[{"environment":"sandbox","item_id":"item-recovery-e2e-1","access_token":"access-sandbox-recovery-demo","institution_id":"ins_109508","institution_name":"First Platypus Bank","sync_cursor":"cur-1","accounts":[{"plaid_account_id":"plaid-acct-e2e-1","account_name":"Recovery Checking","account_type":"checking","visibility":"obfuscated","current_balance":1234.56}]}]}`
+	recRest1 := doReq(http.MethodPost, "/api/plaid/items/restore", restorePayload)
+	if recRest1.Code != http.StatusOK || !strings.Contains(recRest1.Body.String(), `"items_restored":1`) {
+		t.Fatalf("POST /api/plaid/items/restore #1 failed: %d %s", recRest1.Code, recRest1.Body.String())
+	}
+	// Second restore of same item_id must remain idempotent
+	recRest2 := doReq(http.MethodPost, "/api/plaid/items/restore", restorePayload)
+	if recRest2.Code != http.StatusOK || !strings.Contains(recRest2.Body.String(), `"items_restored":1`) {
+		t.Fatalf("POST /api/plaid/items/restore #2 failed: %d %s", recRest2.Code, recRest2.Body.String())
+	}
+	recExp := doReq(http.MethodGet, "/api/plaid/items/export", "")
+	if recExp.Code != http.StatusOK || !strings.Contains(recExp.Body.String(), `"item-recovery-e2e-1"`) || !strings.Contains(recExp.Body.String(), `"access-sandbox-recovery-demo"`) {
+		t.Fatalf("GET /api/plaid/items/export failed: %d %s", recExp.Code, recExp.Body.String())
+	}
+
+	// Verify migration 0027 Account Source Explorer endpoint (snapshots + transactions)
+	sfBal := 1450.25
+	plBal := 1450.25
+	if err := upsertAccountSourceSnapshot(context.Background(), pool, AccountSourceSnapshotInput{
+		AccountID:         chkID,
+		Source:            "simplefin",
+		ExternalAccountID: "sf-e2e-1",
+		InstitutionName:   "First Platypus Bank",
+		AccountName:       "Primary Checking",
+		BalanceCurrent:    &sfBal,
+		RawPayload:        map[string]any{"provider": "simplefin"},
+	}); err != nil {
+		t.Fatalf("upsert simplefin snapshot: %v", err)
+	}
+	if err := upsertAccountSourceSnapshot(context.Background(), pool, AccountSourceSnapshotInput{
+		AccountID:         chkID,
+		Source:            "plaid",
+		ExternalAccountID: "pl-e2e-1",
+		InstitutionName:   "First Platypus Bank",
+		AccountName:       "Primary Checking",
+		BalanceCurrent:    &plBal,
+		RawPayload:        map[string]any{"provider": "plaid"},
+	}); err != nil {
+		t.Fatalf("upsert plaid snapshot: %v", err)
+	}
+	if err := upsertAccountSourceTransaction(context.Background(), pool, AccountSourceTxInput{
+		AccountID:    chkID,
+		Source:       "plaid",
+		ExternalTxID: "pl-tx-e2e-1",
+		PostedDate:   "2026-05-10",
+		Amount:       -42.50,
+		MerchantName: "Corner Coffee",
+		Description:  "Coffee Purchase",
+		Category:     "Dining",
+		RawPayload:   map[string]any{"transaction_id": "pl-tx-e2e-1"},
+	}); err != nil {
+		t.Fatalf("upsert plaid explorer tx: %v", err)
+	}
+	recExplorer := doReq(http.MethodGet, "/api/accounts/"+itoa(chkID)+"/explorer?source=all", "")
+	if recExplorer.Code != http.StatusOK || !strings.Contains(recExplorer.Body.String(), `"simplefin"`) || !strings.Contains(recExplorer.Body.String(), `"pl-tx-e2e-1"`) {
+		t.Fatalf("GET /api/accounts/%d/explorer failed: %d %s", chkID, recExplorer.Code, recExplorer.Body.String())
+	}
+
+	// 15. Verify migration 0028 Taxes AI CPA Command Center (/api/taxes/*)
+	recTaxYears := doReq(http.MethodGet, "/api/taxes/years", "")
+	if recTaxYears.Code != http.StatusOK || !strings.Contains(recTaxYears.Body.String(), `"default_year":2026`) {
+		t.Fatalf("GET /api/taxes/years expected default_year 2026, got %d %s", recTaxYears.Code, recTaxYears.Body.String())
+	}
+	recTaxPatch := doReq(http.MethodPatch, "/api/taxes/2026", `{"filing_status":"married_filing_jointly","dependents_count":2,"target_federal_refund":850,"target_state_refund":400,"never_owe":true,"about_narrative":"Expected bonus and mid-year relocation."}`)
+	if recTaxPatch.Code != http.StatusOK || !strings.Contains(recTaxPatch.Body.String(), `"filing_status":"mfj"`) || !strings.Contains(recTaxPatch.Body.String(), "Expected bonus") {
+		t.Fatalf("PATCH /api/taxes/2026 failed: %d %s", recTaxPatch.Code, recTaxPatch.Body.String())
+	}
+	recTaxState := doReq(http.MethodPost, "/api/taxes/2026/states", `{"state_code":"CO","residency_type":"part_year","start_date":"2026-01-01","end_date":"2026-06-30","is_estimated_dates":true}`)
+	if recTaxState.Code != http.StatusOK || !strings.Contains(recTaxState.Body.String(), `"CO"`) {
+		t.Fatalf("POST /api/taxes/2026/states failed: %d %s", recTaxState.Code, recTaxState.Body.String())
+	}
+	recTaxScan := doReq(http.MethodPost, "/api/taxes/2026/documents/scan-accounts", `{}`)
+	if recTaxScan.Code != http.StatusOK {
+		t.Fatalf("POST /api/taxes/2026/documents/scan-accounts failed: %d %s", recTaxScan.Code, recTaxScan.Body.String())
+	}
+	recTaxTXF := doReq(http.MethodGet, "/api/taxes/2026/export/txf", "")
+	if recTaxTXF.Code != http.StatusOK || !strings.Contains(recTaxTXF.Body.String(), "V042") {
+		t.Fatalf("GET /api/taxes/2026/export/txf failed: %d %s", recTaxTXF.Code, recTaxTXF.Body.String())
+	}
+
+	// 16. Verify migration 0029 Multi-Flow Event Automation Engine (/api/flows/*)
+	recFlows := doReq(http.MethodGet, "/api/flows", "")
+	if recFlows.Code != http.StatusOK || !strings.Contains(recFlows.Body.String(), `"surplus_cashflow"`) {
+		t.Fatalf("GET /api/flows expected locked surplus_cashflow tab, got %d %s", recFlows.Code, recFlows.Body.String())
+	}
+	recCreateFlow := doReq(http.MethodPost, "/api/flows", `{"template":"uncategorized_cc_alert"}`)
+	if recCreateFlow.Code != http.StatusCreated {
+		t.Fatalf("POST /api/flows failed: %d %s", recCreateFlow.Code, recCreateFlow.Body.String())
+	}
+	var createFlowResp struct {
+		Flow struct {
+			ID string `json:"id"`
+		} `json:"flow"`
+	}
+	if err := json.Unmarshal(recCreateFlow.Body.Bytes(), &createFlowResp); err != nil || createFlowResp.Flow.ID == "" {
+		t.Fatalf("parse created flow ID failed: %v %s", err, recCreateFlow.Body.String())
+	}
+	recTestFlow := doReq(http.MethodPost, "/api/flows/"+createFlowResp.Flow.ID+"/test", `{"days":30}`)
+	if recTestFlow.Code != http.StatusOK || !strings.Contains(recTestFlow.Body.String(), `"dry_run":true`) {
+		t.Fatalf("POST /api/flows/{id}/test failed: %d %s", recTestFlow.Code, recTestFlow.Body.String())
+	}
+	recFlowRuns := doReq(http.MethodGet, "/api/flows/"+createFlowResp.Flow.ID+"/runs", "")
+	if recFlowRuns.Code != http.StatusOK || !strings.Contains(recFlowRuns.Body.String(), `"dry_run"`) {
+		t.Fatalf("GET /api/flows/{id}/runs failed: %d %s", recFlowRuns.Code, recFlowRuns.Body.String())
 	}
 }
 

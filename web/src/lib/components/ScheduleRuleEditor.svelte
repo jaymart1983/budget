@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { fmtMoney } from '$lib/api';
+	import MoneyInput from '$lib/components/MoneyInput.svelte';
 
 	const WEEKDAYS = [
 		{ idx: 0, short: 'Sun', plural: 'Sundays' },
@@ -9,6 +10,21 @@
 		{ idx: 4, short: 'Thu', plural: 'Thursdays' },
 		{ idx: 5, short: 'Fri', plural: 'Fridays' },
 		{ idx: 6, short: 'Sat', plural: 'Saturdays' }
+	];
+
+	const MONTHS = [
+		{ num: '1', label: 'January' },
+		{ num: '2', label: 'February' },
+		{ num: '3', label: 'March' },
+		{ num: '4', label: 'April' },
+		{ num: '5', label: 'May' },
+		{ num: '6', label: 'June' },
+		{ num: '7', label: 'July' },
+		{ num: '8', label: 'August' },
+		{ num: '9', label: 'September' },
+		{ num: '10', label: 'October' },
+		{ num: '11', label: 'November' },
+		{ num: '12', label: 'December' }
 	];
 
 	export type AmountType = 'fixed' | 'variable';
@@ -23,6 +39,7 @@
 		expectedAmount: number;
 		perOccurrenceAmount: number;
 		dueDay: string;
+		dueMonth?: string;
 		scheduleMode: ScheduleMode;
 		scheduleWeekdays: number[];
 		scheduleNth: number;
@@ -41,6 +58,7 @@
 		expectedAmount = $bindable(),
 		perOccurrenceAmount = $bindable(),
 		dueDay = $bindable(),
+		dueMonth = $bindable(''),
 		scheduleMode = $bindable(),
 		scheduleWeekdays = $bindable(),
 		scheduleNth = $bindable(),
@@ -52,6 +70,34 @@
 	}: Props = $props();
 
 	let isSubMonthly = $derived(cadence === 'weekly' || cadence === 'biweekly');
+	let isPeriodicAnnual = $derived(
+		cadence === 'annual' || cadence === 'semi_annual' || cadence === 'quarterly'
+	);
+
+	// Standard 4-week base occurrence count: Weekly = 4 * selected weekdays, Biweekly = 2
+	let standardOccCount = $derived.by(() => {
+		if (cadence === 'weekly') {
+			return 4 * Math.max(1, scheduleWeekdays.length);
+		}
+		if (cadence === 'biweekly') {
+			return 2;
+		}
+		return 1;
+	});
+
+	let computedPerOcc = $derived.by(() => {
+		if (!isSubMonthly || expectedAmount <= 0) return 0;
+		return Math.round((expectedAmount / standardOccCount) * 100) / 100;
+	});
+
+	// Keep perOccurrenceAmount synced to total_monthly / standardOccCount for sub-monthly cadences
+	$effect(() => {
+		if (isSubMonthly) {
+			perOccurrenceAmount = computedPerOcc;
+		} else {
+			perOccurrenceAmount = 0;
+		}
+	});
 
 	function toggleWeekday(dayIdx: number) {
 		if (scheduleWeekdays.includes(dayIdx)) {
@@ -68,52 +114,22 @@
 			if (scheduleWeekdays.length === 0) {
 				scheduleWeekdays = [5]; // default Friday
 			}
-			if (perOccurrenceAmount <= 0 && expectedAmount > 0) {
-				perOccurrenceAmount = expectedAmount;
+		} else {
+			if (scheduleMode === 'weekdays') {
+				scheduleMode = 'day_of_month';
 			}
-		} else if (scheduleMode === 'weekdays') {
-			scheduleMode = 'day_of_month';
+			if ((next === 'annual' || next === 'semi_annual' || next === 'quarterly') && !dueMonth) {
+				const mPart = Number((monthIso || '').split('-')[1]);
+				dueMonth = String(Number.isFinite(mPart) && mPart >= 1 && mPart <= 12 ? mPart : 1);
+			}
 		}
 	}
 
-	function countWeekdaysInIsoMonth(iso: string, days: number[]): number {
-		const [yStr, mStr] = (iso || '2027-01').split('-');
-		const y = Number(yStr) || new Date().getFullYear();
-		const m = (Number(mStr) || new Date().getMonth() + 1) - 1;
-		const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-		const set = new Set(days);
-		let c = 0;
-		for (let d = 1; d <= dim; d++) {
-			if (set.has(new Date(Date.UTC(y, m, d)).getUTCDay())) c++;
-		}
-		return c;
-	}
-
-	let livePreviewBadge = $derived.by(() => {
-		if (cadence === 'weekly') {
-			const days = scheduleWeekdays.length > 0 ? scheduleWeekdays : [5];
-			const count = countWeekdaysInIsoMonth(monthIso, days);
-			const base = perOccurrenceAmount > 0 ? perOccurrenceAmount : expectedAmount;
-			const total = Math.round(base * count * 100) / 100;
-			const label = days.length === 1 ? WEEKDAYS[days[0]].plural : `${days.map((d) => WEEKDAYS[d].short).join('/')}`;
-			return `${count} ${label} × ${fmtMoney(base, true)} = ${fmtMoney(total, true)} in ${monthIso}`;
-		}
-		if (cadence === 'biweekly') {
-			const days = scheduleWeekdays.length > 0 ? scheduleWeekdays : [5];
-			const occ = Math.ceil(countWeekdaysInIsoMonth(monthIso, days) / 2);
-			const base = perOccurrenceAmount > 0 ? perOccurrenceAmount : expectedAmount;
-			const total = Math.round(base * occ * 100) / 100;
-			return `${occ} biweekly × ${fmtMoney(base, true)} = ${fmtMoney(total, true)} in ${monthIso}`;
-		}
-		if (cadence === 'monthly' && scaleFiveWeekends) {
-			const wknds = countWeekdaysInIsoMonth(monthIso, [6]);
-			if (wknds >= 5) {
-				const scaled = Math.round(expectedAmount * 1.25 * 100) / 100;
-				return `5-weekend month (${monthIso}): ${fmtMoney(expectedAmount, true)} × 5/4 = ${fmtMoney(scaled, true)}`;
-			}
-			return `4-weekend month (${monthIso}): base ${fmtMoney(expectedAmount, true)}`;
-		}
-		return '';
+	let amountLabel = $derived.by(() => {
+		if (cadence === 'annual') return 'Full Annual Amount ($)';
+		if (cadence === 'semi_annual') return 'Semi-Annual Payment ($)';
+		if (cadence === 'quarterly') return 'Quarterly Payment ($)';
+		return 'Total Monthly Budget ($)';
 	});
 </script>
 
@@ -161,12 +177,29 @@
 		</div>
 	</div>
 
-	<!-- Single-Line Context-Aware Schedule Picker -->
+	<!-- Always-Visible Total Monthly Budget / Full Annual Amount Input -->
+	<div class="field">
+		<label for="{idPrefix}-amount">{amountLabel}</label>
+		<MoneyInput id="{idPrefix}-amount" bind:value={expectedAmount} />
+		{#if isSubMonthly && expectedAmount > 0}
+			<div class="dim num" style="font-size: 11.5px; margin-top: 3px;">
+				Based on a standard {cadence === 'weekly' ? '4-week' : '2-occurrence'} month ·
+				<strong>{fmtMoney(computedPerOcc)}</strong> / occurrence
+				(auto-adds 1 extra occurrence in {cadence === 'weekly' ? '5-week' : '3-occurrence'} months)
+			</div>
+		{:else if isPeriodicAnnual}
+			<div class="dim" style="font-size: 11.5px; margin-top: 3px;">
+				Included in full in its due month only ($0 in non-due months — no monthly sinking fund).
+			</div>
+		{/if}
+	</div>
+
+	<!-- Context-Aware Schedule Picker -->
 	{#if isSubMonthly}
 		<div class="sched-box stack" style="gap: 6px;">
 			<div class="row-between" style="gap: 6px;">
 				<span class="muted" style="font-size: 12px; font-weight: 600;">
-					Scheduled Weekday(s) — auto-groups all matching entries each month
+					Scheduled Weekday(s) — auto-groups matching entries each month
 				</span>
 			</div>
 			<div class="weekday-strip" role="group" aria-label="Scheduled Weekdays">
@@ -182,11 +215,31 @@
 					</button>
 				{/each}
 			</div>
-			{#if livePreviewBadge}
-				<div class="badge badge-sky num" style="align-self: flex-start;">
-					{livePreviewBadge}
+		</div>
+	{:else if isPeriodicAnnual}
+		<div class="sched-box">
+			<div class="form-row">
+				<div class="field">
+					<label for="{idPrefix}-due-month">Due Month</label>
+					<select id="{idPrefix}-due-month" bind:value={dueMonth}>
+						<option value="">Select month…</option>
+						{#each MONTHS as m (m.num)}
+							<option value={m.num}>{m.label}</option>
+						{/each}
+					</select>
 				</div>
-			{/if}
+				<div class="field">
+					<label for="{idPrefix}-annual-due-day">Due Day (1–31)</label>
+					<input
+						id="{idPrefix}-annual-due-day"
+						type="number"
+						min="1"
+						max="31"
+						placeholder="Optional"
+						bind:value={dueDay}
+					/>
+				</div>
+			</div>
 		</div>
 	{:else if cadence === 'monthly'}
 		<div class="sched-box stack" style="gap: 8px;">
@@ -217,7 +270,6 @@
 			</div>
 
 			{#if scheduleMode === 'nth_weekday'}
-				<!-- Single-Line Nth-Weekday Picker: Nth Dropdown + Weekday Checkboxes on ONE line -->
 				<div class="nth-single-line">
 					<select
 						id="{idPrefix}-nth"
@@ -266,11 +318,6 @@
 					<input type="checkbox" bind:checked={scaleFiveWeekends} />
 					<span>Scale for 5-weekend months (5/4× base budget)</span>
 				</label>
-				{#if livePreviewBadge}
-					<div class="badge badge-amber num" style="align-self: flex-start;">
-						{livePreviewBadge}
-					</div>
-				{/if}
 			{/if}
 		</div>
 	{/if}
@@ -285,7 +332,7 @@
 			<input
 				id="{idPrefix}-pattern"
 				type="text"
-				placeholder="e.g. Venmo, Utility Co, Sample Market"
+				placeholder="e.g. Utility Co, Sample Market"
 				bind:value={matchPattern}
 			/>
 		</div>
@@ -348,58 +395,63 @@
 		width: auto;
 	}
 	.seg-btn {
-		border: none;
-		border-radius: 6px;
+		border: 0;
 		background: transparent;
 		color: var(--text-muted);
 		font-size: 12.5px;
 		font-weight: 600;
 		padding: 6px 10px;
+		border-radius: 7px;
 		cursor: pointer;
+		transition: background 120ms ease, color 120ms ease;
 	}
 	.seg-btn.active {
-		background: var(--emerald-bg);
-		color: var(--emerald-bright);
+		background: var(--accent);
+		color: var(--accent-ink);
 	}
 	.sched-box {
 		padding: 10px 12px;
 		border-radius: 10px;
-		background: var(--surface-2);
 		border: 1px solid var(--border);
+		background: var(--bg-soft);
+	}
+	.weekday-strip {
+		display: flex;
+		flex-wrap: nowrap;
+		gap: 4px;
+		overflow-x: auto;
+	}
+	.wd-chip {
+		flex: 1 0 auto;
+		min-width: 38px;
+		padding: 6px 6px;
+		border-radius: 7px;
+		border: 1px solid var(--border-strong);
+		background: var(--surface);
+		color: var(--text-muted);
+		font-size: 12px;
+		font-weight: 600;
+		cursor: pointer;
+		text-align: center;
+	}
+	.wd-chip.checked {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: var(--accent-ink);
 	}
 	.nth-single-line {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		flex-wrap: nowrap;
-		overflow-x: auto;
 	}
 	.nth-select {
 		width: 82px;
 		flex-shrink: 0;
-		padding: 5px 6px;
-		font-size: 12.5px;
 	}
-	.weekday-strip {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		flex-wrap: wrap;
-	}
-	.wd-chip {
-		border: 1px solid var(--border-strong);
-		border-radius: 7px;
-		background: var(--surface);
-		color: var(--text-muted);
-		font-size: 11.5px;
-		font-weight: 600;
-		padding: 5px 7px;
-		cursor: pointer;
-		line-height: 1;
-	}
-	.wd-chip.checked {
-		background: var(--sky-bg);
-		border-color: var(--sky-border);
-		color: var(--sky);
+	@media (max-width: 560px) {
+		.nth-single-line {
+			flex-wrap: wrap;
+		}
 	}
 </style>

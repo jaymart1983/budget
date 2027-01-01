@@ -10,6 +10,8 @@
 		type Account
 	} from '$lib/api';
 	import AccountAiModal from '$lib/components/AccountAiModal.svelte';
+	import AccountExplorerModal from '$lib/components/AccountExplorerModal.svelte';
+	import PlaidConnectPanel from '$lib/components/PlaidConnectPanel.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	interface PhysicalAssetOption {
@@ -68,6 +70,14 @@
 
 	// AI Modal
 	let aiModalOpen = $state(false);
+	// Account Detail & Data Explorer Modal
+	let explorerAccount = $state<Account | null>(null);
+	let explorerInitialTab = $state<'overview' | 'explorer'>('overview');
+
+	function openAccountModal(acc: Account, tab: 'overview' | 'explorer' = 'overview') {
+		explorerAccount = acc;
+		explorerInitialTab = tab;
+	}
 	let aiTargetAccount = $state<Account | null>(null);
 
 	// Balance Update Modal
@@ -422,6 +432,28 @@
 		}
 	}
 
+	async function updateAccountVisibility(acc: Account, vis: string) {
+		busyId = acc.id;
+		try {
+			await apiFetch(`/api/accounts/${acc.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ visibility: vis })
+			});
+			const label =
+				vis === 'obfuscated' ? 'Obfuscated' : vis === 'balance_only' ? 'Balance' : 'Full';
+			appState.notify(`Set "${acc.name}" visibility to ${label}`);
+			appState.bumpDataVersion();
+			await loadAccounts();
+		} catch (err) {
+			appState.notify(
+				err instanceof ApiError ? err.detail : 'Failed to update account visibility',
+				'err'
+			);
+		} finally {
+			busyId = null;
+		}
+	}
+
 	function openAiForAccount(acc: Account | null) {
 		aiTargetAccount = acc;
 		aiModalOpen = true;
@@ -521,6 +553,9 @@
 		</div>
 	</section>
 
+	<!-- Plaid Direct Bank Sync (Sandbox-First, Production-Ready) -->
+	<PlaidConnectPanel existingAccounts={accounts} onChanged={loadAccounts} />
+
 	{#if loading && financialAccounts.length === 0}
 		<div class="card"><p class="muted" style="margin: 0;">Loading financial accounts…</p></div>
 	{:else}
@@ -549,13 +584,53 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-sky">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'} · {acc.account_type}
@@ -570,8 +645,16 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num pos" style="font-size: 18px;">{fmtMoney(acc.current_balance)}</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -624,13 +707,53 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-violet">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'}
@@ -646,10 +769,18 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num neg" style="font-size: 18px;">
 										{fmtMoney(Math.abs(acc.current_balance))}
 									</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail Credit {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -706,13 +837,54 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-amber">{acc.code}</span>
-										<strong style="font-size: 16px;">{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											style="font-size: 16px;"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
+										{/if}
 										{#if acc.debt_profile?.loan_type && acc.debt_profile.loan_type !== 'other'}
 											<span class="badge">{acc.debt_profile.loan_type}</span>
 										{/if}
@@ -926,13 +1098,53 @@
 								<div class="stack" style="gap: 4px;">
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<span class="badge badge-green">{acc.code}</span>
-										<strong>{acc.name}</strong>
+										<button
+											type="button"
+											class="acct-name-btn"
+											title="Open Account Details &amp; Data Explorer"
+											onclick={() => openAccountModal(acc, 'overview')}
+										>
+											{acc.name}
+										</button>
 										{#if acc.last_four}
 											<span class="dim mono" style="font-size: 12px;">••••{acc.last_four}</span>
 										{/if}
-										<span class={acc.is_synced ? 'badge badge-green' : 'badge'}>
-											{acc.is_synced ? 'SimpleFIN Synced' : 'Manual'}
-										</span>
+										{#if acc.is_simplefin || (acc.is_synced && !acc.is_plaid)}
+											<span class="badge badge-green">SimpleFIN</span>
+										{/if}
+										{#if acc.is_plaid}
+											<span class="badge badge-sky">Plaid</span>
+										{/if}
+										{#if !acc.is_simplefin && !acc.is_plaid && !acc.is_synced}
+											<span class="badge">Manual</span>
+										{/if}
+										{#if acc.has_explorer || acc.is_simplefin || acc.is_plaid || acc.is_synced}
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs explorer-btn"
+												onclick={() => openAccountModal(acc, 'explorer')}
+											>
+												Explorer
+											</button>
+										{/if}
+										{#if acc.is_owner !== false}
+											<select
+												class="input vis-select"
+												aria-label={`Visibility for ${acc.name}`}
+												disabled={busyId === acc.id}
+												value={acc.visibility || 'full'}
+												onchange={(e) =>
+													updateAccountVisibility(acc, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="full">Full</option>
+												<option value="obfuscated">Obfuscated</option>
+												<option value="balance_only">Balance</option>
+											</select>
+										{:else if acc.transactions_hidden}
+											<span class="badge badge-amber">Balance</span>
+										{:else if acc.visibility === 'obfuscated'}
+											<span class="badge badge-violet">Obfuscated</span>
+										{/if}
 									</div>
 									<div class="dim" style="font-size: 12px;">
 										{acc.institution_name || 'Manual'} · {acc.account_type}
@@ -947,8 +1159,16 @@
 									{/if}
 								</div>
 
-								<div class="stack" style="align-items: flex-end; gap: 6px;">
+								<div class="stack" style="align-items: flex-end; gap: 4px;">
 									<strong class="num pos" style="font-size: 18px;">{fmtMoney(acc.current_balance)}</strong>
+									{#if acc.balance_clarity}
+										<div class="dim num" style="font-size: 11.5px; text-align: right;">
+											{acc.balance_clarity.balance_subtitle}
+											{#if acc.balance_clarity.available_balance != null}
+												· Avail {fmtMoney(acc.balance_clarity.available_balance)}
+											{/if}
+										</div>
+									{/if}
 									<div class="row" style="gap: 6px; flex-wrap: wrap;">
 										<button type="button" class="btn btn-xs" onclick={() => openBalanceModal(acc)}>
 											Update Balance
@@ -1233,6 +1453,18 @@
 	onApplied={loadAccounts}
 />
 
+<!-- Unified SimpleFIN + Plaid Account Detail & Data Explorer Modal -->
+<AccountExplorerModal
+	account={explorerAccount}
+	initialTab={explorerInitialTab}
+	onClose={() => (explorerAccount = null)}
+	onUpdateBalance={openBalanceModal}
+	onEdit={openEditModal}
+	onUpdateAi={openAiForAccount}
+	onVisibilityChange={updateAccountVisibility}
+	onSynced={loadAccounts}
+/>
+
 <style>
 	.sync-bar {
 		padding: 12px 16px;
@@ -1242,6 +1474,23 @@
 		border-radius: 12px;
 		border: 1px solid var(--border);
 		background: var(--surface-raised, transparent);
+	}
+	.acct-name-btn {
+		background: transparent;
+		border: 0;
+		padding: 0;
+		color: inherit;
+		font: inherit;
+		font-weight: 700;
+		cursor: pointer;
+		text-align: left;
+	}
+	.acct-name-btn:hover {
+		text-decoration: underline;
+	}
+	.explorer-btn {
+		padding: 2px 7px;
+		font-size: 11.5px;
 	}
 	.mod-pill {
 		font-size: 11px;
@@ -1341,5 +1590,12 @@
 		border-radius: 10px;
 		border: 1px solid var(--border);
 		background: var(--surface-raised, transparent);
+	}
+	.vis-select {
+		font-size: 11.5px;
+		padding: 2px 6px;
+		height: auto;
+		width: auto;
+		max-width: 132px;
 	}
 </style>

@@ -272,6 +272,9 @@ func alDecodeRawMap(r *http.Request) (map[string]json.RawMessage, error) {
 
 func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	scope := d.resolveUserHouseholdScope(ctx)
+	uid := scope.UserID
+	hhID := scope.HouseholdID
 	includePhysical := queryBool(r, "include_physical")
 
 	physFilter := ""
@@ -281,15 +284,17 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		  AND NOT EXISTS (SELECT 1 FROM fin.asset_profiles ap WHERE ap.account_id = a.id)`
 	}
 
+	visPred := accountVisibleSQL("a", "$1", "$2")
+
 	accounts, err := queryRowsMaps(ctx, d.db, `
 		SELECT a.*,
 		       COALESCE(i.name, 'Manual') AS institution_name,
 		       COALESCE(i.provider, 'manual') AS institution_provider
 		FROM fin.accounts a
 		LEFT JOIN fin.institutions i ON i.id = a.institution_id
-		WHERE a.is_active = TRUE`+physFilter+`
+		WHERE a.is_active = TRUE AND `+visPred+physFilter+`
 		ORDER BY a.is_asset DESC, a.account_type, a.name
-	`)
+	`, uid, hhID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -299,9 +304,9 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		SELECT h.*, a.name AS account_name, a.code AS account_code
 		FROM fin.holdings h
 		JOIN fin.accounts a ON a.id = h.account_id
-		WHERE a.is_active = TRUE`+physFilter+`
+		WHERE a.is_active = TRUE AND `+visPred+physFilter+`
 		ORDER BY h.market_value DESC
-	`)
+	`, uid, hhID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -313,9 +318,9 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(i.provider, 'manual') AS institution_provider
 		FROM fin.accounts a
 		LEFT JOIN fin.institutions i ON i.id = a.institution_id
-		WHERE a.is_active = FALSE`+physFilter+`
+		WHERE a.is_active = FALSE AND `+visPred+physFilter+`
 		ORDER BY COALESCE(i.name, 'Manual'), a.name
-	`)
+	`, uid, hhID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -329,11 +334,11 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 			COALESCE(SUM(CASE WHEN a.is_asset THEN s.balance ELSE -ABS(s.balance) END), 0) AS net_worth
 		FROM fin.account_balance_snapshots s
 		JOIN fin.accounts a ON a.id = s.account_id
-		WHERE a.is_active = TRUE AND a.include_in_net_worth = TRUE
+		WHERE a.is_active = TRUE AND a.include_in_net_worth = TRUE AND `+visPred+`
 		GROUP BY s.snapshot_date
 		ORDER BY s.snapshot_date ASC
 		LIMIT 180
-	`)
+	`, uid, hhID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -344,6 +349,37 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		aid := toInt64(h["account_id"])
 		byAcctHoldings[aid] = append(byAcctHoldings[aid], h)
 	}
+	attachAccountMeta := func(a map[string]any) {
+		vis := strings.TrimSpace(toString(a["visibility"]))
+		if vis == "" {
+			vis = "full"
+		}
+		ownerID := strings.TrimSpace(toString(a["owner_user_id"]))
+		a["visibility"] = vis
+		a["is_owner"] = ownerID == "" || ownerID == uid
+		a["transactions_hidden"] = !CanUserViewAccountTransactions(vis, ownerID, uid)
+		isSF, isPlaid, connectedSources := ComputeAccountConnectedSources(a)
+		a["is_simplefin"] = isSF
+		a["is_plaid"] = isPlaid
+		a["connected_sources"] = connectedSources
+		a["has_explorer"] = len(connectedSources) > 0
+
+		posted := round2(toFloat(a["current_balance"]))
+		if a["balance_current"] != nil {
+			posted = round2(toFloat(a["balance_current"]))
+		}
+		var availPtr *float64
+		if a["balance_available"] != nil {
+			v := round2(toFloat(a["balance_available"]))
+			availPtr = &v
+		} else if a["available_balance"] != nil {
+			v := round2(toFloat(a["available_balance"]))
+			availPtr = &v
+		}
+		pendingTotal := round2(toFloat(a["pending_total"]))
+		includesPending := toBool(a["balance_includes_pending"])
+		a["balance_clarity"] = ComputePendingDisplaySummary(posted, availPtr, pendingTotal, includesPending)
+	}
 	for _, a := range accounts {
 		aid := toInt64(a["id"])
 		if list, ok := byAcctHoldings[aid]; ok {
@@ -352,11 +388,13 @@ func (d *Domain) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 			a["holdings"] = []map[string]any{}
 		}
 		a["is_hidden"] = !toBool(a["is_active"])
+		attachAccountMeta(a)
 	}
 	for _, a := range hiddenAccounts {
 		a["is_hidden"] = !toBool(a["is_active"])
 		a["balance_abs"] = round2(math.Abs(toFloat(a["current_balance"])))
-		a["is_synced"] = strings.TrimSpace(toString(a["external_id"])) != "" || toString(a["institution_provider"]) == "simplefin"
+		a["is_synced"] = strings.TrimSpace(toString(a["external_id"])) != "" || toString(a["institution_provider"]) == "simplefin" || a["plaid_item_id"] != nil
+		attachAccountMeta(a)
 	}
 
 	summary, physAssets, err := d.enrichFinancialAccounts(ctx, accounts)
@@ -492,15 +530,31 @@ func (d *Domain) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	visibility := "full"
+	if v, ok, err := alParseFlexString(raw["visibility"]); err == nil && ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !validAccountVisibilities[v] {
+			writeErr(w, http.StatusBadRequest, "visibility must be 'full', 'obfuscated', or 'balance_only'")
+			return
+		}
+		visibility = v
+	}
+	scope := d.resolveUserHouseholdScope(r.Context())
+	var hhArg any
+	if scope.HouseholdID > 0 {
+		hhArg = scope.HouseholdID
+	}
+
 	acct, err := alTxQueryRowMap(ctx, tx, `
 		INSERT INTO fin.accounts (
 			institution_id, code, name, account_type, last_four, current_balance,
 			available_balance, credit_limit, interest_rate,
-			is_asset, include_in_net_worth, is_active, notes
+			is_asset, include_in_net_worth, is_active, notes,
+			owner_user_id, household_id, visibility
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULLIF($14, '')::uuid, $15, $16)
 		RETURNING *
-	`, instID, code, name, acctType, lastFour, round2(curBal), availBal, creditLimit, interestRate, isAsset, includeNW, isActive, notes)
+	`, instID, code, name, acctType, lastFour, round2(curBal), availBal, creditLimit, interestRate, isAsset, includeNW, isActive, notes, scope.UserID, hhArg, visibility)
 	if err != nil {
 		if alIsUniqueViolation(err) {
 			writeErr(w, http.StatusConflict, fmt.Sprintf("Account short code '%s' is already in use.", code))
@@ -629,6 +683,18 @@ func (d *Domain) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		addSet("last_four", sanitizeLastFour(v))
 	}
 
+	var requestedVisibility string
+	var hasVisibilityUpdate bool
+	if v, ok, err := alParseFlexString(raw["visibility"]); err == nil && ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !validAccountVisibilities[v] {
+			writeErr(w, http.StatusBadRequest, "visibility must be 'full', 'obfuscated', or 'balance_only'")
+			return
+		}
+		requestedVisibility = v
+		hasVisibilityUpdate = true
+	}
+
 	var updatedInstName string
 	var hasInstUpdate bool
 	if v, ok, err := alParseFlexString(raw["institution_name"]); err == nil && ok && strings.TrimSpace(v) != "" {
@@ -644,12 +710,41 @@ func (d *Domain) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if len(sets) == 0 && !hasInstUpdate && !hasLinkedAssetKey {
+	if len(sets) == 0 && !hasInstUpdate && !hasLinkedAssetKey && !hasVisibilityUpdate {
 		writeErr(w, http.StatusBadRequest, "No fields to update")
 		return
 	}
 
 	ctx := r.Context()
+	scope := d.resolveUserHouseholdScope(ctx)
+	uid := scope.UserID
+	existingAcct, err := queryRowMap(ctx, d.db, `SELECT owner_user_id, household_id, visibility FROM fin.accounts WHERE id = $1`, accountID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "Account not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	existingOwner := strings.TrimSpace(toString(existingAcct["owner_user_id"]))
+	existingHHID := toInt64(existingAcct["household_id"])
+	if !CanUserViewAccount(existingHHID, existingOwner, scope) {
+		writeErr(w, http.StatusNotFound, "Account not found")
+		return
+	}
+	if hasVisibilityUpdate {
+		if existingOwner != "" && existingOwner != uid {
+			writeErr(w, http.StatusForbidden, "Only the account owner can change account visibility")
+			return
+		}
+		addSet("visibility", requestedVisibility)
+		if existingOwner == "" && uid != "" {
+			args = append(args, uid)
+			sets = append(sets, fmt.Sprintf("owner_user_id = $%d::uuid", len(args)))
+		}
+	}
+
 	tx, err := d.db.Begin(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1100,11 +1195,17 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	where := []string{"1=1"}
-	args := make([]any, 0, 12)
+	args := make([]any, 0, 14)
 	addArg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+
+	// Enforce strict household isolation + 3-tier visibility ('full' | 'obfuscated' | 'balance_only')
+	scope := d.resolveUserHouseholdScope(ctx)
+	uidParam := addArg(scope.UserID)
+	hhParam := addArg(scope.HouseholdID)
+	where = append(where, transactionsVisibleSQL("a", uidParam, hhParam))
 
 	if accountID == nil && !includeHidden {
 		where = append(where, "a.is_active = TRUE")
@@ -1119,10 +1220,12 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		p6 := addArg(like)
 		p7 := addArg(like)
 		p8 := addArg(like)
+		// Guard merchant/description/notes search so non-owners cannot oracle-probe obfuscated accounts
+		notObfuscated := fmt.Sprintf("(COALESCE(a.visibility, 'full') <> 'obfuscated' OR a.owner_user_id IS NULL OR a.owner_user_id::text = %s OR %s = '')", uidParam, uidParam)
 		clauses := []string{
-			fmt.Sprintf("t.merchant_name ILIKE %s", p1),
-			fmt.Sprintf("t.description ILIKE %s", p2),
-			fmt.Sprintf("t.notes ILIKE %s", p3),
+			fmt.Sprintf("(%s AND t.merchant_name ILIKE %s)", notObfuscated, p1),
+			fmt.Sprintf("(%s AND t.description ILIKE %s)", notObfuscated, p2),
+			fmt.Sprintf("(%s AND t.notes ILIKE %s)", notObfuscated, p3),
 			fmt.Sprintf("COALESCE(c.name, '') ILIKE %s", p4),
 			fmt.Sprintf("a.name ILIKE %s", p5),
 			fmt.Sprintf("a.code ILIKE %s", p6),
@@ -1202,6 +1305,8 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		SELECT
 			t.*,
 			a.code AS account_code, a.name AS account_name, a.account_type,
+			COALESCE(a.visibility, 'full') AS account_visibility,
+			a.owner_user_id AS account_owner_user_id,
 			(a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
 			(t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement_effective,
 			COALESCE(c.kind, 'expense') AS category_kind,
@@ -1230,9 +1335,13 @@ func (d *Domain) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	d.enrichTransactionsWithRunningBalances(ctx, txs)
 	for _, tx := range txs {
 		tx["is_reimbursement"] = toBool(tx["is_reimbursement_effective"])
 		tx["is_cashflow_account"] = toBool(tx["is_cashflow_account"])
+		RedactTransactionMap(tx, toString(tx["account_visibility"]), toString(tx["account_owner_user_id"]), scope.UserID)
+		delete(tx, "account_visibility")
+		delete(tx, "account_owner_user_id")
 	}
 
 	reimbSQL := fmt.Sprintf(`
@@ -1767,6 +1876,8 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 		SELECT
 			t.*,
 			a.code AS account_code, a.name AS account_name, a.account_type,
+			COALESCE(a.visibility, 'full') AS account_visibility,
+			a.owner_user_id AS account_owner_user_id,
 			(a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
 			(t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement_effective,
 			COALESCE(c.kind, 'expense') AS category_kind,
@@ -2485,12 +2596,15 @@ func (d *Domain) handleListReceipts(w http.ResponseWriter, r *http.Request) {
 		limit = 200
 	}
 
-	where := "1=1"
-	args := make([]any, 0, 4)
+	scope := d.resolveUserHouseholdScope(r.Context())
+	args := make([]any, 0, 6)
+	args = append(args, scope.UserID, scope.HouseholdID)
+	visClause := "(r.matched_transaction_id IS NULL OR EXISTS (SELECT 1 FROM fin.transactions t2 JOIN fin.accounts a2 ON a2.id = t2.account_id WHERE t2.id = r.matched_transaction_id AND " + transactionsVisibleSQL("a2", "$1", "$2") + "))"
+	where := visClause
 	if qText != "" {
 		like := "%" + qText + "%"
 		args = append(args, like, like, like)
-		where = "(r.merchant_name ILIKE $1 OR EXISTS (SELECT 1 FROM fin.receipt_items ri WHERE ri.receipt_id = r.id AND (ri.raw_name ILIKE $2 OR ri.normalized_name ILIKE $3)))"
+		where = visClause + " AND (r.merchant_name ILIKE $3 OR EXISTS (SELECT 1 FROM fin.receipt_items ri WHERE ri.receipt_id = r.id AND (ri.raw_name ILIKE $4 OR ri.normalized_name ILIKE $5)))"
 	}
 	args = append(args, limit)
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
@@ -2515,9 +2629,12 @@ func (d *Domain) handleListReceipts(w http.ResponseWriter, r *http.Request) {
 			) AS items,
 			t.merchant_name AS matched_tx_merchant,
 			t.posted_date AS matched_tx_date,
-			t.amount AS matched_tx_amount
+			t.amount AS matched_tx_amount,
+			COALESCE(a.visibility, 'full') AS account_visibility,
+			a.owner_user_id AS account_owner_user_id
 		FROM fin.receipts r
 		LEFT JOIN fin.transactions t ON t.id = r.matched_transaction_id
+		LEFT JOIN fin.accounts a ON a.id = t.account_id
 		WHERE %s
 		ORDER BY r.receipt_date DESC, r.id DESC
 		LIMIT %s
@@ -2527,6 +2644,17 @@ func (d *Domain) handleListReceipts(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for _, rec := range receipts {
+		if ShouldObfuscateTransaction(toString(rec["account_visibility"]), toString(rec["account_owner_user_id"]), scope.UserID) {
+			rec["obfuscated"] = true
+			rec["merchant_name"] = ObfuscatedPlaceholder
+			rec["matched_tx_merchant"] = ObfuscatedPlaceholder
+			rec["raw_text"] = ""
+			rec["items"] = []any{}
+		}
+		delete(rec, "account_visibility")
+		delete(rec, "account_owner_user_id")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": receipts, "receipts": receipts})
 }
@@ -2545,12 +2673,15 @@ func (d *Domain) handleSearchReceiptItems(w http.ResponseWriter, r *http.Request
 		limit = 300
 	}
 
-	where := "1=1"
-	args := make([]any, 0, 3)
+	scope := d.resolveUserHouseholdScope(r.Context())
+	args := make([]any, 0, 5)
+	args = append(args, scope.UserID, scope.HouseholdID)
+	visClause := "(r.matched_transaction_id IS NULL OR EXISTS (SELECT 1 FROM fin.transactions t2 JOIN fin.accounts a2 ON a2.id = t2.account_id WHERE t2.id = r.matched_transaction_id AND " + transactionsVisibleSQL("a2", "$1", "$2") + " AND (COALESCE(a2.visibility, 'full') <> 'obfuscated' OR a2.owner_user_id IS NULL OR a2.owner_user_id::text = $1 OR $1 = '')))"
+	where := visClause
 	if qText != "" {
 		like := "%" + qText + "%"
 		args = append(args, like, like, like)
-		where = "(ri.normalized_name ILIKE $1 OR ri.raw_name ILIKE $2 OR r.merchant_name ILIKE $3)"
+		where = visClause + " AND (ri.normalized_name ILIKE $3 OR ri.raw_name ILIKE $4 OR r.merchant_name ILIKE $5)"
 	}
 
 	itemArgs := make([]any, len(args), len(args)+1)
@@ -2634,12 +2765,24 @@ func (d *Domain) handleGetReceipt(w http.ResponseWriter, r *http.Request) {
 
 	var matchedTx any
 	if receipt["matched_transaction_id"] != nil {
+		scope := d.resolveUserHouseholdScope(ctx)
 		if m, err := queryRowMap(ctx, d.db, `
-			SELECT t.*, a.code AS account_code, a.name AS account_name
+			SELECT t.*, a.code AS account_code, a.name AS account_name, a.visibility, a.owner_user_id, a.household_id
 			FROM fin.transactions t
 			JOIN fin.accounts a ON a.id = t.account_id
 			WHERE t.id = $1
 		`, toInt64(receipt["matched_transaction_id"])); err == nil {
+			if !CanUserViewAccount(toInt64(m["household_id"]), toString(m["owner_user_id"]), scope) ||
+				!CanUserViewAccountTransactions(toString(m["visibility"]), toString(m["owner_user_id"]), scope.UserID) {
+				writeErr(w, http.StatusNotFound, "Receipt not found")
+				return
+			}
+			if RedactTransactionMap(m, toString(m["visibility"]), toString(m["owner_user_id"]), scope.UserID) {
+				receipt["obfuscated"] = true
+				receipt["merchant_name"] = ObfuscatedPlaceholder
+				receipt["raw_text"] = ""
+				items = []map[string]any{}
+			}
 			matchedTx = m
 		}
 	}
@@ -3536,14 +3679,17 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 	monthStart := parseMonthStart(monthParam)
 	monthEnd := alNextMonthStart(monthStart)
 	monthStr := monthStart.Format("2006-01")
+	scope := d.resolveUserHouseholdScope(ctx)
+	uid := scope.UserID
+	hhID := scope.HouseholdID
 
 	// 1. Active accounts & Net Worth (including real_estate & vehicle physical assets)
 	accounts, err := queryRowsMaps(ctx, d.db, `
 		SELECT id, code, name, account_type, current_balance, is_asset, include_in_net_worth
-		FROM fin.accounts
-		WHERE is_active = TRUE
-		ORDER BY account_type, name
-	`)
+		FROM fin.accounts a
+		WHERE a.is_active = TRUE AND `+accountVisibleSQL("a", "$1", "$2")+`
+		ORDER BY a.account_type, a.name
+	`, uid, hhID)
 	if err != nil {
 		return nil, err
 	}
@@ -3748,12 +3894,13 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 		  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
 		  AND t.posted_date >= $1 AND t.posted_date < $2
 		  AND t.is_transfer = FALSE
 		  AND t.is_reimbursement = FALSE
 		  AND COALESCE(c.kind, '') <> 'reimbursement'
-	`, monthStart, monthEnd)
+	`, monthStart, monthEnd, uid, hhID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
@@ -3769,11 +3916,12 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 		  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
 		  AND t.posted_date >= $1 AND t.posted_date < $2
 		  AND t.is_transfer = FALSE
 		  AND (t.is_reimbursement = TRUE OR COALESCE(c.kind, '') = 'reimbursement')
-	`, monthStart, monthEnd)
+	`, monthStart, monthEnd, uid, hhID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
@@ -3812,12 +3960,13 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 				SELECT 1 FROM fin.accounts a
 				WHERE a.id = t.account_id
 				  AND a.is_active = TRUE
+				  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 				  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
 			)
 		WHERE c.is_active = TRUE AND c.kind IN ('expense', 'debt', 'savings')
 		GROUP BY c.id
 		ORDER BY spent DESC, c.sort_order, c.name
-	`, monthStart, monthEnd)
+	`, monthStart, monthEnd, uid, hhID)
 	if err != nil {
 		return nil, err
 	}
@@ -3856,12 +4005,13 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		WHERE a.is_active = TRUE
+		  AND `+transactionsVisibleSQL("a", "$3", "$4")+`
 		  AND a.account_type IN ('checking', 'savings', 'cash', 'credit_card')
 		  AND t.category_id IS NULL
 		  AND t.posted_date >= $1 AND t.posted_date < $2
 		  AND t.is_transfer = FALSE
 		  AND t.is_reimbursement = FALSE
-	`, monthStart, monthEnd)
+	`, monthStart, monthEnd, uid, hhID)
 	if err == nil && toFloat(uncat["spent"]) > 0 {
 		uncatSpent := round2(toFloat(uncat["spent"]))
 		categoryProgress = append(categoryProgress, map[string]any{
@@ -3897,6 +4047,8 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 			t.category_id, t.is_pending, t.is_transfer, t.notes, t.source,
 			(t.is_reimbursement OR COALESCE(c.kind, '') = 'reimbursement') AS is_reimbursement,
 			a.code AS account_code, a.name AS account_name, a.account_type,
+			COALESCE(a.visibility, 'full') AS account_visibility,
+			a.owner_user_id AS account_owner_user_id,
 			(a.account_type IN ('checking', 'savings', 'cash', 'credit_card')) AS is_cashflow_account,
 			COALESCE(c.name, 'Uncategorized') AS category_name,
 			COALESCE(c.color, '#94a3b8') AS category_color,
@@ -3915,12 +4067,17 @@ func (d *Domain) buildDashboardSummaryForMonth(ctx context.Context, monthParam s
 		FROM fin.transactions t
 		JOIN fin.accounts a ON a.id = t.account_id
 		LEFT JOIN fin.categories c ON c.id = t.category_id
-		WHERE a.is_active = TRUE
+		WHERE a.is_active = TRUE AND `+transactionsVisibleSQL("a", "$1", "$2")+`
 		ORDER BY t.posted_date DESC, t.id DESC
 		LIMIT 12
-	`)
+	`, uid, hhID)
 	if err != nil {
 		return nil, err
+	}
+	for _, rtx := range recentTxs {
+		RedactTransactionMap(rtx, toString(rtx["account_visibility"]), toString(rtx["account_owner_user_id"]), uid)
+		delete(rtx, "account_visibility")
+		delete(rtx, "account_owner_user_id")
 	}
 
 	// 8. Insights & last sync

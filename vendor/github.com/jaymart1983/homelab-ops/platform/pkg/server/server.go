@@ -52,6 +52,7 @@ func NewHandler(opts Options) http.Handler {
 		"/revoke",
 		"/mcp",
 		"/auth/sso/handoff",
+		"/internal/auth/policy-refresh",
 		"/api/ext/pair/complete",
 		"/api/media/upload",
 		"/webhooks/comms/",

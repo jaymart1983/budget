@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/comms"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
@@ -43,6 +44,7 @@ type Deps struct {
 	Auth       *auth.Service
 	MCP        *mcp.Server
 	SSE        *sse.Broker
+	Comms      *comms.Service
 	Jobs       *jobs.Scheduler
 	Media      *media.Store
 	Logger     *slog.Logger
@@ -58,6 +60,7 @@ type Domain struct {
 	auth       *auth.Service
 	mcp        *mcp.Server
 	sse        *sse.Broker
+	comms      *comms.Service
 	jobs       *jobs.Scheduler
 	media      *media.Store
 	logger     *slog.Logger
@@ -90,6 +93,7 @@ func New(d Deps) *Domain {
 		auth:       d.Auth,
 		mcp:        d.MCP,
 		sse:        d.SSE,
+		comms:      d.Comms,
 		jobs:       d.Jobs,
 		media:      d.Media,
 		logger:     logger,
@@ -101,12 +105,17 @@ func New(d Deps) *Domain {
 
 // RegisterRoutes mounts all Budget domain routes onto mux.
 func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
+	d.registerHouseholdRoutes(mux)
 	d.registerAccountAndLedgerRoutes(mux)
+	d.registerAccountExplorerRoutes(mux)
 	d.registerAccountLoanAIRoutes(mux)
 	d.registerBudgetRoutes(mux)
+	d.registerAutomationFlowRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)
 	d.registerIncomeAndTaxRoutes(mux)
+	d.registerTaxesCPARoutes(mux)
 	d.registerIntegrationAndSettingsRoutes(mux)
+	d.registerPlaidRoutes(mux)
 }
 
 // authWrap wraps an authenticated handler with RequireAuth.
@@ -240,6 +249,9 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 // ---------------------------------------------------------------------------
 
 func (d *Domain) getKVSetting(ctx context.Context, key string) (string, bool) {
+	if d.db == nil {
+		return "", false
+	}
 	var raw string
 	var isSecret bool
 	err := d.db.QueryRow(ctx, `SELECT value_encrypted, is_secret FROM ops.kv_settings WHERE key = $1`, key).Scan(&raw, &isSecret)
@@ -542,10 +554,27 @@ func toInt64(v any) int64 {
 		return x
 	case int32:
 		return int64(x)
+	case int16:
+		return int64(x)
+	case int8:
+		return int64(x)
 	case int:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint:
 		return int64(x)
 	case float64:
 		return int64(x)
+	case float32:
+		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		return n

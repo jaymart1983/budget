@@ -15,13 +15,14 @@ import (
 )
 
 // ScheduleBudgetSpec describes the cadence, weekday/nth-weekday schedule,
-// per-occurrence base amount, and 5-weekend scaling settings for a budget line.
+// base monthly budget amount, due month (for annual/periodic items), and 5-weekend scaling.
 type ScheduleBudgetSpec struct {
 	Cadence             string
 	AmountType          string // "fixed" | "variable"
 	ExpectedAmount      float64
 	PerOccurrenceAmount *float64
 	DueDay              *int
+	DueMonth            *int   // 1=Jan..12=Dec (for annual/semi_annual/quarterly due-month auto-injection)
 	ScheduleMode        string // "day_of_month" | "weekdays" | "nth_weekday"
 	ScheduleWeekdays    []int  // 0=Sun..6=Sat
 	ScheduleNth         *int   // 1..5 or -1 (Last)
@@ -29,14 +30,16 @@ type ScheduleBudgetSpec struct {
 }
 
 // ScaledBudgetResult holds the calendar-scaled monthly total, occurrence dates,
-// and human-readable scaling badge (e.g. "5 Fridays × $300 = $1,500").
+// per-occurrence target, and human-readable scaling badge.
 type ScaledBudgetResult struct {
-	MonthlyAmount   float64     `json:"monthly_amount"`
-	OccurrenceCount int         `json:"occurrence_count"`
-	ScheduledDates  []time.Time `json:"-"`
-	ScheduledISOs   []string    `json:"scheduled_dates"`
-	ScaleNote       string      `json:"scale_note"`
-	IsMultiEntry    bool        `json:"is_multi_entry"`
+	MonthlyAmount       float64     `json:"monthly_amount"`
+	PerOccurrenceAmount float64     `json:"per_occurrence_amount"`
+	OccurrenceCount     int         `json:"occurrence_count"`
+	ScheduledDates      []time.Time `json:"-"`
+	ScheduledISOs       []string    `json:"scheduled_dates"`
+	ScaleNote           string      `json:"scale_note"`
+	IsMultiEntry        bool        `json:"is_multi_entry"`
+	IsDueThisMonth      bool        `json:"is_due_this_month"`
 }
 
 var weekdayNames = [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
@@ -194,12 +197,10 @@ func ComputeScaledMonthlyAmount(spec ScheduleBudgetSpec, monthStart time.Time) S
 		return out
 	}
 
-	// Sub-monthly cadences: Weekly & Biweekly automatically expect multiple ledger entries
+	// Sub-monthly cadences: Weekly & Biweekly divide Total Monthly Budget (based on a standard
+	// 4-week / 2-occurrence month) by occurrences, keeping a 4-week month at 1x total_monthly
+	// and automatically adjusting up by +1 occurrence in a 5-week / 3-occurrence month.
 	if cadence == "weekly" {
-		perOcc := round2(math.Max(0, spec.ExpectedAmount))
-		if spec.PerOccurrenceAmount != nil && *spec.PerOccurrenceAmount > 0 {
-			perOcc = round2(*spec.PerOccurrenceAmount)
-		}
 		targetWeekdays := weekdays
 		if len(targetWeekdays) == 0 {
 			targetWeekdays = []int{int(time.Friday)}
@@ -207,34 +208,42 @@ func ComputeScaledMonthlyAmount(spec ScheduleBudgetSpec, monthStart time.Time) S
 		dates := CountWeekdaysInMonth(y, m, targetWeekdays)
 		count := len(dates)
 		if count == 0 {
-			count = 4
+			count = 4 * len(targetWeekdays)
 		}
-		total := round2(perOcc * float64(count))
-		var note string
-		if len(targetWeekdays) == 1 {
-			note = fmt.Sprintf("%d %s × %s = %s", count, weekdayPluralNames[targetWeekdays[0]], fmtDollarCompact(perOcc), fmtDollarCompact(total))
+		stdCount := 4 * len(targetWeekdays)
+		baseMonthly := round2(math.Max(0, spec.ExpectedAmount))
+		var perOcc float64
+		if baseMonthly > 0 {
+			perOcc = round2(baseMonthly / float64(stdCount))
+		} else if spec.PerOccurrenceAmount != nil && *spec.PerOccurrenceAmount > 0 {
+			perOcc = round2(*spec.PerOccurrenceAmount)
+		}
+		var total float64
+		if count == stdCount && baseMonthly > 0 {
+			total = baseMonthly
 		} else {
-			names := make([]string, 0, len(targetWeekdays))
-			for _, w := range targetWeekdays {
-				names = append(names, weekdayNames[w])
-			}
-			note = fmt.Sprintf("%d dates (%s) × %s = %s", count, strings.Join(names, "/"), fmtDollarCompact(perOcc), fmtDollarCompact(total))
+			total = round2(perOcc * float64(count))
+		}
+		perOccTarget := round2(total / float64(count))
+		var note string
+		if count > stdCount && len(targetWeekdays) == 1 {
+			note = fmt.Sprintf("%d %s · %s/occ", count, weekdayPluralNames[targetWeekdays[0]], fmtDollarCompact(perOccTarget))
+		} else {
+			note = fmt.Sprintf("%s/occ (%d×)", fmtDollarCompact(perOccTarget), count)
 		}
 		return ScaledBudgetResult{
-			MonthlyAmount:   total,
-			OccurrenceCount: count,
-			ScheduledDates:  dates,
-			ScheduledISOs:   toISOs(dates),
-			ScaleNote:       note,
-			IsMultiEntry:    true,
+			MonthlyAmount:       total,
+			PerOccurrenceAmount: perOccTarget,
+			OccurrenceCount:     count,
+			ScheduledDates:      dates,
+			ScheduledISOs:       toISOs(dates),
+			ScaleNote:           note,
+			IsMultiEntry:        true,
+			IsDueThisMonth:      true,
 		}
 	}
 
 	if cadence == "biweekly" {
-		perOcc := round2(math.Max(0, spec.ExpectedAmount))
-		if spec.PerOccurrenceAmount != nil && *spec.PerOccurrenceAmount > 0 {
-			perOcc = round2(*spec.PerOccurrenceAmount)
-		}
 		targetWeekdays := weekdays
 		if len(targetWeekdays) == 0 {
 			targetWeekdays = []int{int(time.Friday)}
@@ -249,28 +258,67 @@ func ComputeScaledMonthlyAmount(spec ScheduleBudgetSpec, monthStart time.Time) S
 		if count == 0 {
 			count = 2
 		}
-		total := round2(perOcc * float64(count))
-		note := fmt.Sprintf("%d biweekly × %s = %s", count, fmtDollarCompact(perOcc), fmtDollarCompact(total))
+		baseMonthly := round2(math.Max(0, spec.ExpectedAmount))
+		var perOcc float64
+		if baseMonthly > 0 {
+			perOcc = round2(baseMonthly / 2.0)
+		} else if spec.PerOccurrenceAmount != nil && *spec.PerOccurrenceAmount > 0 {
+			perOcc = round2(*spec.PerOccurrenceAmount)
+		}
+		var total float64
+		if count == 2 && baseMonthly > 0 {
+			total = baseMonthly
+		} else {
+			total = round2(perOcc * float64(count))
+		}
+		perOccTarget := round2(total / float64(count))
+		note := fmt.Sprintf("%s/occ (%d×)", fmtDollarCompact(perOccTarget), count)
 		return ScaledBudgetResult{
-			MonthlyAmount:   total,
-			OccurrenceCount: count,
-			ScheduledDates:  biDates,
-			ScheduledISOs:   toISOs(biDates),
-			ScaleNote:       note,
-			IsMultiEntry:    true,
+			MonthlyAmount:       total,
+			PerOccurrenceAmount: perOccTarget,
+			OccurrenceCount:     count,
+			ScheduledDates:      biDates,
+			ScheduledISOs:       toISOs(biDates),
+			ScaleNote:           note,
+			IsMultiEntry:        true,
+			IsDueThisMonth:      true,
 		}
 	}
 
-	// Non-monthly sinking funds (quarterly, semi_annual, annual)
+	// Periodic / Annual items: ZERO 1/12th monthly sinking-fund math!
+	// Auto-injected in FULL only in their due month(s); $0 in all other months.
 	if cadence == "quarterly" || cadence == "semi_annual" || cadence == "annual" {
-		prorated := proratedMonthlyAmount(spec.ExpectedAmount, cadence)
+		dueThisMonth := isPeriodicDueInMonth(cadence, spec.DueMonth, int(m))
+		fullAmt := round2(math.Max(0, spec.ExpectedAmount))
+		if !dueThisMonth {
+			return ScaledBudgetResult{
+				MonthlyAmount:       0,
+				PerOccurrenceAmount: fullAmt,
+				OccurrenceCount:     0,
+				ScheduledDates:      nil,
+				ScheduledISOs:       []string{},
+				ScaleNote:           "",
+				IsMultiEntry:        false,
+				IsDueThisMonth:      false,
+			}
+		}
+		var dates []time.Time
+		if spec.DueDay != nil && *spec.DueDay >= 1 {
+			dd := *spec.DueDay
+			if dim := daysInMonth(y, m); dd > dim {
+				dd = dim
+			}
+			dates = []time.Time{time.Date(y, m, dd, 0, 0, 0, 0, time.UTC)}
+		}
 		return ScaledBudgetResult{
-			MonthlyAmount:   prorated,
-			OccurrenceCount: 1,
-			ScheduledDates:  nil,
-			ScheduledISOs:   []string{},
-			ScaleNote:       fmt.Sprintf("Prorated %s (%s)", cadence, fmtDollarCompact(spec.ExpectedAmount)),
-			IsMultiEntry:    false,
+			MonthlyAmount:       fullAmt,
+			PerOccurrenceAmount: fullAmt,
+			OccurrenceCount:     1,
+			ScheduledDates:      dates,
+			ScheduledISOs:       toISOs(dates),
+			ScaleNote:           fmt.Sprintf("Annual · Due %s", m.String()[:3]),
+			IsMultiEntry:        false,
+			IsDueThisMonth:      true,
 		}
 	}
 
@@ -316,12 +364,32 @@ func ComputeScaledMonthlyAmount(spec ScheduleBudgetSpec, monthStart time.Time) S
 	}
 
 	return ScaledBudgetResult{
-		MonthlyAmount:   scaled,
-		OccurrenceCount: 1,
-		ScheduledDates:  dates,
-		ScheduledISOs:   toISOs(dates),
-		ScaleNote:       note,
-		IsMultiEntry:    strings.EqualFold(spec.AmountType, "variable"),
+		MonthlyAmount:       scaled,
+		PerOccurrenceAmount: scaled,
+		OccurrenceCount:     1,
+		ScheduledDates:      dates,
+		ScheduledISOs:       toISOs(dates),
+		ScaleNote:           note,
+		IsMultiEntry:        strings.EqualFold(spec.AmountType, "variable"),
+		IsDueThisMonth:      true,
+	}
+}
+
+func isPeriodicDueInMonth(cadence string, dueMonth *int, monthNum int) bool {
+	if dueMonth == nil || *dueMonth < 1 || *dueMonth > 12 {
+		return false
+	}
+	dm := *dueMonth
+	switch strings.ToLower(strings.TrimSpace(cadence)) {
+	case "annual":
+		return monthNum == dm
+	case "semi_annual":
+		second := ((dm + 5) % 12) + 1
+		return monthNum == dm || monthNum == second
+	case "quarterly":
+		return ((monthNum - dm + 12) % 3) == 0
+	default:
+		return false
 	}
 }
 

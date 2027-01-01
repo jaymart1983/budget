@@ -311,7 +311,7 @@
 
 	function kindLabel(kind: string): string {
 		if (kind === 'variable_bucket') return 'Variable';
-		if (kind === 'sinking_fund') return 'Sinking';
+		if (kind === 'sinking_fund') return 'Annual';
 		return 'Fixed';
 	}
 </script>

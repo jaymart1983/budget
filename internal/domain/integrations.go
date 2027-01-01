@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -1355,6 +1356,51 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		}
 	}
 
+	// Auto-archive SimpleFIN accounts that are completely absent from a clean, zero-error sync.
+	// Guard: NEVER auto-archive if SimpleFIN returned any error or zero accounts!
+	accountsArchived := 0
+	if len(data.Errors) == 0 && len(data.Accounts) > 0 {
+		returnedExtIDs := make([]string, 0, len(data.Accounts))
+		for _, a := range data.Accounts {
+			if id := strings.TrimSpace(a.ExternalID); id != "" {
+				returnedExtIDs = append(returnedExtIDs, id)
+			}
+		}
+		if len(returnedExtIDs) > 0 {
+			archivedRows, aErr := tx.Query(ctx, `
+				UPDATE fin.accounts a
+				SET is_archived = TRUE,
+				    is_active = FALSE,
+				    updated_at = NOW()
+				FROM fin.institutions i
+				WHERE a.institution_id = i.id
+				  AND i.provider = 'simplefin'
+				  AND a.external_id IS NOT NULL
+				  AND TRIM(a.external_id) <> ''
+				  AND a.is_active = TRUE
+				  AND COALESCE(a.is_archived, FALSE) = FALSE
+				  AND NOT (a.external_id = ANY($1))
+				  AND NOT EXISTS (
+				      SELECT 1 FROM fin.debt_profiles dp
+				      WHERE dp.account_id = a.id AND dp.auto_amortize = TRUE
+				  )
+				RETURNING a.id, a.name, a.external_id
+			`, returnedExtIDs)
+			if aErr == nil {
+				for archivedRows.Next() {
+					var aid int64
+					var aname, aext string
+					if archivedRows.Scan(&aid, &aname, &aext) == nil {
+						accountsArchived++
+						slog.Info("auto-archived SimpleFIN account absent from clean sync",
+							"account_id", aid, "account_name", aname, "external_id", aext)
+					}
+				}
+				archivedRows.Close()
+			}
+		}
+	}
+
 	errorSummary := truncateStr(strings.Join(data.Errors, "; "), 1000)
 	if _, err := tx.Exec(ctx, `
 		UPDATE ops.sync_runs
@@ -1378,11 +1424,54 @@ func (d *Domain) syncSimpleFINToDB(ctx context.Context, accessURL string, lookba
 		"status":                  "succeeded",
 		"accounts_synced":         len(acctIDByExt),
 		"accounts_hidden_skipped": accountsHiddenSkipped,
+		"accounts_archived":       accountsArchived,
 		"transactions_added":      txAdded,
 		"transactions_updated":    txUpdated,
 		"holdings_synced":         holdingsSynced,
 		"errors":                  data.Errors,
 	}, nil
+}
+
+// SimpleFINTrackedAccount represents an active SimpleFIN-linked account evaluated for archival.
+type SimpleFINTrackedAccount struct {
+	ID           int64
+	Name         string
+	ExternalID   string
+	IsActive     bool
+	IsArchived   bool
+	AutoAmortize bool
+}
+
+// FindSimpleFINAccountsToArchive returns IDs of active SimpleFIN-linked accounts absent from
+// a clean, zero-error SimpleFIN sync. Returns nil if syncErrors is non-empty or returnedExtIDs is empty.
+func FindSimpleFINAccountsToArchive(
+	existing []SimpleFINTrackedAccount,
+	returnedExtIDs []string,
+	syncErrors []string,
+) []int64 {
+	if len(syncErrors) > 0 || len(returnedExtIDs) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(returnedExtIDs))
+	for _, id := range returnedExtIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			present[trimmed] = true
+		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	var toArchive []int64
+	for _, a := range existing {
+		ext := strings.TrimSpace(a.ExternalID)
+		if ext == "" || !a.IsActive || a.IsArchived || a.AutoAmortize {
+			continue
+		}
+		if !present[ext] {
+			toArchive = append(toArchive, a.ID)
+		}
+	}
+	return toArchive
 }
 
 // ============================================================================

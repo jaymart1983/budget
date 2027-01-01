@@ -82,6 +82,9 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/budget/flow/simulate", d.authWrap(d.handleSimulateBudgetFlow))
 	mux.Handle("POST /api/budget/flow/reset", d.authWrap(d.handleResetBudgetFlow))
 
+	// Unified AI /import Hub (/api/import/*)
+	d.registerImportHubRoutes(mux)
+
 	// Monthly Working Sheet (/api/budget/month/*)
 	mux.Handle("GET /api/budget/month", d.authWrap(d.handleGetBudgetMonth))
 	mux.Handle("GET /api/budget/month/list", d.authWrap(d.handleListBudgetMonths))
@@ -290,19 +293,14 @@ func budgetMonthlyIncomeFromSource(row map[string]any) float64 {
 
 func proratedMonthlyAmount(expectedAmount any, cadence string) float64 {
 	amt := toFloat(expectedAmount)
-	switch cadence {
-	case "monthly":
+	switch strings.ToLower(strings.TrimSpace(cadence)) {
+	case "monthly", "weekly", "biweekly", "":
+		// For weekly/biweekly, expected_amount is the Total Monthly Budget based on a standard 4-week month.
 		return round2(amt)
-	case "biweekly":
-		return round2((amt * 26.0) / 12.0)
-	case "quarterly":
-		return round2((amt * 4.0) / 12.0)
-	case "semi_annual":
-		return round2((amt * 2.0) / 12.0)
-	case "weekly":
-		return round2((amt * 52.0) / 12.0)
 	default:
-		return round2(amt / 12.0)
+		// Annual / semi-annual / quarterly items have ZERO 1/12th monthly sinking-fund proration;
+		// they are injected in full only in their due month(s).
+		return 0
 	}
 }
 
@@ -352,6 +350,21 @@ func buildScheduleSpecFromMap(m map[string]any) ScheduleBudgetSpec {
 			dueDay = &dd
 		}
 	}
+	var dueMonth *int
+	if m["due_month"] != nil {
+		dm := int(toInt64(m["due_month"]))
+		if dm >= 1 && dm <= 12 {
+			dueMonth = &dm
+		}
+	} else if m["renewal_date"] != nil {
+		rs := strings.TrimSpace(toString(m["renewal_date"]))
+		if len(rs) >= 10 {
+			if rd, pErr := time.Parse("2006-01-02", rs[:10]); pErr == nil {
+				dm := int(rd.Month())
+				dueMonth = &dm
+			}
+		}
+	}
 	var nth *int
 	if m["schedule_nth"] != nil {
 		n := int(toInt64(m["schedule_nth"]))
@@ -365,6 +378,7 @@ func buildScheduleSpecFromMap(m map[string]any) ScheduleBudgetSpec {
 		ExpectedAmount:      round2(toFloat(m["expected_amount"])),
 		PerOccurrenceAmount: perOcc,
 		DueDay:              dueDay,
+		DueMonth:            dueMonth,
 		ScheduleMode:        mode,
 		ScheduleWeekdays:    parseWeekdaysFromAny(m["schedule_weekdays"]),
 		ScheduleNth:         nth,
@@ -487,7 +501,9 @@ func resolveIncomeBaseline(ctx context.Context, q rowQuerier) (monthlyNet, annua
 
 func computeMainBudgetOutgoing(ctx context.Context, q rowQuerier) (float64, error) {
 	rows, err := budgetQueryMaps(ctx, q, `
-		SELECT cadence, expected_amount
+		SELECT cadence, item_kind, amount_type, expected_amount, per_occurrence_amount,
+		       schedule_mode, schedule_weekdays, schedule_nth, scale_five_weekends,
+		       due_day, due_month, renewal_date
 		FROM fin.recurring_bills
 		WHERE is_active = TRUE
 	`)
@@ -496,7 +512,34 @@ func computeMainBudgetOutgoing(ctx context.Context, q rowQuerier) (float64, erro
 	}
 	var sum float64
 	for _, r := range rows {
-		sum += proratedMonthlyAmount(r["expected_amount"], toString(r["cadence"]))
+		cad := strings.ToLower(strings.TrimSpace(toString(r["cadence"])))
+		if cad == "annual" || cad == "semi_annual" || cad == "quarterly" || toString(r["item_kind"]) == "sinking_fund" {
+			continue // Zero 1/12th sinking-fund proration in base monthly outgoing
+		}
+		sum += round2(toFloat(r["expected_amount"]))
+	}
+	return round2(sum), nil
+}
+
+func computeMainBudgetOutgoingForMonth(ctx context.Context, q rowQuerier, monthStart time.Time) (float64, error) {
+	rows, err := budgetQueryMaps(ctx, q, `
+		SELECT cadence, item_kind, amount_type, expected_amount, per_occurrence_amount,
+		       schedule_mode, schedule_weekdays, schedule_nth, scale_five_weekends,
+		       due_day, due_month, renewal_date
+		FROM fin.recurring_bills
+		WHERE is_active = TRUE
+	`)
+	if err != nil {
+		return 0, err
+	}
+	ms := normalizeMonthStart(monthStart)
+	var sum float64
+	for _, r := range rows {
+		spec := buildScheduleSpecFromMap(r)
+		scaled := ComputeScaledMonthlyAmount(spec, ms)
+		if scaled.IsDueThisMonth {
+			sum += scaled.MonthlyAmount
+		}
 	}
 	return round2(sum), nil
 }
@@ -512,6 +555,7 @@ func resolveNextMonthBudgetTotal(ctx context.Context, q rowQuerier, monthStart t
 			SELECT COALESCE(SUM(expected_amount), 0) AS total
 			FROM fin.monthly_budget_lines
 			WHERE monthly_budget_id = $1
+			  AND item_kind <> 'sinking_fund'
 		`, toInt64(nextMB["id"]))
 		if err != nil {
 			return 0, "", err
@@ -522,7 +566,7 @@ func resolveNextMonthBudgetTotal(ctx context.Context, q rowQuerier, monthStart t
 		return 0, "", err
 	}
 
-	tot, err := computeMainBudgetOutgoing(ctx, q)
+	tot, err := computeMainBudgetOutgoingForMonth(ctx, q, nextM)
 	if err != nil {
 		return 0, "", err
 	}
@@ -631,19 +675,24 @@ func cloneMainBudgetToMonth(ctx context.Context, tx pgx.Tx, monthStart time.Time
 				notes = toString(rb["notes"])
 			}
 		} else {
-			lineKind = "sinking_fund"
-			expected = proratedMonthlyAmount(rb["expected_amount"], cadence)
+			// Annual / Semi-Annual / Quarterly: ZERO 1/12th sinking-fund proration!
+			// Auto-inject full expected_amount ONLY in its due month(s); skip other months completely.
+			if !scaled.IsDueThisMonth {
+				continue
+			}
+			lineKind = "bill"
+			expected = scaled.MonthlyAmount
 			scaleNote = scaled.ScaleNote
-			actual = nil
-			isPaid = false
-			paidDate = nil
-			matchedTxID = nil
-			baseNote := strings.TrimSpace(toString(rb["notes"]))
-			prorateNote := fmt.Sprintf("Prorated %s ($%.2f)", cadence, round2(toFloat(rb["expected_amount"])))
-			if baseNote != "" {
-				notes = baseNote + " — " + prorateNote
-			} else {
-				notes = prorateNote
+			actual = rb["occ_actual"]
+			isPaid = toBool(rb["occ_is_paid"])
+			if rb["occ_paid_date"] != nil {
+				s := toString(rb["occ_paid_date"])
+				paidDate = parseDatePtr(&s)
+			}
+			matchedTxID = rb["occ_matched_tx_id"]
+			notes = toString(rb["occ_notes"])
+			if notes == "" {
+				notes = toString(rb["notes"])
 			}
 		}
 
@@ -1233,12 +1282,34 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		scheduleNth = int16(*p)
 	}
 	var perOccAmt any
-	if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
-		perOccAmt = round2(*p)
-	} else if cadence == "weekly" || cadence == "biweekly" {
+	if cadence == "weekly" {
 		if ea := round2(mapFloat(body, "expected_amount", 0)); ea > 0 {
-			perOccAmt = ea
+			numDays := len(scheduleWeekdays)
+			if numDays == 0 {
+				numDays = 1
+			}
+			perOccAmt = round2(ea / float64(4*numDays))
+		} else if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+			perOccAmt = round2(*p)
 		}
+	} else if cadence == "biweekly" {
+		if ea := round2(mapFloat(body, "expected_amount", 0)); ea > 0 {
+			perOccAmt = round2(ea / 2.0)
+		} else if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+			perOccAmt = round2(*p)
+		}
+	} else if p := mapOptFloat(body, "per_occurrence_amount"); p != nil && *p > 0 {
+		perOccAmt = round2(*p)
+	}
+	var dueMonth any
+	if p := mapOptInt64(body, "due_month"); p != nil {
+		if *p < 1 || *p > 12 {
+			writeErr(w, http.StatusBadRequest, "due_month must be between 1 and 12")
+			return
+		}
+		dueMonth = int16(*p)
+	} else if rd, ok := mapOptDate(body, "renewal_date").(time.Time); ok && !rd.IsZero() {
+		dueMonth = int16(rd.Month())
 	}
 	var matchMinAmt, matchMaxAmt any
 	if p := mapOptFloat(body, "match_min_amount"); p != nil && *p >= 0 {
@@ -1296,16 +1367,16 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO fin.recurring_bills (
 			name, cadence, item_kind, amount_type, schedule_mode, schedule_weekdays, schedule_nth,
 			per_occurrence_amount, match_min_amount, match_max_amount, match_day_tolerance,
-			scale_five_weekends, cut_flexibility, expected_amount, due_day, renewal_date,
+			scale_five_weekends, cut_flexibility, expected_amount, due_day, due_month, renewal_date,
 			account_id, funding_account_id, account_label, category_id, match_pattern, group_all_matches,
 			is_variable, is_autopay, sort_order, notes
 		)
 		VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11,
-			$12, $13, $14, $15, $16,
-			$17, $18, $19, $20, $21, $22,
-			$23, $24, $25, $26
+			$12, $13, $14, $15, $16, $17,
+			$18, $19, $20, $21, $22, $23,
+			$24, $25, $26, $27
 		)
 		RETURNING *
 	`,
@@ -1324,6 +1395,7 @@ func (d *Domain) handleCreateBill(w http.ResponseWriter, r *http.Request) {
 		cutFlex,
 		round2(mapFloat(body, "expected_amount", 0)),
 		dueDay,
+		dueMonth,
 		mapOptDate(body, "renewal_date"),
 		accountID,
 		fundingAccountID,
@@ -1378,6 +1450,7 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 		"cut_flexibility",
 		"expected_amount",
 		"due_day",
+		"due_month",
 		"renewal_date",
 		"account_id",
 		"funding_account_id",
@@ -1476,6 +1549,17 @@ func (d *Domain) handleUpdateBill(w http.ResponseWriter, r *http.Request) {
 					tol = 3
 				}
 				val = tol
+			}
+		case "due_month":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				dm := int(toInt64(raw))
+				if dm < 1 || dm > 12 {
+					writeErr(w, http.StatusBadRequest, "due_month must be between 1 and 12")
+					return
+				}
+				val = int16(dm)
 			}
 		case "cut_flexibility":
 			if raw == nil {
@@ -1665,10 +1749,13 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			item["occurrence_count"] = scaled.OccurrenceCount
 			item["amount_type"] = spec.AmountType
 			if kind == "sinking_fund" || (cadence != "monthly" && cadence != "weekly" && cadence != "biweekly") {
-				prorated := proratedMonthlyAmount(item["expected_amount"], cadence)
-				item["monthly_prorated"] = prorated
-				sinkingPreview += prorated
-				previewSinking = append(previewSinking, item)
+				// Annual / Periodic items: auto-inject FULL amount only when due in this month ($0 otherwise)
+				if scaled.IsDueThisMonth {
+					item["expected_amount"] = scaled.MonthlyAmount
+					item["item_kind"] = "bill"
+					unpaidPreview += scaled.MonthlyAmount
+					previewBills = append(previewBills, item)
+				}
 			} else if kind == "variable_bucket" || spec.AmountType == "variable" {
 				item["expected_amount"] = scaled.MonthlyAmount
 				bucketsPreview += scaled.MonthlyAmount
@@ -1722,6 +1809,52 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 	}
 
 	mbID := toInt64(mb["id"])
+
+	// Auto-inject any active Annual/Periodic items whose due_month matches this month (full amount, zero sinking fund)
+	if annualDueRows, aErr := queryRowsMaps(ctx, d.db, `
+		SELECT rb.*
+		FROM fin.recurring_bills rb
+		WHERE rb.is_active = TRUE
+		  AND rb.cadence IN ('annual', 'semi_annual', 'quarterly')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM fin.monthly_budget_lines l
+		      WHERE l.monthly_budget_id = $1 AND l.recurring_bill_id = rb.id
+		  )
+	`, mbID); aErr == nil {
+		for _, arb := range annualDueRows {
+			spec := buildScheduleSpecFromMap(arb)
+			scaled := ComputeScaledMonthlyAmount(spec, monthStart)
+			if !scaled.IsDueThisMonth {
+				continue
+			}
+			_, _ = d.db.Exec(ctx, `
+				INSERT INTO fin.monthly_budget_lines (
+					monthly_budget_id, recurring_bill_id, name, item_kind, cadence, amount_type,
+					schedule_mode, schedule_weekdays, schedule_nth, per_occurrence_amount,
+					match_pattern, match_min_amount, match_max_amount, match_day_tolerance,
+					scale_five_weekends, scale_note, cut_flexibility,
+					expected_amount, due_day, due_month,
+					account_id, funding_account_id, account_label, category_id, sort_order, notes
+				)
+				VALUES (
+					$1, $2, $3, 'bill', $4, $5,
+					$6, $7, $8, $9,
+					$10, $11, $12, $13,
+					FALSE, $14, $15,
+					$16, $17, $18,
+					$19, $20, $21, $22, $23, $24
+				)
+			`,
+				mbID, toInt64(arb["id"]), toString(arb["name"]), spec.Cadence, spec.AmountType,
+				spec.ScheduleMode, weekdaysToInt16(spec.ScheduleWeekdays), arb["schedule_nth"], scaled.PerOccurrenceAmount,
+				toString(arb["match_pattern"]), arb["match_min_amount"], arb["match_max_amount"], int(toInt64(arb["match_day_tolerance"])),
+				scaled.ScaleNote, toString(arb["cut_flexibility"]),
+				scaled.MonthlyAmount, arb["due_day"], arb["due_month"],
+				arb["account_id"], arb["funding_account_id"], toString(arb["account_label"]), arb["category_id"],
+				int(toInt64(arb["sort_order"])), toString(arb["notes"]),
+			)
+		}
+	}
 
 	// Load lines for this month (including resolved funding account for per-account breakdown & CC planning)
 	lines, err := queryRowsMaps(ctx, d.db, `
@@ -2080,30 +2213,9 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 			})
 
 		case "sinking_fund":
-			sinkingFundsTotal += expected
-			sinkingFunds = append(sinkingFunds, item)
-			sfPaid := 0.0
-			sfRem := expected
-			if toBool(item["is_paid"]) {
-				sfPaid = expected
-				if item["actual_amount"] != nil {
-					sfPaid = round2(toFloat(item["actual_amount"]))
-				}
-				sfRem = 0
-			}
-			breakdownInputs = append(breakdownInputs, AccountBreakdownLineInput{
-				ID:               lid,
-				Name:             toString(item["name"]),
-				ItemKind:         kind,
-				FundingAccountID: fundID,
-				AccountCode:      fundCode,
-				AccountName:      fundName,
-				AccountType:      fundType,
-				Budgeted:         expected,
-				Paid:             sfPaid,
-				Remaining:        sfRem,
-				IsPaid:           toBool(item["is_paid"]),
-			})
+			// Legacy 1/12th sinking_fund lines are ignored (ZERO monthly sinking-fund math);
+			// annual items are injected in full only in their due month as regular bills.
+			continue
 
 		default:
 			billsExpectedTotal += expected
@@ -2859,6 +2971,17 @@ func (d *Domain) handleUpdateMonthlyBudgetLine(w http.ResponseWriter, r *http.Re
 				}
 				val = tol
 			}
+		case "due_month":
+			if raw == nil || strings.TrimSpace(toString(raw)) == "" {
+				val = nil
+			} else {
+				dm := int(toInt64(raw))
+				if dm < 1 || dm > 12 {
+					writeErr(w, http.StatusBadRequest, "due_month must be between 1 and 12")
+					return
+				}
+				val = int16(dm)
+			}
 		case "scale_five_weekends":
 			val = toBool(raw)
 		case "cut_flexibility":
@@ -3376,8 +3499,7 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 		monthlyBillsTotal      float64
 		progressiveTotal       float64
 		variableBucketsTotal   float64
-		sinkingAnnualTotal     float64
-		sinkingMonthlyProrated float64
+		sinkingAnnualTotal float64
 	)
 	var priceReviewCount, linkedSeenCount, priceChangedCount, unlinkedCount int
 
@@ -3427,9 +3549,20 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if kind == "sinking_fund" || (cadence != "monthly" && cadence != "weekly" && cadence != "biweekly") {
-			sinkingAnnualTotal += round2(monthlyEq * 12.0)
-			sinkingMonthlyProrated += monthlyEq
-			item["monthly_prorated"] = monthlyEq
+			fullAmt := round2(toFloat(item["expected_amount"]))
+			mult := 1.0
+			if cadence == "semi_annual" {
+				mult = 2.0
+			} else if cadence == "quarterly" {
+				mult = 4.0
+			}
+			sinkingAnnualTotal += round2(fullAmt * mult)
+			item["monthly_prorated"] = 0.0
+			item["monthly_equivalent"] = 0.0
+			item["annual_total"] = round2(fullAmt * mult)
+			if spec.DueMonth != nil {
+				item["due_month"] = *spec.DueMonth
+			}
 			sinkingFunds = append(sinkingFunds, item)
 		} else if kind == "variable_bucket" || spec.AmountType == "variable" {
 			variableBucketsTotal += monthlyEq
@@ -3457,18 +3590,18 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 	progressiveTotal = round2(progressiveTotal)
 	variableBucketsTotal = round2(variableBucketsTotal)
 	sinkingAnnualTotal = round2(sinkingAnnualTotal)
-	sinkingMonthlyProrated = round2(sinkingMonthlyProrated)
 	monthlyNetIncome = round2(monthlyNetIncome)
 	annualBonuses = round2(annualBonuses)
 
-	totalMonthlyOutgoing := round2(monthlyBillsTotal + progressiveTotal + variableBucketsTotal + sinkingMonthlyProrated)
+	totalMonthlyOutgoing := round2(monthlyBillsTotal + progressiveTotal + variableBucketsTotal)
 	monthlySurplus := round2(monthlyNetIncome - totalMonthlyOutgoing)
-	annualSurplus := round2(monthlySurplus*12.0 + annualBonuses)
+	annualSurplus := round2(monthlySurplus*12.0 + annualBonuses - sinkingAnnualTotal)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bills":              bills,
 		"progressive_items":  progressiveItems,
 		"variable_buckets":   variableBuckets,
+		"annual_items":       sinkingFunds,
 		"sinking_funds":      sinkingFunds,
 		"income_sources":     incomeSources,
 		"essential_total":    essentialTotal,
@@ -3484,8 +3617,9 @@ func (d *Domain) handleGetMainBudget(w http.ResponseWriter, r *http.Request) {
 			"monthly_bills_total":            monthlyBillsTotal,
 			"progressive_total":              progressiveTotal,
 			"variable_buckets_total":         variableBucketsTotal,
+			"annual_items_total":             sinkingAnnualTotal,
 			"sinking_funds_annual_total":     sinkingAnnualTotal,
-			"sinking_funds_monthly_prorated": sinkingMonthlyProrated,
+			"sinking_funds_monthly_prorated": 0.0,
 			"total_monthly_outgoing":         totalMonthlyOutgoing,
 			"monthly_net_income":             monthlyNetIncome,
 			"annual_bonuses":                 annualBonuses,

@@ -1477,7 +1477,7 @@ func TestPostgresE2E(t *testing.T) {
 	//     Weekly 5-Friday scaling, 5-weekend scaling, Budget Home persisting prior-month settlement,
 	//     manual settle/re-open, and auto-clear on large primary Checking debit (>= $1,000).
 	recWeeklyBill := doReq(http.MethodPost, "/api/bills",
-		`{"name":"Sample Weekly Groceries","item_kind":"variable_bucket","amount_type":"variable","cadence":"weekly","schedule_mode":"weekdays","schedule_weekdays":[5],"per_occurrence_amount":300,"expected_amount":1200,"match_pattern":"SAMPLE MARKET","match_min_amount":200,"match_max_amount":400,"match_day_tolerance":2}`)
+		`{"name":"Sample Weekly Groceries","item_kind":"variable_bucket","amount_type":"variable","cadence":"weekly","schedule_mode":"weekdays","schedule_weekdays":[5],"expected_amount":1000,"match_pattern":"SAMPLE MARKET","match_min_amount":200,"match_max_amount":400,"match_day_tolerance":2}`)
 	if recWeeklyBill.Code != http.StatusCreated {
 		t.Fatalf("POST weekly Friday variable bill failed: %d %s", recWeeklyBill.Code, recWeeklyBill.Body.String())
 	}
@@ -1504,8 +1504,9 @@ func TestPostgresE2E(t *testing.T) {
 	foundWeekendScaled := false
 	for _, vb := range octPayload.VariableBuckets {
 		if toString(vb["name"]) == "Sample Weekly Groceries" {
-			if toFloat(vb["expected_amount"]) != 1500 {
-				t.Fatalf("expected 5-Friday scaled $1500 in 2027-10, got %.2f (note=%s)",
+			// $1,000 4-week monthly budget = $250/Friday -> 5-Friday Oct 2027 = $1,250!
+			if toFloat(vb["expected_amount"]) != 1250 {
+				t.Fatalf("expected 5-Friday scaled $1250 in 2027-10, got %.2f (note=%s)",
 					toFloat(vb["expected_amount"]), toString(vb["scale_note"]))
 			}
 			foundWeeklyScaled = true
@@ -1674,6 +1675,36 @@ func TestPostgresE2E(t *testing.T) {
 	_ = json.NewDecoder(recFlowReset.Body).Decode(&resetResp)
 	if resetResp.Rules.CheckingCushion != 0 || resetResp.Rules.CCSurplusSplitPct != 100 || resetResp.Rules.SettlementDebitThreshold != 1000 {
 		t.Fatalf("expected reset flow rules to restore defaults, got %+v", resetResp.Rules)
+	}
+
+	// 13. Verify PR #22 features (migration 0024):
+	//     Annual due-month auto-injection (zero 1/12th sinking fund) + Unified AI /import session lifecycle
+	recAnnual := doReq(http.MethodPost, "/api/bills",
+		`{"name":"Sample Annual Property Tax","item_kind":"sinking_fund","cadence":"annual","expected_amount":2400,"due_month":3,"due_day":15}`)
+	if recAnnual.Code != http.StatusCreated {
+		t.Fatalf("POST annual bill failed: %d %s", recAnnual.Code, recAnnual.Body.String())
+	}
+	// Create March 2027 (due month) -> full $2400 injected; Create April 2027 (non-due month) -> NOT injected ($0!)
+	_ = doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-03"}`)
+	recMar := doReq(http.MethodGet, "/api/budget/month?month=2027-03", "")
+	var marPay struct {
+		RecurringBills []map[string]any `json:"recurring_bills"`
+	}
+	_ = json.NewDecoder(recMar.Body).Decode(&marPay)
+	foundMarAnnual := false
+	for _, b := range marPay.RecurringBills {
+		if toString(b["name"]) == "Sample Annual Property Tax" && toFloat(b["expected_amount"]) == 2400 {
+			foundMarAnnual = true
+		}
+	}
+	if !foundMarAnnual {
+		t.Fatalf("expected Sample Annual Property Tax ($2400) auto-injected into March 2027 bills")
+	}
+
+	_ = doReq(http.MethodPost, "/api/budget/month/create", `{"month":"2027-04"}`)
+	recApr := doReq(http.MethodGet, "/api/budget/month?month=2027-04", "")
+	if strings.Contains(recApr.Body.String(), "Sample Annual Property Tax") {
+		t.Fatalf("expected Sample Annual Property Tax to be absent ($0, no sinking fund) in non-due April 2027")
 	}
 }
 

@@ -83,6 +83,7 @@
 		is_paid: boolean;
 		paid_date: string | null;
 		due_day: number | null;
+		due_month?: number | null;
 		account_id: number | null;
 		account_label: string;
 		account_name: string;
@@ -212,7 +213,9 @@
 		expected_amount: number;
 		monthly_equivalent: number;
 		monthly_prorated?: number;
+		annual_total?: number;
 		due_day: number | null;
+		due_month?: number | null;
 		renewal_date: string | null;
 		account_id: number | null;
 		account_label: string;
@@ -263,6 +266,7 @@
 	interface MainBudgetResponse {
 		bills: MainBudgetItem[];
 		variable_buckets: MainBudgetItem[];
+		annual_items?: MainBudgetItem[];
 		sinking_funds: MainBudgetItem[];
 		income_sources: MainIncomeSource[];
 		essential_total: number;
@@ -277,6 +281,7 @@
 		totals: {
 			monthly_bills_total: number;
 			variable_buckets_total: number;
+			annual_items_total?: number;
 			sinking_funds_annual_total: number;
 			sinking_funds_monthly_prorated: number;
 			total_monthly_outgoing: number;
@@ -395,6 +400,7 @@
 	let lineActual = $state(0);
 	let lineUseActual = $state(false);
 	let lineDueDay = $state('');
+	let lineDueMonth = $state('');
 	let lineAccountId = $state('');
 	let lineFundingAccountId = $state('');
 	let lineCategoryId = $state('');
@@ -444,6 +450,7 @@
 	let billFlex = $state<CutFlexibility>('essential');
 	let billExpected = $state(0);
 	let billDueDay = $state('');
+	let billDueMonth = $state('');
 	let billAccountId = $state('');
 	let billFundingAccountId = $state('');
 	let billCategoryId = $state('');
@@ -574,8 +581,7 @@
 		const groups = new Map<string, AccountTotalTileItem>();
 		const allItems = [
 			...mainData.bills,
-			...mainData.variable_buckets,
-			...mainData.sinking_funds
+			...mainData.variable_buckets
 		];
 		for (const item of allItems) {
 			const fid = item.effective_funding_account_id ?? item.funding_account_id ?? item.account_id;
@@ -587,10 +593,7 @@
 				item.account_label ||
 				'Primary Checking';
 			const key = fid != null ? `id-${fid}` : `name-${name.toLowerCase()}`;
-			const amt =
-				item.item_kind === 'sinking_fund'
-					? Number(item.monthly_prorated ?? item.monthly_equivalent ?? 0)
-					: Number(item.monthly_equivalent || item.expected_amount || 0);
+			const amt = Number(item.monthly_equivalent || item.expected_amount || 0);
 			const existing = groups.get(key);
 			if (existing) {
 				existing.budgeted = Math.round((existing.budgeted + amt) * 100) / 100;
@@ -758,7 +761,7 @@
 	$effect(() => {
 		const tab = activeTab;
 		void appState.dataVersion;
-		if (tab === 'main') {
+		if (tab === 'main' || tab === 'annual') {
 			void loadMainBudget(Boolean(mainData));
 		} else if (tab.startsWith('alt:')) {
 			const id = Number(tab.slice(4));
@@ -897,6 +900,7 @@
 		lineActual = 0;
 		lineUseActual = false;
 		lineDueDay = '';
+		lineDueMonth = defaultKind === 'sinking_fund' ? String(Number(appState.month.split('-')[1]) || 1) : '';
 		lineAccountId = '';
 		lineFundingAccountId = '';
 		lineCategoryId = '';
@@ -928,6 +932,7 @@
 		lineActual = Number(line.actual_amount ?? line.expected_amount ?? 0);
 		lineUseActual = line.actual_amount != null;
 		lineDueDay = line.due_day != null ? String(line.due_day) : '';
+		lineDueMonth = line.due_month != null ? String(line.due_month) : '';
 		lineAccountId = line.account_id != null ? String(line.account_id) : '';
 		lineFundingAccountId =
 			line.funding_account_id != null
@@ -977,6 +982,7 @@
 				actual_amount: lineUseActual ? lineActual : null,
 				is_paid: lineIsPaid,
 				due_day: lineDueDay ? Number(lineDueDay) : null,
+				due_month: lineDueMonth ? Number(lineDueMonth) : null,
 				account_id: resolvedAcctId ? Number(resolvedAcctId) : null,
 				funding_account_id: lineFundingAccountId ? Number(lineFundingAccountId) : null,
 				account_label: selectedAcct ? selectedAcct.name : '',
@@ -1461,6 +1467,7 @@
 		billFlex = defaultKind === 'variable_bucket' ? 'sticky' : 'essential';
 		billExpected = 0;
 		billDueDay = defaultKind === 'bill' ? '1' : '';
+		billDueMonth = defaultKind === 'sinking_fund' ? String(Number(appState.month.split('-')[1]) || 1) : '';
 		billAccountId = '';
 		billFundingAccountId = '';
 		billCategoryId = '';
@@ -1489,6 +1496,12 @@
 		billFlex = item.cut_flexibility;
 		billExpected = Number(item.expected_amount ?? 0);
 		billDueDay = item.due_day != null ? String(item.due_day) : '';
+		billDueMonth =
+			item.due_month != null
+				? String(item.due_month)
+				: item.renewal_date && item.renewal_date.length >= 7
+					? String(Number(item.renewal_date.slice(5, 7)) || '')
+					: '';
 		billAccountId = item.account_id != null ? String(item.account_id) : '';
 		billFundingAccountId =
 			item.funding_account_id != null
@@ -1535,6 +1548,7 @@
 				cut_flexibility: billFlex,
 				expected_amount: billExpected,
 				due_day: billDueDay ? Number(billDueDay) : null,
+				due_month: billDueMonth ? Number(billDueMonth) : null,
 				account_id: resolvedBillAcctId ? Number(resolvedBillAcctId) : null,
 				funding_account_id: billFundingAccountId ? Number(billFundingAccountId) : null,
 				account_label: selectedAcct ? selectedAcct.name : '',
@@ -1795,8 +1809,18 @@
 
 	function kindLabel(kind: string): string {
 		if (kind === 'variable_bucket') return 'Variable';
-		if (kind === 'sinking_fund') return 'Sinking Fund';
+		if (kind === 'sinking_fund') return 'Annual';
 		return 'Fixed';
+	}
+
+	const MONTH_SHORT = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+	function dueMonthLabel(dm: number | null | undefined, renewalDate?: string | null): string {
+		if (dm && dm >= 1 && dm <= 12) return MONTH_SHORT[dm];
+		if (renewalDate && renewalDate.length >= 7) {
+			const m = Number(renewalDate.slice(5, 7));
+			if (m >= 1 && m <= 12) return MONTH_SHORT[m];
+		}
+		return 'Unset';
 	}
 
 	function flexLabel(flex: string): string {
@@ -1897,6 +1921,22 @@
 	<button
 		type="button"
 		role="tab"
+		aria-selected={activeTab === 'annual'}
+		class="budget-tab"
+		class:active={activeTab === 'annual'}
+		onclick={() => (activeTab = 'annual')}
+	>
+		Annual
+		{#if (mainData?.annual_items?.length ?? mainData?.sinking_funds?.length ?? 0) > 0}
+			<span class="dim num" style="font-size: 11px; margin-left: 4px;">
+				({mainData?.annual_items?.length ?? mainData?.sinking_funds?.length ?? 0})
+			</span>
+		{/if}
+	</button>
+
+	<button
+		type="button"
+		role="tab"
 		aria-selected={activeTab === 'flow'}
 		class="budget-tab"
 		class:active={activeTab === 'flow'}
@@ -1973,13 +2013,9 @@
 		</div>
 
 		<div class="month-actions">
-			<button
-				type="button"
-				class="btn btn-primary btn-sm"
-				onclick={() => appState.openIntake('paystub')}
-			>
-				+ Import Paystub
-			</button>
+			<a class="btn btn-primary btn-sm" href="/import">
+				+ Import Docs
+			</a>
 			<button
 				type="button"
 				class="btn btn-sm"
@@ -2070,16 +2106,12 @@
 			{#if monthData.preview}
 				<div class="preview-stats">
 					<div class="stat-pill">
-						<span class="dim">Fixed Items</span>
+						<span class="dim">Fixed &amp; Due Annual</span>
 						<strong class="num">{monthData.preview.recurring_bills.length}</strong>
 					</div>
 					<div class="stat-pill">
 						<span class="dim">Variable Items</span>
 						<strong class="num">{monthData.preview.variable_buckets.length}</strong>
-					</div>
-					<div class="stat-pill">
-						<span class="dim">Sinking Funds</span>
-						<strong class="num">{monthData.preview.sinking_funds.length}</strong>
 					</div>
 					<div class="stat-pill">
 						<span class="dim">Projected Monthly Total</span>
@@ -2088,7 +2120,7 @@
 				</div>
 
 				<div class="preview-list">
-					{#each [...monthData.preview.recurring_bills, ...monthData.preview.variable_buckets, ...monthData.preview.sinking_funds] as item (item.id)}
+					{#each [...monthData.preview.recurring_bills, ...monthData.preview.variable_buckets] as item (item.id)}
 						<div class="preview-row">
 							<div class="row" style="gap: 8px; min-width: 0;">
 								<strong>{item.name}</strong>
@@ -2096,7 +2128,7 @@
 								<span class="muted" style="font-size: 12px;">{item.account_name}</span>
 							</div>
 							<strong class="num">
-								{fmtMoney(item.monthly_prorated ?? item.expected_amount)}
+								{fmtMoney(item.expected_amount)}
 							</strong>
 						</div>
 					{/each}
@@ -2106,9 +2138,8 @@
 	{:else if monthData}
 		{@const monthTotalBudget =
 			(monthData.bills_expected_total ?? 0) +
-			(monthData.buckets_expected_total ?? 0) +
-			(monthData.sinking_funds_total ?? 0)}
-		<!-- Unified 4-KPI Summary Strip (Matches Main Budget & Alternates) -->
+			(monthData.buckets_expected_total ?? 0)}
+		<!-- Unified 4-KPI Summary Strip (Zero Monthly Sinking-Fund Math) -->
 		<section class="grid-kpi" aria-label="This Month Summary">
 			<div class="kpi-tile">
 				<span class="kpi-label">Fixed Items</span>
@@ -2129,11 +2160,11 @@
 			</div>
 
 			<div class="kpi-tile">
-				<span class="kpi-label">Annual Sinking (/12)</span>
-				<span class="kpi-value num">{fmtMoney(monthData.sinking_funds_total ?? 0)}</span>
+				<span class="kpi-label">Remaining This Month</span>
+				<span class="kpi-value num warn">{fmtMoney(monthData.remaining_this_month)}</span>
 				<div class="kpi-meta num">
-					<span>{monthData.sinking_funds.length} reserve items</span>
-					<span class="muted">Monthly prorated</span>
+					<span>Fixed {fmtMoney(monthData.unpaid_bills_total ?? 0, true)}</span>
+					<span>Var {fmtMoney(monthData.buckets_remaining_total ?? 0, true)}</span>
 				</div>
 			</div>
 
@@ -2141,7 +2172,7 @@
 				<span class="kpi-label">Total Monthly Budget</span>
 				<span class="kpi-value num">{fmtMoney(monthTotalBudget)}</span>
 				<div class="kpi-meta num">
-					<span>Remaining {fmtMoney(monthData.remaining_this_month)}</span>
+					<span>Paid &amp; spent tracked live</span>
 					<button type="button" class="btn btn-ghost btn-xs" onclick={() => (activeTab = 'home')}>
 						Home &amp; Surplus →
 					</button>
@@ -2648,25 +2679,197 @@
 					{/each}
 				</div>
 			{/if}
+		</section>
+	{/if}
 
-			{#if monthData.sinking_funds.length > 0}
-				<div class="sinking-sub">
-					<div class="row-between" style="margin-bottom: 8px;">
-						<strong style="font-size: 13px;" class="muted">
-							Sinking Funds (Monthly Reserve)
-						</strong>
-						<strong class="num" style="font-size: 13px;">
-							{fmtMoney(monthData.sinking_funds_total ?? 0)}/mo
-						</strong>
-					</div>
-					<div class="sinking-chips">
-						{#each monthData.sinking_funds as sf (sf.id)}
-							<div class="sinking-chip">
-								<span>{sf.name}</span>
-								<strong class="num">{fmtMoney(sf.expected_amount)}</strong>
-							</div>
-						{/each}
-					</div>
+<!-- =========================================================================
+     TAB 3B: ANNUAL BUDGET ITEMS (Due-Month Full Injection, Zero Sinking Fund)
+     ========================================================================= -->
+{:else if activeTab === 'annual'}
+	{@const annualList = mainData?.annual_items ?? mainData?.sinking_funds ?? []}
+	{@const curMonthNum = Number((appState.month || '').split('-')[1]) || 1}
+	{@const dueThisMonthItems = annualList.filter((it) => {
+		const dm =
+			it.due_month ??
+			(it.renewal_date && it.renewal_date.length >= 7 ? Number(it.renewal_date.slice(5, 7)) : null);
+		if (!dm) return false;
+		if (it.cadence === 'semi_annual') return dm === curMonthNum || ((dm + 5) % 12) + 1 === curMonthNum;
+		if (it.cadence === 'quarterly') return (curMonthNum - dm + 12) % 3 === 0;
+		return dm === curMonthNum;
+	})}
+	{@const dueThisMonthTotal = dueThisMonthItems.reduce((s, it) => s + Number(it.expected_amount || 0), 0)}
+
+	<div class="row-between">
+		<div>
+			<h2 style="margin: 0; font-size: 19px; letter-spacing: -0.02em;">Annual Budget Items</h2>
+			<p class="card-subtitle">
+				Paid in full in their due month only — automatically injected into that month&rsquo;s budget ($0 in non-due months, zero monthly sinking fund)
+			</p>
+		</div>
+		<button
+			type="button"
+			class="btn btn-primary btn-sm"
+			onclick={() => openAddMainModal('sinking_fund')}
+		>
+			+ Add Annual Item
+		</button>
+	</div>
+
+	{#if mainLoading && !mainData}
+		<div class="card">
+			<p class="muted" style="margin: 0;">Loading Annual Budget items…</p>
+		</div>
+	{:else if mainData}
+		<section class="grid-kpi" aria-label="Annual Budget Summary">
+			<div class="kpi-tile">
+				<span class="kpi-label">Annual Items</span>
+				<span class="kpi-value num">{annualList.length}</span>
+				<div class="kpi-meta">
+					<span>Annual, semi-annual &amp; quarterly</span>
+				</div>
+			</div>
+
+			<div class="kpi-tile">
+				<span class="kpi-label">Total Annual Cost</span>
+				<span class="kpi-value num">
+					{fmtMoney(mainData.totals.annual_items_total ?? mainData.totals.sinking_funds_annual_total)}
+				</span>
+				<div class="kpi-meta">
+					<span>Full yearly total (not prorated)</span>
+				</div>
+			</div>
+
+			<div class="kpi-tile accent">
+				<span class="kpi-label">Due in {monthLabel(appState.month)}</span>
+				<span class="kpi-value num" class:warn={dueThisMonthTotal > 0}>
+					{fmtMoney(dueThisMonthTotal)}
+				</span>
+				<div class="kpi-meta num">
+					<span>{dueThisMonthItems.length} {dueThisMonthItems.length === 1 ? 'item' : 'items'} auto-injected</span>
+				</div>
+			</div>
+
+			<div class="kpi-tile">
+				<span class="kpi-label">Due-Month Injection</span>
+				<span class="kpi-value num pos">Full Amount</span>
+				<div class="kpi-meta">
+					<span>$0 in non-due months</span>
+				</div>
+			</div>
+		</section>
+
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<h3 class="card-title">Scheduled Annual &amp; Periodic Expenses</h3>
+					<p class="card-subtitle">Set a Due Month to automatically inject the full amount into that month&rsquo;s sheet</p>
+				</div>
+				<button
+					type="button"
+					class="btn btn-sm"
+					onclick={() => openAddMainModal('sinking_fund')}
+				>
+					+ Add Annual Item
+				</button>
+			</div>
+
+			{#if annualList.length === 0}
+				<div class="empty-state">
+					No annual items configured yet. Click <strong>+ Add Annual Item</strong> for property taxes,
+					annual insurance, registrations, or memberships.
+				</div>
+			{:else}
+				<div class="table-wrap">
+					<table>
+						<colgroup>
+							<col style="width: 26%;" />
+							<col style="width: 14%;" />
+							<col style="width: 15%;" />
+							<col style="width: 12%;" />
+							<col style="width: 12%;" />
+							<col style="width: 11%;" />
+							<col style="width: 10%;" />
+						</colgroup>
+						<thead>
+							<tr>
+								<th>Item</th>
+								<th>Due Month</th>
+								<th>Account</th>
+								<th>Flexibility</th>
+								<th class="right">Full Amount</th>
+								<th>Link Health</th>
+								<th class="right">Actions</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each annualList as item (item.id)}
+								<tr class:row-amber={item.link_health === 'price_changed'}>
+									<td>
+										<div style="font-weight: 600;">{item.name}</div>
+										<div class="row" style="gap: 5px; margin-top: 2px;">
+											<span class="badge badge-sky">{cadenceLabel(item.cadence)}</span>
+											{#if item.notes}
+												<span class="dim" style="font-size: 11px;">{item.notes}</span>
+											{/if}
+										</div>
+									</td>
+									<td>
+										<span class="badge" class:badge-green={item.due_month != null || Boolean(item.renewal_date)}>
+											{dueMonthLabel(item.due_month, item.renewal_date)}{item.due_day ? ` ${item.due_day}` : ''}
+										</span>
+									</td>
+									<td>
+										<span class="acct-pill">{item.account_name || item.account_label || 'Primary Checking'}</span>
+									</td>
+									<td>
+										<span
+											class="badge"
+											class:badge-violet={item.cut_flexibility === 'easy_to_cut'}
+											class:badge-amber={item.cut_flexibility === 'sticky'}
+										>
+											{flexLabel(item.cut_flexibility)}
+										</span>
+									</td>
+									<td class="right num" style="font-weight: 700;">
+										{fmtMoney(item.expected_amount)}
+									</td>
+									<td>
+										{#if item.link_health === 'linked_seen'}
+											<span class="link-seen">
+												<span class="status-dot green"></span>
+												Seen
+											</span>
+										{:else}
+											<button
+												type="button"
+												class="btn btn-xs link-cta"
+												onclick={() => openMainLinkModal(item)}
+											>
+												Link
+											</button>
+										{/if}
+									</td>
+									<td class="right" style="white-space: nowrap;">
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs"
+											onclick={() => openEditMainModal(item)}
+										>
+											Edit
+										</button>
+										<button
+											type="button"
+											class="btn btn-ghost btn-xs neg"
+											disabled={busyBillId === item.id}
+											onclick={() => deleteMainItem(item)}
+										>
+											Del
+										</button>
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
 				</div>
 			{/if}
 		</section>
@@ -2680,7 +2883,7 @@
 		<div>
 			<h2 style="margin: 0; font-size: 19px; letter-spacing: -0.02em;">Main Budget Template</h2>
 			<p class="card-subtitle">
-				Recurring bills, variable buckets, annual sinking funds &amp; Ledger link health
+				Fixed obligations, variable spending envelopes &amp; Ledger link health
 			</p>
 		</div>
 		<div class="row">
@@ -2733,11 +2936,13 @@
 			</div>
 
 			<div class="kpi-tile">
-				<span class="kpi-label">Annual Sinking (/12)</span>
-				<span class="kpi-value num">{fmtMoney(mainData.totals.sinking_funds_monthly_prorated)}</span>
+				<span class="kpi-label">Total Monthly Outgoing</span>
+				<span class="kpi-value num">{fmtMoney(mainData.totals.total_monthly_outgoing)}</span>
 				<div class="kpi-meta num">
-					<span>Annual {fmtMoney(mainData.totals.sinking_funds_annual_total, true)}</span>
-					<span>{mainData.sinking_funds.length} items</span>
+					<span>Fixed + Variable</span>
+					<button type="button" class="btn btn-ghost btn-xs" onclick={() => (activeTab = 'annual')}>
+						Annual ({mainData.sinking_funds.length}) →
+					</button>
 				</div>
 			</div>
 
@@ -3042,154 +3247,7 @@
 			{/if}
 		</section>
 
-		<!-- Section C: Annual / Sinking Funds -->
-		<section class="card">
-			<div class="card-header">
-				<div>
-					<h3 class="card-title">Annual &amp; Sinking Funds</h3>
-					<p class="card-subtitle">Non-monthly bills prorated into your monthly cashflow</p>
-				</div>
-				<button
-					type="button"
-					class="btn btn-sm"
-					onclick={() => openAddMainModal('sinking_fund')}
-				>
-					+ Add Sinking Fund
-				</button>
-			</div>
-
-			{#if mainData.sinking_funds.length === 0}
-				<div class="empty-state">No annual or sinking fund items yet.</div>
-			{:else}
-				<div class="table-wrap">
-					<table>
-						<colgroup>
-							<col style="width: 24%;" />
-							<col style="width: 14%;" />
-							<col style="width: 11%;" />
-							<col style="width: 11%;" />
-							<col style="width: 11%;" />
-							<col style="width: 15%;" />
-							<col style="width: 14%;" />
-						</colgroup>
-						<thead>
-							<tr>
-								<th>Item</th>
-								<th>Account</th>
-								<th>Flexibility</th>
-								<th class="right">Amount</th>
-								<th class="right">Monthly (/12)</th>
-								<th>Ledger Link Health</th>
-								<th class="right">Actions</th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each mainData.sinking_funds as item (item.id)}
-								<tr class:row-amber={item.link_health === 'price_changed'}>
-									<td>
-										<div class="row" style="gap: 6px;">
-											<span style="font-weight: 600;">{item.name}</span>
-											{#if item.group_all_matches}
-												<span class="badge badge-sky">Grouped</span>
-											{/if}
-										</div>
-										<div class="row" style="gap: 6px; margin-top: 2px;">
-											<span class="badge">Sinking Fund</span>
-											<span class="dim" style="font-size: 11.5px;">{cadenceLabel(item.cadence)}</span>
-										</div>
-									</td>
-									<td>
-										<span class="acct-pill">{item.account_name || item.account_label || 'Unassigned'}</span>
-									</td>
-									<td>
-										<span
-											class="badge"
-											class:badge-violet={item.cut_flexibility === 'easy_to_cut'}
-											class:badge-amber={item.cut_flexibility === 'sticky'}
-										>
-											{flexLabel(item.cut_flexibility)}
-										</span>
-									</td>
-									<td class="right num">{fmtMoney(item.expected_amount)}</td>
-									<td class="right num" style="font-weight: 700;">
-										{fmtMoney(item.monthly_prorated ?? item.monthly_equivalent)}
-									</td>
-									<td>
-										{#if item.link_health === 'price_changed'}
-											<div class="row" style="gap: 6px;">
-												<span class="badge badge-amber num">
-													{fmtMoney(item.previous_expected_amount ?? 0)} → {fmtMoney(item.expected_amount)}
-												</span>
-												<button
-													type="button"
-													class="btn btn-primary btn-xs"
-													disabled={busyBillId === item.id}
-													onclick={() => acknowledgePrice(item)}
-												>
-													OK
-												</button>
-												<button
-													type="button"
-													class="btn btn-xs"
-													disabled={busyBillId === item.id}
-													onclick={() => revertPrice(item)}
-												>
-													Revert
-												</button>
-											</div>
-										{:else if item.link_health === 'linked_seen'}
-											<span class="link-seen">
-												<span class="status-dot green"></span>
-												<span class="num">
-													Seen {fmtDate(item.last_seen_tx_date || item.last_seen_at)}
-												</span>
-											</span>
-										{:else}
-											<button
-												type="button"
-												class="btn btn-xs link-cta"
-												onclick={() => openMainLinkModal(item)}
-											>
-												Link to Ledger
-											</button>
-										{/if}
-									</td>
-									<td class="right" style="white-space: nowrap;">
-										{#if item.link_health !== 'unlinked'}
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs"
-												title="Link ledger transactions"
-												onclick={() => openMainLinkModal(item)}
-											>
-												Link
-											</button>
-										{/if}
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs"
-											onclick={() => openEditMainModal(item)}
-										>
-											Edit
-										</button>
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs neg"
-											disabled={busyBillId === item.id}
-											onclick={() => deleteMainItem(item)}
-										>
-											Del
-										</button>
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-		</section>
-
-		<!-- Section D: Expected Paychecks -->
+		<!-- Section D: Expected Paychecks (Annual items now live in the dedicated Annual tab) -->
 		<section class="card">
 			<div class="card-header">
 				<div>
@@ -3553,7 +3611,7 @@
 					>
 						<option value="bill">Fixed Bill / Expense</option>
 						<option value="variable_bucket">Variable Item</option>
-						<option value="sinking_fund">Sinking Fund</option>
+						<option value="sinking_fund">Annual / Periodic</option>
 					</select>
 				</div>
 				<div class="field">
@@ -3574,6 +3632,7 @@
 				bind:expectedAmount={lineExpected}
 				bind:perOccurrenceAmount={linePerOccurrence}
 				bind:dueDay={lineDueDay}
+				bind:dueMonth={lineDueMonth}
 				bind:scheduleMode={lineScheduleMode}
 				bind:scheduleWeekdays={lineScheduleWeekdays}
 				bind:scheduleNth={lineScheduleNth}
@@ -3584,9 +3643,11 @@
 				bind:matchDayTolerance={lineMatchDayTolerance}
 			/>
 
-			<div class="form-row">
+			<div class="form-row form-row-aligned">
 				<div class="field">
-					<label for="line-funding-acct">Funding Account</label>
+					<div class="field-head-aligned">
+						<label for="line-funding-acct">Funding Account</label>
+					</div>
 					<select id="line-funding-acct" bind:value={lineFundingAccountId}>
 						<option value="">Default (Primary Checking)</option>
 						{#each accounts as a (a.id)}
@@ -3597,7 +3658,7 @@
 					</select>
 				</div>
 				<div class="field">
-					<div class="row-between" style="gap: 6px;">
+					<div class="field-head-aligned">
 						<label for="line-cat">Category</label>
 						<CategoryQuickAdd
 							{categories}
@@ -3716,7 +3777,7 @@
 					>
 						<option value="bill">Fixed Bill / Expense</option>
 						<option value="variable_bucket">Variable Item</option>
-						<option value="sinking_fund">Sinking Fund</option>
+						<option value="sinking_fund">Annual / Periodic</option>
 					</select>
 				</div>
 				<div class="field">
@@ -3737,6 +3798,7 @@
 				bind:expectedAmount={billExpected}
 				bind:perOccurrenceAmount={billPerOccurrence}
 				bind:dueDay={billDueDay}
+				bind:dueMonth={billDueMonth}
 				bind:scheduleMode={billScheduleMode}
 				bind:scheduleWeekdays={billScheduleWeekdays}
 				bind:scheduleNth={billScheduleNth}
@@ -3747,9 +3809,11 @@
 				bind:matchDayTolerance={billMatchDayTolerance}
 			/>
 
-			<div class="form-row">
+			<div class="form-row form-row-aligned">
 				<div class="field">
-					<label for="bill-funding-acct">Funding Account</label>
+					<div class="field-head-aligned">
+						<label for="bill-funding-acct">Funding Account</label>
+					</div>
 					<select id="bill-funding-acct" bind:value={billFundingAccountId}>
 						<option value="">Default (Primary Checking)</option>
 						{#each accounts as a (a.id)}
@@ -3760,7 +3824,7 @@
 					</select>
 				</div>
 				<div class="field">
-					<div class="row-between" style="gap: 6px;">
+					<div class="field-head-aligned">
 						<label for="bill-cat">Category</label>
 						<CategoryQuickAdd
 							{categories}
@@ -4246,7 +4310,7 @@
 					<select id="ai-kind" bind:value={altItemKind}>
 						<option value="bill">Fixed</option>
 						<option value="variable_bucket">Variable</option>
-						<option value="sinking_fund">Sinking Fund</option>
+						<option value="sinking_fund">Annual</option>
 					</select>
 				</div>
 				<div class="field">
@@ -4335,7 +4399,7 @@
 			</div>
 			<p class="muted" style="margin: 0; font-size: 13.5px;">
 				Your current Main Budget will be automatically archived as a dated backup snapshot before
-				replacing active recurring bills, variable buckets, and sinking funds with the enabled items
+				replacing active fixed, variable, and annual budget items with the enabled items
 				in <strong>{altDetail.alternate.name}</strong>.
 			</p>
 			<div class="banner banner-sky" style="font-size: 13px;">
@@ -4371,6 +4435,23 @@
 
 <style>
 	/* Scrollable Tab Bar (mobile-friendly) */
+	.form-row-aligned {
+		align-items: end;
+	}
+
+	.field-head-aligned {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
+		min-height: 26px;
+		margin-bottom: 4px;
+	}
+
+	.field-head-aligned label {
+		margin-bottom: 0;
+	}
+
 	.budget-tabs-scroll {
 		display: flex;
 		align-items: center;

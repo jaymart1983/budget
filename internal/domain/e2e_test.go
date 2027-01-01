@@ -1845,6 +1845,10 @@ func TestPostgresE2E(t *testing.T) {
 	if recTaxYears.Code != http.StatusOK || !strings.Contains(recTaxYears.Body.String(), `"default_year":2026`) {
 		t.Fatalf("GET /api/taxes/years expected default_year 2026, got %d %s", recTaxYears.Code, recTaxYears.Body.String())
 	}
+	recTaxPatch := doReq(http.MethodPatch, "/api/taxes/2026", `{"filing_status":"married_filing_jointly","dependents_count":2,"target_federal_refund":850,"target_state_refund":400,"never_owe":true,"about_narrative":"Expected bonus and mid-year relocation."}`)
+	if recTaxPatch.Code != http.StatusOK || !strings.Contains(recTaxPatch.Body.String(), `"filing_status":"mfj"`) || !strings.Contains(recTaxPatch.Body.String(), "Expected bonus") {
+		t.Fatalf("PATCH /api/taxes/2026 failed: %d %s", recTaxPatch.Code, recTaxPatch.Body.String())
+	}
 	recTaxState := doReq(http.MethodPost, "/api/taxes/2026/states", `{"state_code":"CO","residency_type":"part_year","start_date":"2026-01-01","end_date":"2026-06-30","is_estimated_dates":true}`)
 	if recTaxState.Code != http.StatusOK || !strings.Contains(recTaxState.Body.String(), `"CO"`) {
 		t.Fatalf("POST /api/taxes/2026/states failed: %d %s", recTaxState.Code, recTaxState.Body.String())

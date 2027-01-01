@@ -211,3 +211,31 @@ func TestBuildTaxTXFExport(t *testing.T) {
 		t.Fatalf("expected $0 lines omitted from TXF export")
 	}
 }
+
+func TestNormalizeTaxFilingStatus(t *testing.T) {
+	cases := []struct {
+		raw      string
+		fallback string
+		want     string
+	}{
+		{"mfj", "", "mfj"},
+		{"  MFJ  ", "", "mfj"},
+		{"married_filing_jointly", "", "mfj"},
+		{"Married Filing Jointly", "", "mfj"},
+		{"\"mfj\"", "", "mfj"},
+		{"single", "", "single"},
+		{"Single", "", "single"},
+		{"married_filing_separately", "", "mfs"},
+		{"Married Filing Separately", "", "mfs"},
+		{"head_of_household", "", "hoh"},
+		{"Head of Household", "", "hoh"},
+		{"", "hoh", "hoh"},
+		{"", "", "mfj"},
+		{"unknown_value", "single", "single"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeTaxFilingStatus(tc.raw, tc.fallback); got != tc.want {
+			t.Fatalf("NormalizeTaxFilingStatus(%q, %q) = %q, want %q", tc.raw, tc.fallback, got, tc.want)
+		}
+	}
+}

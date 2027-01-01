@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { AiChatComposer, type AiComposerModel } from '@mwap/ui';
 	import { apiFetch, ApiError, fmtDateTime, fmtMoney } from '$lib/api';
+	import SafeChatMarkdown from '$lib/components/SafeChatMarkdown.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	// -------------------------------------------------------------------------
@@ -37,17 +38,6 @@
 		title: string;
 		status: 'estimated' | 'verified' | string;
 		lines: TaxFormLine[];
-	}
-
-	interface TaxLifeEvent {
-		id: string;
-		type: 'move' | 'job_income' | 'home' | 'dependent' | 'deduction' | 'other' | string;
-		title: string;
-		date: string;
-		is_estimated: boolean;
-		from_state?: string;
-		to_state?: string;
-		notes?: string;
 	}
 
 	interface TaxYearStateDTO {
@@ -89,6 +79,8 @@
 		content: string;
 		actions_applied?: string[];
 		created_at: string;
+		isError?: boolean;
+		retryPrompt?: string;
 	}
 
 	interface TaxVerificationStatus {
@@ -121,13 +113,12 @@
 		tax_year: number;
 		status: 'planning' | 'preparing' | 'filed';
 		filed_at?: string | null;
-		filing_status: 'mfj' | 'single' | 'mfs' | 'hoh';
+		filing_status: 'mfj' | 'single' | 'mfs' | 'hoh' | string;
 		dependents_count: number;
 		target_federal_refund: number;
 		target_state_refund: number;
 		never_owe: boolean;
 		about_narrative: string;
-		life_events: TaxLifeEvent[];
 		home_cards: TaxHomeCard[];
 		federal_forms: TaxFormDTO[];
 		federal_verified: boolean;
@@ -230,22 +221,46 @@
 	let addStateTarget = $state(500);
 	let savingState = $state(false);
 
-	// About & Life Events
+	// About & Targets
 	let aboutFilingStatus = $state<'mfj' | 'single' | 'mfs' | 'hoh'>('mfj');
 	let aboutDependents = $state(0);
 	let aboutTargetFed = $state(1000);
 	let aboutTargetState = $state(500);
 	let aboutNeverOwe = $state(true);
 	let aboutNarrative = $state('');
-	let lifeEventsDraft = $state<TaxLifeEvent[]>([]);
 	let savingAbout = $state(false);
-	let evType = $state<'move' | 'job_income' | 'home' | 'dependent' | 'deduction' | 'other'>('move');
-	let evTitle = $state('');
-	let evDate = $state('');
-	let evEstimated = $state(true);
-	let evFromState = $state('');
-	let evToState = $state('');
-	let evNotes = $state('');
+	let cpaThreadEl = $state<HTMLDivElement | null>(null);
+
+	function normalizeFilingStatus(raw: string | null | undefined): 'mfj' | 'single' | 'mfs' | 'hoh' {
+		const s = (raw ?? '')
+			.trim()
+			.replace(/^["']|["']$/g, '')
+			.toLowerCase()
+			.replace(/[-\s]+/g, '_');
+		if (s === 'mfj' || s === 'married_filing_jointly' || s === 'married_jointly' || s === 'joint') {
+			return 'mfj';
+		}
+		if (s === 'single' || s === 's' || s === 'individual') {
+			return 'single';
+		}
+		if (s === 'mfs' || s === 'married_filing_separately' || s === 'married_separately') {
+			return 'mfs';
+		}
+		if (s === 'hoh' || s === 'head_of_household' || s === 'head_household') {
+			return 'hoh';
+		}
+		return 'mfj';
+	}
+
+	async function scrollChatToBottom(smooth = false) {
+		await tick();
+		if (cpaThreadEl) {
+			cpaThreadEl.scrollTo({
+				top: cpaThreadEl.scrollHeight,
+				behavior: smooth ? 'smooth' : 'auto'
+			});
+		}
+	}
 
 	// Files & Upload
 	let scanningAccounts = $state(false);
@@ -276,19 +291,19 @@
 		if (typeof res.ai_enabled === 'boolean') aiEnabled = res.ai_enabled;
 
 		federalFormsDraft = structuredClone(res.year.federal_forms ?? []);
-		aboutFilingStatus = res.year.filing_status || 'mfj';
+		aboutFilingStatus = normalizeFilingStatus(res.year.filing_status);
 		aboutDependents = Number(res.year.dependents_count || 0);
 		aboutTargetFed = Number(res.year.target_federal_refund ?? 1000);
 		aboutTargetState = Number(res.year.target_state_refund ?? 500);
 		aboutNeverOwe = res.year.never_owe !== false;
 		aboutNarrative = res.year.about_narrative || '';
-		lifeEventsDraft = structuredClone(res.year.life_events ?? []);
 
 		if (states.length > 0 && !states.some((s) => s.state_code === activeStateCode)) {
 			activeStateCode = states[0].state_code;
 		} else if (states.length === 0) {
 			activeStateCode = '';
 		}
+		void scrollChatToBottom(false);
 	}
 
 	async function loadYearsList(preserveSelection = false) {
@@ -375,13 +390,28 @@
 	}
 
 	// -------------------------------------------------------------------------
-	// AI CPA Chat
+	// AI CPA Chat (Instant Optimistic Bubble + Thinking Indicator)
 	// -------------------------------------------------------------------------
 	async function sendCPAChat(payload: { text: string; attachments: File[]; model: string }) {
 		const msg = payload.text.trim();
 		if (!msg || sendingChat) return;
-		sendingChat = true;
+
+		// Instant 0ms UX: clear composer, append optimistic user bubble, show thinking indicator
 		chatInput = '';
+		sendingChat = true;
+		const optimisticId = -Date.now();
+		messages = [
+			...messages.filter((m) => !m.isError),
+			{
+				id: optimisticId,
+				role: 'user',
+				content: msg,
+				actions_applied: [],
+				created_at: new Date().toISOString()
+			}
+		];
+		await scrollChatToBottom(true);
+
 		try {
 			const res = await apiFetch<TaxWorkspaceResponse & { actions_applied?: string[] }>(
 				`/api/taxes/${activeYear}/chat`,
@@ -391,13 +421,27 @@
 				}
 			);
 			hydrateWorkspace(res);
+			await scrollChatToBottom(true);
 			await loadYearsList(true);
 			if (res.actions_applied && res.actions_applied.length > 0) {
 				appState.notify(`AI CPA applied ${res.actions_applied.length} update(s) to ${activeYear}`);
 			}
 		} catch (err) {
-			chatInput = msg;
-			appState.notify(err instanceof ApiError ? err.detail : 'AI CPA request failed', 'err');
+			const detail = err instanceof ApiError ? err.detail : 'AI CPA request failed';
+			messages = [
+				...messages,
+				{
+					id: optimisticId - 1,
+					role: 'assistant',
+					content: `Could not reach your ${activeYear} AI CPA (${detail}). Click **Retry** below or adjust your message.`,
+					actions_applied: [],
+					created_at: new Date().toISOString(),
+					isError: true,
+					retryPrompt: msg
+				}
+			];
+			await scrollChatToBottom(true);
+			appState.notify(detail, 'err');
 		} finally {
 			sendingChat = false;
 		}
@@ -576,46 +620,22 @@
 	}
 
 	// -------------------------------------------------------------------------
-	// About & Life Events Actions
+	// About & Targets Actions
 	// -------------------------------------------------------------------------
-	function addLifeEvent(e: SubmitEvent) {
-		e.preventDefault();
-		if (!evTitle.trim()) return;
-		lifeEventsDraft = [
-			...lifeEventsDraft,
-			{
-				id: `ev_${Date.now().toString(36)}`,
-				type: evType,
-				title: evTitle.trim(),
-				date: evDate,
-				is_estimated: evEstimated,
-				from_state: evType === 'move' ? evFromState.toUpperCase() : undefined,
-				to_state: evType === 'move' ? evToState.toUpperCase() : undefined,
-				notes: evNotes.trim()
-			}
-		];
-		evTitle = '';
-		evDate = '';
-		evNotes = '';
-	}
-
-	function removeLifeEvent(id: string) {
-		lifeEventsDraft = lifeEventsDraft.filter((e) => e.id !== id);
-	}
-
 	async function saveAboutSection(andAskCPA = false) {
 		savingAbout = true;
+		const normalizedFS = normalizeFilingStatus(aboutFilingStatus);
+		aboutFilingStatus = normalizedFS;
 		try {
 			const res = await apiFetch<TaxWorkspaceResponse>(`/api/taxes/${activeYear}`, {
 				method: 'PATCH',
 				body: JSON.stringify({
-					filing_status: aboutFilingStatus,
-					dependents_count: Number(aboutDependents) || 0,
+					filing_status: normalizedFS,
+					dependents_count: Math.max(0, Number(aboutDependents) || 0),
 					target_federal_refund: Number(aboutTargetFed) || 0,
 					target_state_refund: Number(aboutTargetState) || 0,
 					never_owe: aboutNeverOwe,
-					about_narrative: aboutNarrative,
-					life_events: lifeEventsDraft
+					about_narrative: aboutNarrative
 				})
 			});
 			hydrateWorkspace(res);
@@ -623,7 +643,7 @@
 			appState.notify(`Saved ${activeYear} About & tax targets`);
 			if (andAskCPA) {
 				await triggerQuickCPAPrompt(
-					`I updated our ${activeYear} About narrative, life events, and refund targets (Federal target $${aboutTargetFed}, State target $${aboutTargetState}, Never Owe: ${aboutNeverOwe}). Please recalculate Federal Form 1040, update/add any required State returns for moves, update Home cards, and give W-4 recommendations.`
+					`I updated our ${activeYear} About narrative and refund targets (Filing ${normalizedFS.toUpperCase()}, ${aboutDependents} dependent(s), Federal target $${aboutTargetFed}, State target $${aboutTargetState}, Never Owe: ${aboutNeverOwe}). Please recalculate Federal Form 1040, update/add any required State returns mentioned in our narrative, update Home cards, and give W-4 recommendations.`
 				);
 			}
 		} catch (err) {
@@ -778,7 +798,7 @@
 	});
 </script>
 
-<div class="stack taxes-page" style="gap: 16px;">
+<div class="stack taxes-page" class:home-locked={activeTab === 'home'}>
 	<!-- Top Year Tabs Bar (Left = Newest/Next Year -> Right = Older/Filed Years) -->
 	<section class="card card-compact year-bar-card">
 		<div class="row-between" style="flex-wrap: wrap; gap: 10px;">
@@ -939,8 +959,8 @@
 		<!-- ================================================================= -->
 		{#if activeTab === 'home'}
 			<div class="taxes-home-grid">
-				<!-- Left Column: AI-Configurable Cards + Live Readiness Card -->
-				<div class="stack" style="gap: 12px;">
+				<!-- Left Column: Independently Scrollable AI-Configurable Cards -->
+				<div class="stack taxes-home-cards-col" style="gap: 12px;">
 					<!-- Always-Live Readiness Progress Card -->
 					<section class="card stack" style="gap: 8px;">
 						<div class="row-between">
@@ -1025,58 +1045,60 @@
 					{/each}
 				</div>
 
-				<!-- Right Column: Year-Scoped AI CPA Thread (<AiChatComposer />) -->
-				<aside class="card stack cpa-chat-panel" aria-label="AI CPA Chat Thread">
-					<div class="row-between" style="gap: 8px;">
-						<div>
-							<h3 class="card-title">{activeYear} AI CPA Command Thread</h3>
-							<p class="card-subtitle">
-								Live access to Budget accounts, income, transactions, life events &amp; tax forms
-							</p>
+				<!-- Right Column: Viewport-Locked Year-Scoped AI CPA Thread (<AiChatComposer />) -->
+				<aside class="card cpa-chat-panel" aria-label="AI CPA Chat Thread">
+					<div class="cpa-chat-head">
+						<div class="row-between" style="gap: 8px;">
+							<div>
+								<h3 class="card-title">{activeYear} AI CPA Command Thread</h3>
+								<p class="card-subtitle">
+									Live access to Budget accounts, income, transactions, About narrative &amp; tax forms
+								</p>
+							</div>
+							<span class={aiEnabled ? 'badge badge-green' : 'badge badge-amber'}>
+								{aiEnabled ? 'AI Ready' : 'AI Unconfigured'}
+							</span>
 						</div>
-						<span class={aiEnabled ? 'badge badge-green' : 'badge badge-amber'}>
-							{aiEnabled ? 'AI Ready' : 'AI Unconfigured'}
-						</span>
+
+						<div class="row" style="gap: 6px; flex-wrap: wrap;">
+							<button
+								type="button"
+								class="chip"
+								disabled={sendingChat}
+								onclick={() =>
+									triggerQuickCPAPrompt(
+										`Analyze our ${activeYear} household income and recommend W-4 withholding adjustments to target a ~$${aboutTargetFed} Federal refund without owing.`
+									)}
+							>
+								Optimize W-4
+							</button>
+							<button
+								type="button"
+								class="chip"
+								disabled={sendingChat}
+								onclick={() =>
+									triggerQuickCPAPrompt(
+										`Recalculate ${activeYear} Federal Form 1040 and any State returns from our live Budget accounts, income sources, and YTD transactions, and update the Home cards.`
+									)}
+							>
+								Recalculate From Budget
+							</button>
+							<button
+								type="button"
+								class="chip"
+								disabled={sendingChat}
+								onclick={() =>
+									triggerQuickCPAPrompt(
+										`Identify the highest-impact ${activeYear} tax minimization opportunities (401k, HSA, 529, SALT, deductions, credits) and add a summary card to Home.`
+									)}
+							>
+								Find Tax Savings
+							</button>
+						</div>
 					</div>
 
-					<div class="row" style="gap: 6px; flex-wrap: wrap;">
-						<button
-							type="button"
-							class="chip"
-							disabled={sendingChat}
-							onclick={() =>
-								triggerQuickCPAPrompt(
-									`Analyze our ${activeYear} household income and recommend W-4 withholding adjustments to target a ~$${aboutTargetFed} Federal refund without owing.`
-								)}
-						>
-							Optimize W-4
-						</button>
-						<button
-							type="button"
-							class="chip"
-							disabled={sendingChat}
-							onclick={() =>
-								triggerQuickCPAPrompt(
-									`Recalculate ${activeYear} Federal Form 1040 and any State returns from our live Budget accounts, income sources, and YTD transactions, and update the Home cards.`
-								)}
-						>
-							Recalculate From Budget
-						</button>
-						<button
-							type="button"
-							class="chip"
-							disabled={sendingChat}
-							onclick={() =>
-								triggerQuickCPAPrompt(
-									`Identify the highest-impact ${activeYear} tax minimization opportunities (401k, HSA, 529, SALT, deductions, credits) and add a summary card to Home.`
-								)}
-						>
-							Find Tax Savings
-						</button>
-					</div>
-
-					<div class="cpa-thread">
-						{#if messages.length === 0}
+					<div class="cpa-thread" bind:this={cpaThreadEl}>
+						{#if messages.length === 0 && !sendingChat}
 							<div class="empty-state" style="font-size: 12.5px;">
 								Ask your {activeYear} AI CPA anything — e.g. calibrate W-4 withholding, model a
 								mid-year state move, estimate Federal &amp; State lines from Budget data, or customize
@@ -1084,14 +1106,23 @@
 							</div>
 						{:else}
 							{#each messages as m (m.id)}
-								<div class="cpa-bubble" class:user={m.role === 'user'} class:assistant={m.role !== 'user'}>
+								<div
+									class="cpa-bubble"
+									class:user={m.role === 'user'}
+									class:assistant={m.role !== 'user'}
+									class:error-bubble={Boolean(m.isError)}
+								>
 									<div class="row-between" style="gap: 6px; margin-bottom: 4px;">
 										<strong style="font-size: 11.5px;">
 											{m.role === 'user' ? 'You' : `${activeYear} AI CPA`}
 										</strong>
 										<span class="dim" style="font-size: 10.5px;">{fmtDateTime(m.created_at)}</span>
 									</div>
-									<div class="cpa-msg-body">{m.content}</div>
+									{#if m.role === 'user'}
+										<div class="cpa-msg-body">{m.content}</div>
+									{:else}
+										<SafeChatMarkdown content={m.content} />
+									{/if}
 									{#if m.actions_applied && m.actions_applied.length > 0}
 										<div class="row" style="gap: 4px; flex-wrap: wrap; margin-top: 6px;">
 											{#each m.actions_applied as act, idx (`${m.id}-a-${idx}`)}
@@ -1099,20 +1130,54 @@
 											{/each}
 										</div>
 									{/if}
+									{#if m.isError && m.retryPrompt}
+										<div style="margin-top: 6px;">
+											<button
+												type="button"
+												class="btn btn-xs"
+												disabled={sendingChat}
+												onclick={() =>
+													sendCPAChat({
+														text: m.retryPrompt ?? '',
+														attachments: [],
+														model: 'agy-cpa'
+													})}
+											>
+												Retry
+											</button>
+										</div>
+									{/if}
 								</div>
 							{/each}
 						{/if}
+
+						{#if sendingChat}
+							<div class="cpa-bubble assistant cpa-thinking-bubble" role="status" aria-live="polite">
+								<div class="row-between" style="gap: 6px; margin-bottom: 4px;">
+									<strong style="font-size: 11.5px;">{activeYear} AI CPA</strong>
+									<span class="dim" style="font-size: 10.5px;">Thinking…</span>
+								</div>
+								<div class="cpa-thinking-row">
+									<span class="thinking-dots" aria-hidden="true">
+										<span></span><span></span><span></span>
+									</span>
+									<span>AI CPA is reviewing your budget &amp; tax forms…</span>
+								</div>
+							</div>
+						{/if}
 					</div>
 
-					<AiChatComposer
-						bind:value={chatInput}
-						placeholder={`Ask your ${activeYear} AI CPA to update forms, add states, tune W-4, or model scenarios…`}
-						loading={sendingChat}
-						models={cpaModels}
-						allowAttachments={false}
-						ariaLabel={`Ask ${activeYear} AI CPA`}
-						onSend={sendCPAChat}
-					/>
+					<div class="cpa-composer-wrap">
+						<AiChatComposer
+							bind:value={chatInput}
+							placeholder={`Ask your ${activeYear} AI CPA to update forms, add states, tune W-4, or model scenarios…`}
+							loading={sendingChat}
+							models={cpaModels}
+							allowAttachments={false}
+							ariaLabel={`Ask ${activeYear} AI CPA`}
+							onSend={sendCPAChat}
+						/>
+					</div>
 				</aside>
 			</div>
 
@@ -1475,7 +1540,7 @@
 			</section>
 
 		<!-- ================================================================= -->
-		<!-- TAB 4: ABOUT (Targets, Never-Owe, Narrative & Life Events)        -->
+		<!-- TAB 4: ABOUT (Filing Status, Refund Targets, Never-Owe & Story)   -->
 		<!-- ================================================================= -->
 		{:else if activeTab === 'about'}
 			<section class="card stack" style="gap: 16px;">
@@ -1483,7 +1548,7 @@
 					<div>
 						<h3 class="card-title">About Our {activeYear} Tax Year</h3>
 						<p class="card-subtitle">
-							Configure refund targets, Never-Owe guard, filing status, narrative context, and life events
+							Configure filing status, dependents, refund targets, Never-Owe guard, and natural narrative context for your {activeYear} AI CPA
 						</p>
 					</div>
 					<div class="row" style="gap: 8px; flex-wrap: wrap;">
@@ -1536,108 +1601,18 @@
 					<span class="dim">(Bias W-4 withholding recommendations so you never owe at filing)</span>
 				</label>
 
-				<label class="stack" style="gap: 4px; font-size: 12.5px;">
-					<span class="muted">About Our Year (Context for AI CPA)</span>
+				<label class="stack" style="gap: 6px; font-size: 13px;">
+					<span style="font-weight: 600;">About Our Year</span>
+					<span class="dim" style="font-size: 12px;">
+						Write naturally in plain English — this narrative is passed directly to your {activeYear} AI CPA alongside your live Budget accounts, income, and tax forms.
+					</span>
 					<textarea
-						class="input"
-						rows="4"
-						placeholder="Describe expected bonuses, stock vests, state moves, childcare, home purchase/sale, 529 plans, or special tax goals for this year…"
+						class="input about-year-textarea"
+						rows="10"
+						placeholder="Tell your AI CPA about this tax year in plain English — expected bonuses or stock vests, a planned or actual move between states (and approximate dates), job changes, home purchase/sale, childcare, 529/HSA/401k plans, charitable giving, or special goals…"
 						bind:value={aboutNarrative}
 					></textarea>
 				</label>
-
-				<!-- Structured Life Events Builder -->
-				<div class="stack" style="gap: 10px;">
-					<strong style="font-size: 14px;">Life Events ({lifeEventsDraft.length})</strong>
-
-					{#if lifeEventsDraft.length > 0}
-						<div class="stack" style="gap: 6px;">
-							{#each lifeEventsDraft as ev (ev.id)}
-								<div class="life-event-row">
-									<div class="row" style="gap: 8px; flex-wrap: wrap;">
-										<span class="badge badge-sky">{ev.type.replace('_', ' ')}</span>
-										<strong>{ev.title}</strong>
-										{#if ev.date}
-											<span class="num muted" style="font-size: 12px;">
-												{ev.date} ({ev.is_estimated ? 'Estimated' : 'Actual'})
-											</span>
-										{/if}
-										{#if ev.from_state || ev.to_state}
-											<span class="badge badge-violet">
-												{ev.from_state || '?'} → {ev.to_state || '?'}
-											</span>
-										{/if}
-										{#if ev.notes}
-											<span class="dim" style="font-size: 12px;">{ev.notes}</span>
-										{/if}
-									</div>
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs"
-										onclick={() => removeLifeEvent(ev.id)}
-									>
-										Remove
-									</button>
-								</div>
-							{/each}
-						</div>
-					{/if}
-
-					<form class="state-add-box stack" style="gap: 10px;" onsubmit={addLifeEvent}>
-						<div class="form-grid">
-							<label class="stack" style="gap: 4px; font-size: 12px;">
-								<span class="muted">Event Type</span>
-								<select class="input" bind:value={evType}>
-									<option value="move">Move / State Change</option>
-									<option value="job_income">Job / Income Change</option>
-									<option value="home">Home Purchase / Sale</option>
-									<option value="dependent">New Dependent</option>
-									<option value="deduction">Major Deduction</option>
-									<option value="other">Other</option>
-								</select>
-							</label>
-							<label class="stack" style="gap: 4px; font-size: 12px;">
-								<span class="muted">Title</span>
-								<input class="input" placeholder="e.g. Planned Mid-Year Move" bind:value={evTitle} required />
-							</label>
-							<label class="stack" style="gap: 4px; font-size: 12px;">
-								<span class="muted">Date</span>
-								<input class="input" type="date" bind:value={evDate} />
-							</label>
-							{#if evType === 'move'}
-								<label class="stack" style="gap: 4px; font-size: 12px;">
-									<span class="muted">From State</span>
-									<select class="input" bind:value={evFromState}>
-										<option value="">Select…</option>
-										{#each US_STATES as [code, name] (code)}
-											<option value={code}>{code} — {name}</option>
-										{/each}
-									</select>
-								</label>
-								<label class="stack" style="gap: 4px; font-size: 12px;">
-									<span class="muted">To State</span>
-									<select class="input" bind:value={evToState}>
-										<option value="">Select…</option>
-										{#each US_STATES as [code, name] (code)}
-											<option value={code}>{code} — {name}</option>
-										{/each}
-									</select>
-								</label>
-							{/if}
-							<label class="stack" style="gap: 4px; font-size: 12px;">
-								<span class="muted">Notes</span>
-								<input class="input" placeholder="Optional details" bind:value={evNotes} />
-							</label>
-						</div>
-						<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
-							<label class="row" style="gap: 6px; font-size: 12px;">
-								<input type="checkbox" bind:checked={evEstimated} />
-								<span>Date is estimated</span>
-							</label>
-							<button type="submit" class="btn btn-xs">+ Add Life Event</button>
-						</div>
-					</form>
-				</div>
 			</section>
 
 		<!-- ================================================================= -->
@@ -1908,15 +1883,46 @@
 		color: #10b981;
 	}
 
+	.taxes-page {
+		gap: 14px;
+	}
+	.taxes-page.home-locked {
+		height: calc(100dvh - var(--topbar-h, 62px) - 64px);
+		overflow: hidden;
+		display: flex;
+		flex-direction: column;
+	}
+	.taxes-page.home-locked .year-bar-card,
+	.taxes-page.home-locked .subtab-bar {
+		flex-shrink: 0;
+	}
+
 	.taxes-home-grid {
 		display: grid;
 		grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
 		gap: 16px;
-		align-items: start;
+		align-items: stretch;
+		flex: 1;
+		min-height: 0;
+		overflow: hidden;
+	}
+	.taxes-home-cards-col {
+		min-height: 0;
+		overflow-y: auto;
+		padding-right: 4px;
 	}
 	@media (max-width: 980px) {
+		.taxes-page.home-locked {
+			height: auto;
+			overflow: visible;
+		}
 		.taxes-home-grid {
 			grid-template-columns: 1fr;
+			overflow: visible;
+		}
+		.taxes-home-cards-col {
+			overflow-y: visible;
+			padding-right: 0;
 		}
 	}
 
@@ -1955,17 +1961,39 @@
 	}
 
 	.cpa-chat-panel {
+		display: flex;
+		flex-direction: column;
 		gap: 10px;
-		position: sticky;
-		top: 16px;
+		min-height: 0;
+		height: 100%;
+		overflow: hidden;
+	}
+	.cpa-chat-head {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		flex-shrink: 0;
+	}
+	.cpa-composer-wrap {
+		flex-shrink: 0;
 	}
 	.cpa-thread {
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
-		max-height: 440px;
+		flex: 1;
+		min-height: 0;
 		overflow-y: auto;
 		padding-right: 4px;
+	}
+	@media (max-width: 980px) {
+		.cpa-chat-panel {
+			height: auto;
+			overflow: visible;
+		}
+		.cpa-thread {
+			max-height: 460px;
+		}
 	}
 	.cpa-bubble {
 		padding: 10px 12px;
@@ -1981,25 +2009,63 @@
 	.cpa-bubble.assistant {
 		background: var(--surface-2);
 	}
+	.cpa-bubble.error-bubble {
+		border-color: rgba(239, 68, 68, 0.5);
+		background: rgba(239, 68, 68, 0.08);
+	}
 	.cpa-msg-body {
 		white-space: pre-wrap;
 		word-break: break-word;
 	}
+	.cpa-thinking-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 12.5px;
+		color: var(--text-muted);
+	}
+	.thinking-dots {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.thinking-dots span {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--emerald-bright, #10b981);
+		animation: cpaPulse 1.2s ease-in-out infinite;
+	}
+	.thinking-dots span:nth-child(2) {
+		animation-delay: 0.2s;
+	}
+	.thinking-dots span:nth-child(3) {
+		animation-delay: 0.4s;
+	}
+	@keyframes cpaPulse {
+		0%,
+		80%,
+		100% {
+			opacity: 0.25;
+			transform: scale(0.85);
+		}
+		40% {
+			opacity: 1;
+			transform: scale(1.1);
+		}
+	}
+	.about-year-textarea {
+		min-height: 210px;
+		line-height: 1.55;
+		resize: vertical;
+	}
 
 	.form-card,
 	.state-add-box,
-	.doc-row,
-	.life-event-row {
+	.doc-row {
 		padding: 12px;
 		border-radius: 10px;
 		border: 1px solid var(--border);
-	}
-	.life-event-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		flex-wrap: wrap;
-		gap: 8px;
 	}
 	.form-grid {
 		display: grid;

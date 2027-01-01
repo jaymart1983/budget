@@ -172,6 +172,39 @@ var validTaxFilingStatuses = map[string]bool{
 	"mfj": true, "single": true, "mfs": true, "hoh": true,
 }
 
+// NormalizeTaxFilingStatus normalizes common filing status spellings & aliases
+// ("MFJ", "married_filing_jointly", "Married Filing Jointly", "Head of Household", etc.)
+// into one of the canonical DB values ("mfj", "single", "mfs", "hoh").
+// When raw is empty or unrecognized, it falls back to fallback (or "mfj").
+func NormalizeTaxFilingStatus(raw string, fallback string) string {
+	clean := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.Trim(s, `"'`)
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.ReplaceAll(s, "-", "_")
+		s = strings.Join(strings.Fields(s), "_")
+		switch s {
+		case "mfj", "married_filing_jointly", "married_jointly", "married_joint", "joint", "married":
+			return "mfj"
+		case "single", "s", "individual":
+			return "single"
+		case "mfs", "married_filing_separately", "married_separately", "married_separate", "separate":
+			return "mfs"
+		case "hoh", "head_of_household", "head_household":
+			return "hoh"
+		default:
+			return ""
+		}
+	}
+	if norm := clean(raw); norm != "" {
+		return norm
+	}
+	if fb := clean(fallback); fb != "" {
+		return fb
+	}
+	return "mfj"
+}
+
 var usStateNames = map[string]string{
 	"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
 	"CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia", "FL": "Florida",
@@ -769,10 +802,7 @@ func ApplyTaxCPAActions(b *TaxYearWorkspaceBundle, actions []TaxCPAAction) []str
 				b.AboutNarrative = strings.TrimSpace(toString(v))
 			}
 			if v, ok := p["filing_status"]; ok {
-				fs := strings.ToLower(strings.TrimSpace(toString(v)))
-				if validTaxFilingStatuses[fs] {
-					b.FilingStatus = fs
-				}
+				b.FilingStatus = NormalizeTaxFilingStatus(toString(v), b.FilingStatus)
 			}
 			if v, ok := p["dependents_count"]; ok {
 				if dc := int(toInt64(v)); dc >= 0 {
@@ -1166,10 +1196,7 @@ func (d *Domain) handleCreateTaxYear(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tax_year must be between 2000 and 2100")
 		return
 	}
-	filingStatus := strings.ToLower(strings.TrimSpace(mapString(body, "filing_status", "mfj")))
-	if !validTaxFilingStatuses[filingStatus] {
-		filingStatus = "mfj"
-	}
+	filingStatus := NormalizeTaxFilingStatus(mapString(body, "filing_status", "mfj"), "mfj")
 	status := strings.ToLower(strings.TrimSpace(mapString(body, "status", "planning")))
 	if status != "planning" && status != "preparing" && status != "filed" {
 		status = "planning"
@@ -1281,7 +1308,7 @@ func (d *Domain) handleUpdateTaxYear(w http.ResponseWriter, r *http.Request) {
 	}
 	tid := toInt64(yearRow["id"])
 
-	raw, err := alDecodeRawMap(r)
+	raw, err := decodeJSONMap(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
@@ -1313,11 +1340,8 @@ func (d *Domain) handleUpdateTaxYear(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if v, ok := raw["filing_status"]; ok {
-		fs := strings.ToLower(strings.TrimSpace(toString(v)))
-		if !validTaxFilingStatuses[fs] {
-			writeErr(w, http.StatusBadRequest, "filing_status must be mfj, single, mfs, or hoh")
-			return
-		}
+		existingFS := toString(yearRow["filing_status"])
+		fs := NormalizeTaxFilingStatus(toString(v), existingFS)
 		addSet("filing_status", fs)
 	}
 	if v, ok := raw["dependents_count"]; ok {

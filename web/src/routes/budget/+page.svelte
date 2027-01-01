@@ -4,7 +4,6 @@
 		ApiError,
 		currentMonthIso,
 		fmtDate,
-		fmtDateTime,
 		fmtMoney,
 		fmtPct,
 		fmtSignedMoney,
@@ -18,15 +17,21 @@
 	import MoneyInput from '$lib/components/MoneyInput.svelte';
 	import CategoryQuickAdd from '$lib/components/CategoryQuickAdd.svelte';
 	import CategoryManager from '$lib/components/CategoryManager.svelte';
+	import BudgetHomeTab from '$lib/components/BudgetHomeTab.svelte';
+	import ScheduleRuleEditor, {
+		type AmountType,
+		type BudgetCadence,
+		type ScheduleMode
+	} from '$lib/components/ScheduleRuleEditor.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	// ---------------------------------------------------------------------------
-	// V2 Budget Types (matching budget/api/budgets_v2.py & obligations.py 100%)
+	// V2 Budget Types
 	// ---------------------------------------------------------------------------
 
-	type ItemKind = 'bill' | 'variable_bucket' | 'progressive' | 'sinking_fund';
+	type ItemKind = 'bill' | 'variable_bucket' | 'sinking_fund';
 	type CutFlexibility = 'essential' | 'sticky' | 'easy_to_cut';
-	type Cadence = 'monthly' | 'annual' | 'quarterly' | 'semi_annual' | 'weekly';
+	type Cadence = BudgetCadence;
 
 	interface CheckingAccountBrief {
 		id: number;
@@ -102,7 +107,18 @@
 		notes: string;
 		is_autopay?: boolean;
 		is_variable?: boolean;
+		amount_type?: AmountType;
+		cadence?: Cadence;
+		schedule_mode?: ScheduleMode;
+		schedule_weekdays?: number[];
+		schedule_nth?: number;
+		per_occurrence_amount?: number;
 		match_pattern?: string | null;
+		match_min_amount?: number | null;
+		match_max_amount?: number | null;
+		match_day_tolerance?: number;
+		scale_five_weekends?: boolean;
+		scale_note?: string;
 		group_all_matches?: boolean;
 		linked_transactions?: LinkedTxBrief[];
 		linked_count?: number;
@@ -117,85 +133,6 @@
 		effective_budget: number;
 		pct_used: number;
 		projected_month_end_pace: number;
-	}
-
-	interface ProgressiveLine extends MonthLine {
-		linked_paid_total: number;
-		manual_paid_amount: number;
-		total_paid: number;
-		remaining: number;
-		overage: number;
-		effective_budget: number;
-		pct_used: number;
-		has_remaining_override: boolean;
-		estimated_remaining_override: number | null;
-	}
-
-	interface AccountBreakdownItem {
-		id: number;
-		name: string;
-		item_kind: string;
-		budgeted: number;
-		paid: number;
-		remaining: number;
-		is_paid: boolean;
-		has_remaining_override: boolean;
-	}
-
-	interface AccountBreakdownGroup {
-		account_id: number | null;
-		account_name: string;
-		account_code: string;
-		account_type: string;
-		is_credit_card: boolean;
-		budgeted_total: number;
-		paid_total: number;
-		remaining_total: number;
-		item_count: number;
-		items: AccountBreakdownItem[];
-	}
-
-	interface SmartCCPlan {
-		visible: boolean;
-		total_cc_balance: number;
-		cc_budget_total: number;
-		raw_surplus: number;
-		max_cc_capacity: number;
-		can_pay_in_full: boolean;
-		cc_surplus_split_pct: number;
-		surplus_to_cc: number;
-		est_cc_payment: number;
-		net_surplus: number;
-		snowball_surplus: number;
-		cc_accounts?: { id: number; code: string; name: string; balance: number }[];
-	}
-
-	interface DiscretionaryTx {
-		id: number;
-		account_id: number;
-		posted_date: string;
-		amount: number;
-		merchant_name: string;
-		description: string;
-		category_id: number | null;
-		is_pending: boolean;
-		notes: string;
-		account_name: string;
-		account_code: string;
-		category_name: string;
-		category_color: string;
-	}
-
-	interface AiReviewItem {
-		id: number;
-		kind: string;
-		severity: 'info' | 'tip' | 'warning' | 'alert';
-		title: string;
-		body: string;
-		estimated_monthly_savings: number | null;
-		source: string;
-		is_read: boolean;
-		created_at: string;
 	}
 
 	interface PreviewBillItem {
@@ -234,29 +171,16 @@
 		buckets_spent_total?: number;
 		buckets_remaining_total?: number;
 		bucket_overage_total?: number;
-		progressive_expected_total?: number;
-		progressive_paid_total?: number;
-		progressive_remaining_total?: number;
 		sinking_funds_total?: number;
 		recurring_bills: MonthLine[];
 		variable_buckets: VariableBucketLine[];
-		progressive_items?: ProgressiveLine[];
 		sinking_funds: MonthLine[];
-		account_breakdown?: AccountBreakdownGroup[];
-		credit_card_plan?: SmartCCPlan;
 		preview?: {
 			recurring_bills: PreviewBillItem[];
 			variable_buckets: PreviewBillItem[];
-			progressive_items?: PreviewBillItem[];
 			sinking_funds: PreviewBillItem[];
 			total_expected: number;
 		};
-		discretionary_spending: {
-			total: number;
-			count: number;
-			transactions: DiscretionaryTx[];
-		};
-		latest_ai_review: AiReviewItem | null;
 	}
 
 	interface MainBudgetItem {
@@ -265,6 +189,11 @@
 		cadence: Cadence;
 		item_kind: ItemKind;
 		cut_flexibility: CutFlexibility;
+		amount_type?: AmountType;
+		schedule_mode?: ScheduleMode;
+		schedule_weekdays?: number[];
+		schedule_nth?: number;
+		per_occurrence_amount?: number;
 		expected_amount: number;
 		monthly_equivalent: number;
 		monthly_prorated?: number;
@@ -281,6 +210,10 @@
 		category_name: string | null;
 		category_color: string | null;
 		match_pattern: string;
+		match_min_amount?: number | null;
+		match_max_amount?: number | null;
+		match_day_tolerance?: number;
+		scale_five_weekends?: boolean;
 		group_all_matches?: boolean;
 		is_variable: boolean;
 		is_autopay: boolean;
@@ -315,7 +248,6 @@
 	interface MainBudgetResponse {
 		bills: MainBudgetItem[];
 		variable_buckets: MainBudgetItem[];
-		progressive_items?: MainBudgetItem[];
 		sinking_funds: MainBudgetItem[];
 		income_sources: MainIncomeSource[];
 		essential_total: number;
@@ -330,7 +262,6 @@
 		totals: {
 			monthly_bills_total: number;
 			variable_buckets_total: number;
-			progressive_total?: number;
 			sinking_funds_annual_total: number;
 			sinking_funds_monthly_prorated: number;
 			total_monthly_outgoing: number;
@@ -410,25 +341,16 @@
 	// Tab & Core Data State
 	// ---------------------------------------------------------------------------
 
-	let activeTab = $state<string>('month'); // 'month' | 'main' | 'alt:<id>'
+	let activeTab = $state<string>('home'); // 'home' | 'month' | 'main' | 'alt:<id>'
 	let accounts = $state<Account[]>([]);
 	let categories = $state<Category[]>([]);
 	let metaLoaded = $state(false);
 
-	// Tab 1: This Month
+	// Tab 2: This Month
 	let monthData = $state<MonthBudgetResponse | null>(null);
 	let monthLoading = $state(true);
 	let monthError = $state('');
 	let creatingMonth = $state(false);
-
-	// Inline Hero Overrides
-	let editingChecking = $state(false);
-	let checkingDraft = $state(0);
-	let savingChecking = $state(false);
-
-	let editingPaychecks = $state(false);
-	let paychecksDraft = $state(0);
-	let savingPaychecks = $state(false);
 
 	// Variable Bucket Transaction Drill-down
 	let expandedBucketId = $state<number | null>(null);
@@ -437,17 +359,22 @@
 	let bucketTxError = $state('');
 	let bucketTxSeq = 0;
 
-	// Discretionary Spending Expand
-	let discretionaryOpen = $state(false);
-
-	// AI Review
-	let runningAiReview = $state(false);
-
 	// One-off / Edit Monthly Line Modal
 	let showLineModal = $state(false);
 	let editingLineId = $state<number | null>(null);
 	let lineName = $state('');
 	let lineKind = $state<ItemKind>('bill');
+	let lineAmountType = $state<AmountType>('fixed');
+	let lineCadence = $state<Cadence>('monthly');
+	let linePerOccurrence = $state(0);
+	let lineScheduleMode = $state<ScheduleMode>('day_of_month');
+	let lineScheduleWeekdays = $state<number[]>([]);
+	let lineScheduleNth = $state(1);
+	let lineScaleFiveWeekends = $state(false);
+	let lineMatchPattern = $state('');
+	let lineMatchMin = $state('');
+	let lineMatchMax = $state('');
+	let lineMatchDayTolerance = $state(3);
 	let lineFlex = $state<CutFlexibility>('essential');
 	let lineExpected = $state(0);
 	let lineActual = $state(0);
@@ -463,7 +390,7 @@
 	let lineNotes = $state('');
 	let savingLine = $state(false);
 
-	// Inline Est. Remaining Override & Manual Paid editors (Progressive & Variable Buckets)
+	// Inline Est. Remaining Override & Manual Paid editors (Variable Items)
 	let editingRemainingLineId = $state<number | null>(null);
 	let remainingDraft = $state(0);
 	let savingRemainingId = $state<number | null>(null);
@@ -471,10 +398,6 @@
 	let manualPaidDraft = $state(0);
 	let savingManualPaidId = $state<number | null>(null);
 
-	// Smart CC Surplus Split & Account Breakdown UI state
-	let ccSplitDraft = $state(100);
-	let savingCcSplit = $state(false);
-	let expandedAccountKeys = $state<Record<string, boolean>>({});
 	let updatingFundingLineId = $state<number | null>(null);
 	let showCategoryManager = $state(false);
 
@@ -485,7 +408,7 @@
 		categories = next;
 	}
 
-	// Tab 2: Main Budget
+	// Tab 3: Main Budget
 	let mainData = $state<MainBudgetResponse | null>(null);
 	let mainLoading = $state(false);
 	let mainError = $state('');
@@ -496,7 +419,13 @@
 	let editingBillId = $state<number | null>(null);
 	let billName = $state('');
 	let billKind = $state<ItemKind>('bill');
+	let billAmountType = $state<AmountType>('fixed');
 	let billCadence = $state<Cadence>('monthly');
+	let billPerOccurrence = $state(0);
+	let billScheduleMode = $state<ScheduleMode>('day_of_month');
+	let billScheduleWeekdays = $state<number[]>([]);
+	let billScheduleNth = $state(1);
+	let billScaleFiveWeekends = $state(false);
 	let billFlex = $state<CutFlexibility>('essential');
 	let billExpected = $state(0);
 	let billDueDay = $state('');
@@ -504,6 +433,9 @@
 	let billFundingAccountId = $state('');
 	let billCategoryId = $state('');
 	let billMatchPattern = $state('');
+	let billMatchMin = $state('');
+	let billMatchMax = $state('');
+	let billMatchDayTolerance = $state(3);
 	let billGroupAllMatches = $state(false);
 	let billIsAutopay = $state(true);
 	let billIsVariable = $state(false);
@@ -665,9 +597,6 @@
 				`/api/budget/month?month=${encodeURIComponent(month)}`
 			);
 			monthData = res;
-			if (res.credit_card_plan) {
-				ccSplitDraft = Number(res.credit_card_plan.cc_surplus_split_pct ?? 100);
-			}
 		} catch (err) {
 			monthError = err instanceof ApiError ? err.detail : 'Failed to load monthly budget.';
 		} finally {
@@ -722,8 +651,6 @@
 		expandedBucketId = null;
 		bucketTxs = [];
 		bucketTxError = '';
-		editingChecking = false;
-		editingPaychecks = false;
 		void loadMonthBudget(m);
 	});
 
@@ -768,52 +695,6 @@
 			appState.notify(err instanceof ApiError ? err.detail : 'Could not create month sheet', 'err');
 		} finally {
 			creatingMonth = false;
-		}
-	}
-
-	function startEditChecking() {
-		if (!monthData) return;
-		checkingDraft = Number(monthData.checking_balance ?? 0);
-		editingChecking = true;
-	}
-
-	async function saveCheckingOverride(clear = false) {
-		savingChecking = true;
-		try {
-			await apiFetch(`/api/budget/month/${encodeURIComponent(appState.month)}`, {
-				method: 'PATCH',
-				body: JSON.stringify({ checking_balance_override: clear ? null : checkingDraft })
-			});
-			editingChecking = false;
-			appState.notify(clear ? 'Using live checking balance' : 'Checking balance override saved');
-			await loadMonthBudget(appState.month, true);
-		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update checking balance', 'err');
-		} finally {
-			savingChecking = false;
-		}
-	}
-
-	function startEditPaychecks() {
-		if (!monthData) return;
-		paychecksDraft = Number(monthData.expected_first_paychecks ?? 0);
-		editingPaychecks = true;
-	}
-
-	async function savePaychecksOverride(clear = false) {
-		savingPaychecks = true;
-		try {
-			await apiFetch(`/api/budget/month/${encodeURIComponent(appState.month)}`, {
-				method: 'PATCH',
-				body: JSON.stringify({ expected_first_paychecks: clear ? null : paychecksDraft })
-			});
-			editingPaychecks = false;
-			appState.notify(clear ? 'Using expected paychecks baseline' : '1st paychecks override saved');
-			await loadMonthBudget(appState.month, true);
-		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update 1st paychecks', 'err');
-		} finally {
-			savingPaychecks = false;
 		}
 	}
 
@@ -900,7 +781,18 @@
 		editingLineId = null;
 		lineName = '';
 		lineKind = defaultKind;
-		lineFlex = defaultKind === 'progressive' || defaultKind === 'variable_bucket' ? 'sticky' : 'easy_to_cut';
+		lineAmountType = defaultKind === 'variable_bucket' ? 'variable' : 'fixed';
+		lineCadence = defaultKind === 'sinking_fund' ? 'annual' : 'monthly';
+		linePerOccurrence = 0;
+		lineScheduleMode = 'day_of_month';
+		lineScheduleWeekdays = [];
+		lineScheduleNth = 1;
+		lineScaleFiveWeekends = false;
+		lineMatchPattern = '';
+		lineMatchMin = '';
+		lineMatchMax = '';
+		lineMatchDayTolerance = 3;
+		lineFlex = defaultKind === 'variable_bucket' ? 'sticky' : 'easy_to_cut';
 		lineExpected = 0;
 		lineActual = 0;
 		lineUseActual = false;
@@ -920,6 +812,17 @@
 		editingLineId = line.id;
 		lineName = line.name;
 		lineKind = line.item_kind;
+		lineAmountType = line.amount_type ?? (line.item_kind === 'variable_bucket' ? 'variable' : 'fixed');
+		lineCadence = (line.cadence ?? 'monthly') as Cadence;
+		linePerOccurrence = Number(line.per_occurrence_amount ?? 0);
+		lineScheduleMode = (line.schedule_mode ?? 'day_of_month') as ScheduleMode;
+		lineScheduleWeekdays = [...(line.schedule_weekdays ?? [])];
+		lineScheduleNth = Number(line.schedule_nth ?? 1);
+		lineScaleFiveWeekends = Boolean(line.scale_five_weekends);
+		lineMatchPattern = line.match_pattern ?? '';
+		lineMatchMin = line.match_min_amount != null ? String(line.match_min_amount) : '';
+		lineMatchMax = line.match_max_amount != null ? String(line.match_max_amount) : '';
+		lineMatchDayTolerance = Number(line.match_day_tolerance ?? 3);
 		lineFlex = line.cut_flexibility;
 		lineExpected = Number(line.expected_amount ?? 0);
 		lineActual = Number(line.actual_amount ?? line.expected_amount ?? 0);
@@ -948,9 +851,27 @@
 		try {
 			const resolvedAcctId = lineFundingAccountId || lineAccountId;
 			const selectedAcct = accounts.find((a) => String(a.id) === resolvedAcctId);
+			const effectiveKind: ItemKind =
+				lineKind === 'sinking_fund'
+					? 'sinking_fund'
+					: lineAmountType === 'variable'
+						? 'variable_bucket'
+						: 'bill';
 			const payload: Record<string, unknown> = {
 				name: lineName.trim(),
-				item_kind: lineKind,
+				item_kind: effectiveKind,
+				amount_type: lineAmountType,
+				cadence: lineCadence,
+				schedule_mode: lineScheduleMode,
+				schedule_weekdays: lineScheduleWeekdays,
+				schedule_nth: lineScheduleNth,
+				per_occurrence_amount:
+					lineCadence === 'weekly' || lineCadence === 'biweekly' ? linePerOccurrence : 0,
+				scale_five_weekends: lineScaleFiveWeekends,
+				match_pattern: lineMatchPattern.trim(),
+				match_min_amount: lineMatchMin.trim() !== '' ? Number(lineMatchMin) : null,
+				match_max_amount: lineMatchMax.trim() !== '' ? Number(lineMatchMax) : null,
+				match_day_tolerance: Number(lineMatchDayTolerance || 3),
 				cut_flexibility: lineFlex,
 				expected_amount: lineExpected,
 				actual_amount: lineUseActual ? lineActual : null,
@@ -961,11 +882,9 @@
 				account_label: selectedAcct ? selectedAcct.name : '',
 				category_id: lineCategoryId ? Number(lineCategoryId) : null,
 				manual_paid_amount:
-					lineKind === 'progressive' || lineKind === 'variable_bucket'
-						? Math.max(0, Number(lineManualPaid || 0))
-						: 0,
+					effectiveKind === 'variable_bucket' ? Math.max(0, Number(lineManualPaid || 0)) : 0,
 				estimated_remaining_override:
-					(lineKind === 'progressive' || lineKind === 'variable_bucket') && lineUseEstRemaining
+					effectiveKind === 'variable_bucket' && lineUseEstRemaining
 						? Math.max(0, Number(lineEstRemaining || 0))
 						: null,
 				notes: lineNotes.trim()
@@ -983,7 +902,9 @@
 					method: 'POST',
 					body: JSON.stringify(payload)
 				});
-				appState.notify(lineKind === 'progressive' ? 'Progressive line added' : 'One-off line added');
+				appState.notify(
+					effectiveKind === 'variable_bucket' ? 'Variable budget item added' : 'Fixed budget line added'
+				);
 			}
 			showLineModal = false;
 			await loadMonthBudget(appState.month, true);
@@ -1046,31 +967,6 @@
 		}
 	}
 
-	async function saveCcSplitPct(pct: number) {
-		const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-		ccSplitDraft = clamped;
-		savingCcSplit = true;
-		try {
-			await apiFetch(`/api/budget/month/${encodeURIComponent(appState.month)}`, {
-				method: 'PATCH',
-				body: JSON.stringify({ cc_surplus_split_pct: clamped })
-			});
-			appState.notify(`CC surplus split set to ${clamped}%`);
-			await loadMonthBudget(appState.month, true);
-		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'Failed to save CC split', 'err');
-		} finally {
-			savingCcSplit = false;
-		}
-	}
-
-	function toggleAccountBreakdown(key: string) {
-		expandedAccountKeys = {
-			...expandedAccountKeys,
-			[key]: !expandedAccountKeys[key]
-		};
-	}
-
 	function lineFundingValue(line: MonthLine): string {
 		const id = line.funding_account_id ?? line.effective_funding_account_id ?? line.account_id;
 		return id != null && id > 0 ? String(id) : '';
@@ -1110,26 +1006,6 @@
 			await loadMonthBudget(appState.month, true);
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to delete line', 'err');
-		}
-	}
-
-	async function runAiReview() {
-		runningAiReview = true;
-		try {
-			const res = await apiFetch<{ ok: boolean; insight: AiReviewItem }>(
-				`/api/ai/budget-review?month=${encodeURIComponent(appState.month)}`,
-				{ method: 'POST' }
-			);
-			if (monthData && res.insight) {
-				monthData = { ...monthData, latest_ai_review: res.insight };
-			} else {
-				await loadMonthBudget(appState.month, true);
-			}
-			appState.notify('AI monthly budget review complete');
-		} catch (err) {
-			appState.notify(err instanceof ApiError ? err.detail : 'AI review failed', 'err');
-		} finally {
-			runningAiReview = false;
 		}
 	}
 
@@ -1475,18 +1351,26 @@
 		editingBillId = null;
 		billName = '';
 		billKind = defaultKind;
+		billAmountType = defaultKind === 'variable_bucket' ? 'variable' : 'fixed';
 		billCadence = defaultKind === 'sinking_fund' ? 'annual' : 'monthly';
-		billFlex =
-			defaultKind === 'variable_bucket' || defaultKind === 'progressive' ? 'sticky' : 'essential';
+		billPerOccurrence = 0;
+		billScheduleMode = 'day_of_month';
+		billScheduleWeekdays = [];
+		billScheduleNth = 1;
+		billScaleFiveWeekends = false;
+		billFlex = defaultKind === 'variable_bucket' ? 'sticky' : 'essential';
 		billExpected = 0;
 		billDueDay = defaultKind === 'bill' ? '1' : '';
 		billAccountId = '';
 		billFundingAccountId = '';
 		billCategoryId = '';
 		billMatchPattern = '';
-		billGroupAllMatches = defaultKind === 'progressive';
+		billMatchMin = '';
+		billMatchMax = '';
+		billMatchDayTolerance = 3;
+		billGroupAllMatches = defaultKind === 'variable_bucket';
 		billIsAutopay = defaultKind === 'bill';
-		billIsVariable = defaultKind === 'variable_bucket' || defaultKind === 'progressive';
+		billIsVariable = defaultKind === 'variable_bucket';
 		billNotes = '';
 		showMainModal = true;
 	}
@@ -1495,7 +1379,13 @@
 		editingBillId = item.id;
 		billName = item.name;
 		billKind = item.item_kind;
+		billAmountType = item.amount_type ?? (item.item_kind === 'variable_bucket' ? 'variable' : 'fixed');
 		billCadence = item.cadence;
+		billPerOccurrence = Number(item.per_occurrence_amount ?? 0);
+		billScheduleMode = (item.schedule_mode ?? 'day_of_month') as ScheduleMode;
+		billScheduleWeekdays = [...(item.schedule_weekdays ?? [])];
+		billScheduleNth = Number(item.schedule_nth ?? 1);
+		billScaleFiveWeekends = Boolean(item.scale_five_weekends);
 		billFlex = item.cut_flexibility;
 		billExpected = Number(item.expected_amount ?? 0);
 		billDueDay = item.due_day != null ? String(item.due_day) : '';
@@ -1508,6 +1398,9 @@
 					: '';
 		billCategoryId = item.category_id != null ? String(item.category_id) : '';
 		billMatchPattern = item.match_pattern ?? '';
+		billMatchMin = item.match_min_amount != null ? String(item.match_min_amount) : '';
+		billMatchMax = item.match_max_amount != null ? String(item.match_max_amount) : '';
+		billMatchDayTolerance = Number(item.match_day_tolerance ?? 3);
 		billGroupAllMatches = Boolean(item.group_all_matches);
 		billIsAutopay = Boolean(item.is_autopay);
 		billIsVariable = Boolean(item.is_variable);
@@ -1522,10 +1415,23 @@
 		try {
 			const resolvedBillAcctId = billFundingAccountId || billAccountId;
 			const selectedAcct = accounts.find((a) => String(a.id) === resolvedBillAcctId);
+			const effectiveKind: ItemKind =
+				billKind === 'sinking_fund'
+					? 'sinking_fund'
+					: billAmountType === 'variable'
+						? 'variable_bucket'
+						: 'bill';
 			const payload = {
 				name: billName.trim(),
-				item_kind: billKind,
+				item_kind: effectiveKind,
+				amount_type: billAmountType,
 				cadence: billCadence,
+				schedule_mode: billScheduleMode,
+				schedule_weekdays: billScheduleWeekdays,
+				schedule_nth: billScheduleNth,
+				per_occurrence_amount:
+					billCadence === 'weekly' || billCadence === 'biweekly' ? billPerOccurrence : 0,
+				scale_five_weekends: billScaleFiveWeekends,
 				cut_flexibility: billFlex,
 				expected_amount: billExpected,
 				due_day: billDueDay ? Number(billDueDay) : null,
@@ -1534,9 +1440,13 @@
 				account_label: selectedAcct ? selectedAcct.name : '',
 				category_id: billCategoryId ? Number(billCategoryId) : null,
 				match_pattern: billMatchPattern.trim(),
-				group_all_matches: billGroupAllMatches,
+				match_min_amount: billMatchMin.trim() !== '' ? Number(billMatchMin) : null,
+				match_max_amount: billMatchMax.trim() !== '' ? Number(billMatchMax) : null,
+				match_day_tolerance: Number(billMatchDayTolerance || 3),
+				group_all_matches:
+					billGroupAllMatches || billCadence === 'weekly' || billCadence === 'biweekly',
 				is_autopay: billIsAutopay,
-				is_variable: billIsVariable || billKind === 'variable_bucket',
+				is_variable: billAmountType === 'variable' || billIsVariable,
 				notes: billNotes.trim()
 			};
 
@@ -1784,10 +1694,9 @@
 	// ---------------------------------------------------------------------------
 
 	function kindLabel(kind: string): string {
-		if (kind === 'progressive') return 'Progressive';
-		if (kind === 'variable_bucket') return 'Variable Bucket';
+		if (kind === 'variable_bucket') return 'Variable';
 		if (kind === 'sinking_fund') return 'Sinking Fund';
-		return 'Bill';
+		return 'Fixed';
 	}
 
 	function flexLabel(flex: string): string {
@@ -1800,8 +1709,36 @@
 		if (cadence === 'semi_annual') return 'Semi-Annual';
 		if (cadence === 'quarterly') return 'Quarterly';
 		if (cadence === 'annual') return 'Annual';
+		if (cadence === 'biweekly') return 'Biweekly';
 		if (cadence === 'weekly') return 'Weekly';
 		return 'Monthly';
+	}
+
+	function formatScheduleTag(item: {
+		cadence?: string;
+		schedule_mode?: string;
+		schedule_weekdays?: number[];
+		schedule_nth?: number;
+		due_day?: number | null;
+		scale_five_weekends?: boolean;
+		scale_note?: string;
+	}): string {
+		if (item.scale_note) return item.scale_note;
+		const wk = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+		const days = (item.schedule_weekdays ?? []).map((d) => wk[d] ?? '').filter(Boolean);
+		if (item.cadence === 'weekly') {
+			return days.length > 0 ? `Weekly (${days.join('/')})` : 'Weekly';
+		}
+		if (item.cadence === 'biweekly') {
+			return days.length > 0 ? `Biweekly (${days.join('/')})` : 'Biweekly';
+		}
+		if (item.schedule_mode === 'nth_weekday' && days.length > 0) {
+			const nthMap: Record<number, string> = { 1: '1st', 2: '2nd', 3: '3rd', 4: '4th', 5: '5th', [-1]: 'Last' };
+			return `${nthMap[item.schedule_nth ?? 1] ?? '1st'} ${days.join('/')}`;
+		}
+		if (item.scale_five_weekends) return '5-Weekend Scaling';
+		if (item.due_day != null) return `Due day ${item.due_day}`;
+		return '';
 	}
 
 	function payCadenceLabel(cadence: string): string {
@@ -1821,6 +1758,17 @@
 
 <!-- Scrollable Horizontal Tab Bar -->
 <div class="budget-tabs-scroll" role="tablist" aria-label="Budget Sections">
+	<button
+		type="button"
+		role="tab"
+		aria-selected={activeTab === 'home'}
+		class="budget-tab"
+		class:active={activeTab === 'home'}
+		onclick={() => (activeTab = 'home')}
+	>
+		Budget Home
+	</button>
+
 	<button
 		type="button"
 		role="tab"
@@ -1878,10 +1826,9 @@
 </div>
 
 <!-- =========================================================================
-     TAB 1: THIS MONTH
+     SHARED MONTH TOOLBAR (Budget Home & This Month)
      ========================================================================= -->
-{#if activeTab === 'month'}
-	<!-- Mobile-First Action Bar -->
+{#if activeTab === 'home' || activeTab === 'month'}
 	<div class="month-toolbar">
 		<div class="month-switcher" aria-label="Prior and Future Month Picker">
 			<button
@@ -1930,7 +1877,7 @@
 			>
 				{creatingMonth ? 'Creating…' : '+ Create Next Month'}
 			</button>
-			{#if monthData?.exists}
+			{#if activeTab === 'month' && monthData?.exists}
 				<button
 					type="button"
 					class="btn btn-sm"
@@ -1945,7 +1892,23 @@
 			</button>
 		</div>
 	</div>
+{/if}
 
+<!-- =========================================================================
+     TAB 1: BUDGET HOME (Surplus, Persisting Settlement, CC Plan, Breakdown)
+     ========================================================================= -->
+{#if activeTab === 'home'}
+	<BudgetHomeTab
+		monthIso={appState.month}
+		onRefreshAll={() => loadMonthBudget(appState.month, true)}
+		onCreateMonth={(m) => createMonthSheet(m, false)}
+		onSwitchTab={(t) => (activeTab = t)}
+	/>
+
+<!-- =========================================================================
+     TAB 2: THIS MONTH (Unified Budget Items View)
+     ========================================================================= -->
+{:else if activeTab === 'month'}
 	{#if monthError}
 		<div class="banner banner-red">
 			<span>{monthError}</span>
@@ -1969,8 +1932,8 @@
 						{monthLabel(appState.month)} Sheet Not Created Yet
 					</h2>
 					<p class="muted" style="margin: 0; font-size: 13.5px;">
-						Previewing items from your Main Budget template. Create this working sheet to check off
-						bills, adjust one-off expenses, and track variable spending.
+						Previewing items from your Main Budget template (including automatic 5-week / 5-weekend scaling).
+						Create this working sheet to check off fixed bills, track variable items, and adjust estimates.
 					</p>
 				</div>
 				<button
@@ -1986,19 +1949,13 @@
 			{#if monthData.preview}
 				<div class="preview-stats">
 					<div class="stat-pill">
-						<span class="dim">Recurring Bills</span>
+						<span class="dim">Fixed Items</span>
 						<strong class="num">{monthData.preview.recurring_bills.length}</strong>
 					</div>
 					<div class="stat-pill">
-						<span class="dim">Variable Buckets</span>
+						<span class="dim">Variable Items</span>
 						<strong class="num">{monthData.preview.variable_buckets.length}</strong>
 					</div>
-					{#if (monthData.preview.progressive_items?.length ?? 0) > 0}
-						<div class="stat-pill">
-							<span class="dim">Progressive Items</span>
-							<strong class="num">{monthData.preview.progressive_items?.length ?? 0}</strong>
-						</div>
-					{/if}
 					<div class="stat-pill">
 						<span class="dim">Sinking Funds</span>
 						<strong class="num">{monthData.preview.sinking_funds.length}</strong>
@@ -2010,7 +1967,7 @@
 				</div>
 
 				<div class="preview-list">
-					{#each [...monthData.preview.recurring_bills, ...(monthData.preview.progressive_items ?? []), ...monthData.preview.variable_buckets, ...monthData.preview.sinking_funds] as item (item.id)}
+					{#each [...monthData.preview.recurring_bills, ...monthData.preview.variable_buckets, ...monthData.preview.sinking_funds] as item (item.id)}
 						<div class="preview-row">
 							<div class="row" style="gap: 8px; min-width: 0;">
 								<strong>{item.name}</strong>
@@ -2026,568 +1983,85 @@
 			{/if}
 		</section>
 	{:else if monthData}
-		{@const heroSurplus = monthData.raw_projected_surplus ?? monthData.projected_surplus}
-		<!-- End-of-Month Projected Surplus Hero Card (Always True Raw Checking Surplus) -->
-		<section
-			class="surplus-hero"
-			class:positive={heroSurplus >= 0}
-			class:negative={heroSurplus < 0}
-			aria-label="End-of-Month Projected Surplus"
-		>
-			<div class="surplus-top">
-				<div>
-					<div class="surplus-kicker">End-of-Month Projected Surplus · {monthLabel(appState.month)}</div>
-					<div
-						class="surplus-figure num"
-						class:pos={heroSurplus >= 0}
-						class:neg={heroSurplus < 0}
-					>
-						{fmtSignedMoney(heroSurplus)}
-					</div>
-					<p class="surplus-caption">
-						Checking-only 1-month-ahead math: cash in checking minus everything left to pay this month,
-						plus expected 1st-of-month paychecks, minus next month&rsquo;s full budget.
-					</p>
+		{@const monthTotalBudget =
+			(monthData.bills_expected_total ?? 0) +
+			(monthData.buckets_expected_total ?? 0) +
+			(monthData.sinking_funds_total ?? 0)}
+		<!-- Unified 4-KPI Summary Strip (Matches Main Budget & Alternates) -->
+		<section class="grid-kpi" aria-label="This Month Summary">
+			<div class="kpi-tile">
+				<span class="kpi-label">Fixed Items</span>
+				<span class="kpi-value num">{fmtMoney(monthData.bills_expected_total ?? 0)}</span>
+				<div class="kpi-meta num">
+					<span>{paidBillsCount} / {monthData.recurring_bills.length} paid</span>
+					<span class="warn">{fmtMoney(monthData.unpaid_bills_total ?? 0)} left</span>
 				</div>
 			</div>
 
-			<div class="surplus-breakdown">
-				<!-- Row 1: Checking Balance -->
-				<div class="breakdown-row">
-					<div class="breakdown-left">
-						<span class="breakdown-label">Checking Balance</span>
-						<span class="badge" class:badge-amber={monthData.checking_balance_source === 'override'}>
-							{monthData.checking_balance_source === 'override'
-								? 'Manual Override'
-								: monthData.checking_balance_source === 'primary_checking_preference'
-									? 'Primary Checking'
-									: 'Live Checking'}
-						</span>
-					</div>
-					<div class="breakdown-right">
-						{#if editingChecking}
-							<div class="inline-override">
-								<div style="width: 132px;">
-									<MoneyInput bind:value={checkingDraft} ariaLabel="Checking balance override" />
-								</div>
-								<button
-									type="button"
-									class="btn btn-primary btn-xs"
-									disabled={savingChecking}
-									onclick={() => saveCheckingOverride(false)}
-								>
-									Save
-								</button>
-								{#if monthData.checking_balance_source === 'override'}
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs"
-										disabled={savingChecking}
-										onclick={() => saveCheckingOverride(true)}
-									>
-										Reset
-									</button>
-								{/if}
-								<button
-									type="button"
-									class="btn btn-ghost btn-xs"
-									onclick={() => (editingChecking = false)}
-								>
-									×
-								</button>
-							</div>
-						{:else}
-							<strong class="num">{fmtMoney(monthData.checking_balance)}</strong>
-							<button
-								type="button"
-								class="btn btn-ghost btn-xs"
-								onclick={startEditChecking}
-							>
-								Edit
-							</button>
-						{/if}
-					</div>
+			<div class="kpi-tile">
+				<span class="kpi-label">Variable Items</span>
+				<span class="kpi-value num">{fmtMoney(monthData.buckets_expected_total ?? 0)}</span>
+				<div class="kpi-meta num">
+					<span>Spent {fmtMoney(monthData.buckets_spent_total ?? 0)}</span>
+					<span class="warn">{fmtMoney(monthData.buckets_remaining_total ?? 0)} left</span>
 				</div>
+			</div>
 
-				<!-- Row 2: - Remaining This Month -->
-				<div class="breakdown-row">
-					<div class="breakdown-left">
-						<span class="breakdown-label">− Remaining This Month</span>
-						<span class="dim num" style="font-size: 12px;">
-							Unpaid bills {fmtMoney(monthData.unpaid_bills_total ?? 0)}
-							{#if (monthData.progressive_remaining_total ?? 0) > 0}
-								+ Progressive left {fmtMoney(monthData.progressive_remaining_total ?? 0)}
-							{/if}
-							+ Buckets left {fmtMoney(monthData.buckets_remaining_total ?? 0)}
-						</span>
-					</div>
-					<div class="breakdown-right">
-						<strong class="num neg">−{fmtMoney(monthData.remaining_this_month)}</strong>
-					</div>
+			<div class="kpi-tile">
+				<span class="kpi-label">Annual Sinking (/12)</span>
+				<span class="kpi-value num">{fmtMoney(monthData.sinking_funds_total ?? 0)}</span>
+				<div class="kpi-meta num">
+					<span>{monthData.sinking_funds.length} reserve items</span>
+					<span class="muted">Monthly prorated</span>
 				</div>
+			</div>
 
-				<!-- Row 3: + 1st Paychecks -->
-				<div class="breakdown-row">
-					<div class="breakdown-left">
-						<span class="breakdown-label">+ 1st Paychecks</span>
-						<span
-							class="badge"
-							class:badge-amber={monthData.expected_first_paychecks_source === 'override'}
-						>
-							{monthData.expected_first_paychecks_source === 'override'
-								? 'Manual Override'
-								: 'Income Baseline'}
-						</span>
-					</div>
-					<div class="breakdown-right">
-						{#if editingPaychecks}
-							<div class="inline-override">
-								<div style="width: 132px;">
-									<MoneyInput bind:value={paychecksDraft} ariaLabel="Expected 1st paychecks override" />
-								</div>
-								<button
-									type="button"
-									class="btn btn-primary btn-xs"
-									disabled={savingPaychecks}
-									onclick={() => savePaychecksOverride(false)}
-								>
-									Save
-								</button>
-								{#if monthData.expected_first_paychecks_source === 'override'}
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs"
-										disabled={savingPaychecks}
-										onclick={() => savePaychecksOverride(true)}
-									>
-										Reset
-									</button>
-								{/if}
-								<button
-									type="button"
-									class="btn btn-ghost btn-xs"
-									onclick={() => (editingPaychecks = false)}
-								>
-									×
-								</button>
-							</div>
-						{:else}
-							<strong class="num pos">+{fmtMoney(monthData.expected_first_paychecks)}</strong>
-							<button
-								type="button"
-								class="btn btn-ghost btn-xs"
-								onclick={startEditPaychecks}
-							>
-								Edit
-							</button>
-						{/if}
-					</div>
-				</div>
-
-				<!-- Row 4: - Next Month's Budget -->
-				<div class="breakdown-row">
-					<div class="breakdown-left">
-						<span class="breakdown-label">− Next Month&rsquo;s Budget</span>
-						<span class="dim" style="font-size: 12px;">
-							{monthData.next_month_source === 'next_month_sheet'
-								? 'From next month sheet'
-								: 'From Main Budget'}
-						</span>
-					</div>
-					<div class="breakdown-right">
-						<strong class="num neg">−{fmtMoney(monthData.next_month_budget_total)}</strong>
-					</div>
+			<div class="kpi-tile accent">
+				<span class="kpi-label">Total Monthly Budget</span>
+				<span class="kpi-value num">{fmtMoney(monthTotalBudget)}</span>
+				<div class="kpi-meta num">
+					<span>Remaining {fmtMoney(monthData.remaining_this_month)}</span>
+					<button type="button" class="btn btn-ghost btn-xs" onclick={() => (activeTab = 'home')}>
+						Home &amp; Surplus →
+					</button>
 				</div>
 			</div>
 		</section>
 
-		<!-- Smart Estimated Credit Card Payment & Snowball Surplus Split (only visible when CC balance > 0) -->
-		{#if monthData.credit_card_plan?.visible}
-			{@const cc = monthData.credit_card_plan}
-			<section class="card cc-plan-card" aria-label="Estimated Credit Card Payment">
-				<div class="card-header">
-					<div>
-						<h3 class="card-title">
-							Estimated Credit Card Payment
-							<span class="badge" class:badge-green={cc.can_pay_in_full} class:badge-amber={!cc.can_pay_in_full}>
-								{cc.can_pay_in_full
-									? 'Can Pay in Full'
-									: cc.cc_surplus_split_pct >= 100
-										? '100% Surplus to CC'
-										: `${cc.cc_surplus_split_pct}% Surplus to CC`}
-							</span>
-						</h3>
-						<p class="card-subtitle">
-							Projected surplus + Credit Card-funded budget items applied toward your CC balance (capped at balance)
-						</p>
-					</div>
-					<a class="btn btn-ghost btn-xs" href="/net-worth">
-						Debt Snowball →
-					</a>
-				</div>
-
-				<div class="cc-plan-grid">
-					<div class="cc-plan-stat primary">
-						<span class="kpi-label">Estimated Credit Card Payment</span>
-						<strong class="num" style="font-size: 24px; color: var(--sky);">
-							{fmtMoney(cc.est_cc_payment)}
-						</strong>
-						<div class="dim num" style="font-size: 12px; margin-top: 4px;">
-							Current CC Balance: {fmtMoney(cc.total_cc_balance)}
-							{#if cc.total_cc_balance > cc.est_cc_payment}
-								· Est. After Payment: {fmtMoney(cc.total_cc_balance - cc.est_cc_payment)}
-							{/if}
-						</div>
-					</div>
-
-					<div class="cc-plan-stat">
-						<span class="kpi-label">Surplus Left for Debt Snowball</span>
-						<strong
-							class="num"
-							class:pos={cc.net_surplus > 0}
-							class:neg={cc.net_surplus < 0}
-							style="font-size: 24px;"
-						>
-							{fmtMoney(Math.max(0, cc.net_surplus))}
-						</strong>
-						<div class="dim num" style="font-size: 12px; margin-top: 4px;">
-							{cc.can_pay_in_full
-								? 'Remaining surplus after paying Credit Card balance in full'
-								: cc.cc_surplus_split_pct >= 100
-									? 'All positive surplus goes to Credit Card first (adjust slider below to split)'
-									: `${100 - cc.cc_surplus_split_pct}% of raw surplus (${fmtMoney(Math.max(0, cc.raw_surplus))})`}
-						</div>
-					</div>
-				</div>
-
-				<div class="cc-math-rows num">
-					<div class="cc-math-row">
-						<span>
-							Projected Surplus
-							<span class="dim">
-								({cc.can_pay_in_full
-									? `needed from ${fmtSignedMoney(cc.raw_surplus)}`
-									: `${cc.cc_surplus_split_pct}% of ${fmtMoney(Math.max(0, cc.raw_surplus))}`})
-							</span>
-						</span>
-						<strong class="pos">+{fmtMoney(cc.surplus_to_cc)}</strong>
-					</div>
-					<div class="cc-math-row">
-						<span>
-							+ Credit Card Budget Items
-							<span class="dim">(budget lines funded by a Credit Card)</span>
-						</span>
-						<strong class="pos">+{fmtMoney(cc.cc_budget_total)}</strong>
-					</div>
-					<div class="cc-math-row total">
-						<span>= Estimated Credit Card Payment</span>
-						<strong style="color: var(--sky);">{fmtMoney(cc.est_cc_payment)}</strong>
-					</div>
-					<div class="cc-math-row">
-						<span>Surplus Left for Debt Snowball</span>
-						<strong class:pos={cc.net_surplus > 0}>{fmtMoney(Math.max(0, cc.net_surplus))}</strong>
-					</div>
-				</div>
-
-				{#if !cc.can_pay_in_full}
-					<div class="cc-split-bar">
-						<div class="row-between" style="gap: 10px; margin-bottom: 6px;">
-							<label for="cc-split-slider" style="font-size: 13px; font-weight: 600;">
-								Optional Surplus Split: Credit Card vs. Debt Snowball
-							</label>
-							<span class="num" style="font-size: 12.5px;">
-								<strong>{ccSplitDraft}%</strong> to CC · <strong>{100 - ccSplitDraft}%</strong> to Snowball
-							</span>
-						</div>
-						<div class="row" style="gap: 10px;">
-							<input
-								id="cc-split-slider"
-								type="range"
-								min="0"
-								max="100"
-								step="5"
-								style="flex: 1;"
-								bind:value={ccSplitDraft}
-								onchange={() => saveCcSplitPct(ccSplitDraft)}
-							/>
-							<input
-								type="number"
-								aria-label="Credit card surplus split percentage"
-								min="0"
-								max="100"
-								style="width: 72px;"
-								bind:value={ccSplitDraft}
-							/>
-							<button
-								type="button"
-								class="btn btn-primary btn-xs"
-								disabled={savingCcSplit}
-								onclick={() => saveCcSplitPct(ccSplitDraft)}
-							>
-								{savingCcSplit ? 'Saving…' : 'Apply'}
-							</button>
-						</div>
-					</div>
-				{/if}
-			</section>
-		{/if}
-
-		<!-- Progressive Budget Lines Section -->
+		<!-- Variable Items Section (Supports Multi-Tx Link, Manual Paid, Est. Remaining Override & 5-Week Scaling) -->
 		<section class="card">
 			<div class="card-header">
 				<div>
 					<h3 class="card-title">
-						Progressive Budget Lines
-						{#if (monthData.progressive_items?.length ?? 0) > 0}
-							<span class="badge badge-sky num">
-								{monthData.progressive_items?.length ?? 0} active
-							</span>
-						{/if}
+						Variable Budget Items
+						<span class="badge badge-sky num">{monthData.variable_buckets.length} active</span>
 					</h3>
 					<p class="card-subtitle">
-						Multi-payment items (e.g., Groceries, Home Projects) · Paid
-						<span class="num pos">{fmtMoney(monthData.progressive_paid_total ?? 0)}</span> · Est. Remaining
-						<span class="num warn">{fmtMoney(monthData.progressive_remaining_total ?? 0)}</span>
+						Spent <span class="num">{fmtMoney(monthData.buckets_spent_total ?? 0)}</span> of
+						<span class="num">{fmtMoney(monthData.buckets_expected_total ?? 0)}</span> · Est. Remaining
+						<span class="num warn">{fmtMoney(monthData.buckets_remaining_total ?? 0)}</span>
 					</p>
 				</div>
-				<button
-					type="button"
-					class="btn btn-sm"
-					onclick={() => openAddLineModal('progressive')}
-				>
-					+ Add Progressive Line
-				</button>
-			</div>
-
-			{#if !monthData.progressive_items || monthData.progressive_items.length === 0}
-				<div class="empty-state" style="padding: 16px;">
-					No progressive budget lines this month. Use <strong>+ Add Progressive Line</strong> for
-					multi-payment categories where you want to link multiple transactions, log manual paid amounts,
-					or override your remaining estimate for this month.
+				<div class="row" style="gap: 8px;">
+					{#if (monthData.bucket_overage_total ?? 0) > 0}
+						<span class="badge badge-red num">
+							Overage {fmtMoney(monthData.bucket_overage_total ?? 0)}
+						</span>
+					{/if}
+					<button
+						type="button"
+						class="btn btn-sm"
+						onclick={() => openAddLineModal('variable_bucket')}
+					>
+						+ Add Variable Item
+					</button>
 				</div>
-			{:else}
-				<div class="progressive-grid">
-					{#each monthData.progressive_items as prog (prog.id)}
-						{@const color = progressColor(prog.pct_used)}
-						{@const linkedList = prog.linked_transactions ?? []}
-						<div class="progressive-card">
-							<div class="row-between" style="gap: 8px; align-items: flex-start;">
-								<div style="min-width: 0;">
-									<div class="row" style="gap: 6px;">
-										<strong style="font-size: 14.5px;">{prog.name}</strong>
-										<span class="badge badge-sky">Progressive</span>
-										<select
-											class="inline-acct-select"
-											class:is-cc={prog.funding_account_type === 'credit_card'}
-											aria-label="Funding account for {prog.name}"
-											value={lineFundingValue(prog)}
-											disabled={updatingFundingLineId === prog.id}
-											onchange={(e) =>
-												quickSetFundingAccount(prog, (e.currentTarget as HTMLSelectElement).value)}
-										>
-											<option value="">Primary Checking</option>
-											{#each accounts as a (a.id)}
-												<option value={String(a.id)}>
-													{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
-												</option>
-											{/each}
-										</select>
-										{#if prog.has_remaining_override}
-											<span class="badge badge-amber">Manual Est.</span>
-										{/if}
-									</div>
-								</div>
-								<div class="row" style="gap: 4px; flex-shrink: 0;">
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs"
-										onclick={() => openLineLinkModal(prog)}
-									>
-										+ Link Tx
-									</button>
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs"
-										onclick={() => openEditLineModal(prog)}
-									>
-										Edit
-									</button>
-									<button
-										type="button"
-										class="btn btn-ghost btn-xs neg"
-										onclick={() => deleteMonthLine(prog)}
-									>
-										Del
-									</button>
-								</div>
-							</div>
-
-							<div class="row-between num" style="margin-top: 8px; font-size: 13px;">
-								<span>
-									Paid <strong>{fmtMoney(prog.total_paid)}</strong>
-									<span class="muted">
-										/ {fmtMoney(prog.effective_budget)}
-										{#if prog.has_remaining_override && prog.effective_budget !== prog.expected_amount}
-											(base {fmtMoney(prog.expected_amount)})
-										{/if}
-									</span>
-								</span>
-								<span
-									class:pos={color === 'green'}
-									class:warn={color === 'amber'}
-									class:neg={color === 'red'}
-								>
-									{fmtMoney(prog.remaining)} remaining
-								</span>
-							</div>
-
-							<div class="progress progress-sm" style="margin-top: 6px;">
-								<div
-									class="progress-fill"
-									class:amber={color === 'amber'}
-									class:red={color === 'red'}
-									style:width="{Math.min(100, prog.pct_used)}%"
-								></div>
-							</div>
-
-							<!-- Inline Paid / Manual Paid / Est. Remaining Controls -->
-							<div class="prog-controls">
-								<div class="prog-metric-pill">
-									<span class="dim">Linked</span>
-									<strong class="num">{fmtMoney(prog.linked_paid_total)}</strong>
-									<span class="dim">({linkedList.length})</span>
-								</div>
-
-								<div class="prog-metric-pill">
-									<span class="dim">Manual Paid</span>
-									{#if editingManualPaidLineId === prog.id}
-										<div class="inline-override">
-											<div style="width: 100px;">
-												<MoneyInput bind:value={manualPaidDraft} ariaLabel="Manual paid amount" />
-											</div>
-											<button
-												type="button"
-												class="btn btn-primary btn-xs"
-												disabled={savingManualPaidId === prog.id}
-												onclick={() => saveManualPaid(prog)}
-											>
-												Save
-											</button>
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs"
-												onclick={() => (editingManualPaidLineId = null)}
-											>
-												×
-											</button>
-										</div>
-									{:else}
-										<strong class="num">{fmtMoney(prog.manual_paid_amount)}</strong>
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs"
-											onclick={() => startEditManualPaid(prog)}
-										>
-											Edit
-										</button>
-									{/if}
-								</div>
-
-								<div class="prog-metric-pill">
-									<span class="dim">Est. Remaining</span>
-									{#if editingRemainingLineId === prog.id}
-										<div class="inline-override">
-											<div style="width: 100px;">
-												<MoneyInput bind:value={remainingDraft} ariaLabel="Estimated remaining override" />
-											</div>
-											<button
-												type="button"
-												class="btn btn-primary btn-xs"
-												disabled={savingRemainingId === prog.id}
-												onclick={() => saveRemainingOverride(prog, false)}
-											>
-												Save
-											</button>
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs"
-												onclick={() => (editingRemainingLineId = null)}
-											>
-												×
-											</button>
-										</div>
-									{:else}
-										<strong class="num warn">{fmtMoney(prog.remaining)}</strong>
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs"
-											onclick={() => startEditRemaining(prog)}
-										>
-											Adjust
-										</button>
-										{#if prog.has_remaining_override}
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs"
-												disabled={savingRemainingId === prog.id}
-												onclick={() => saveRemainingOverride(prog, true)}
-											>
-												Reset to Auto
-											</button>
-										{/if}
-									{/if}
-								</div>
-							</div>
-
-							{#if linkedList.length > 0}
-								<div class="prog-linked-list">
-									{#each linkedList as tx (tx.id)}
-										{@const uKey = `${prog.id}:${tx.id}`}
-										<div class="prog-linked-row">
-											<span class="dim num" style="font-size: 11.5px;">{fmtDate(tx.posted_date)}</span>
-											<span class="prog-linked-merchant">{tx.merchant_name || tx.description}</span>
-											<strong class="num">{fmtMoney(Math.abs(tx.amount))}</strong>
-											<button
-												type="button"
-												class="btn btn-ghost btn-xs neg"
-												title="Unlink transaction"
-												disabled={unlinkingKey === uKey}
-												onclick={() => unlinkLineTransaction(prog, tx)}
-											>
-												×
-											</button>
-										</div>
-									{/each}
-								</div>
-							{/if}
-						</div>
-					{/each}
-				</div>
-			{/if}
-		</section>
-
-		<!-- Variable Buckets Section -->
-		<section class="card">
-			<div class="card-header">
-				<div>
-					<h3 class="card-title">Variable Buckets</h3>
-					<p class="card-subtitle">
-						Tap any bucket to inspect matching ledger spending · Spent
-						<span class="num">{fmtMoney(monthData.buckets_spent_total ?? 0)}</span> of
-						<span class="num">{fmtMoney(monthData.buckets_expected_total ?? 0)}</span>
-					</p>
-				</div>
-				{#if (monthData.bucket_overage_total ?? 0) > 0}
-					<span class="badge badge-red num">
-						Overage {fmtMoney(monthData.bucket_overage_total ?? 0)}
-					</span>
-				{/if}
 			</div>
 
 			{#if monthData.variable_buckets.length === 0}
 				<div class="empty-state">
-					No variable buckets in this month&rsquo;s sheet yet. Add one under Main Budget or as a one-off
-					line.
+					No variable items in this month&rsquo;s sheet yet. Click <strong>+ Add Variable Item</strong>
+					or configure items in Main Budget.
 				</div>
 			{:else}
 				<div class="bucket-grid">
@@ -2600,6 +2074,8 @@
 							(bucket.expected_amount > 0 &&
 								bucket.projected_month_end_pace > bucket.expected_amount * 1.15)}
 						{@const isExpanded = expandedBucketId === bucket.id}
+						{@const linkedList = bucket.linked_transactions ?? []}
+						{@const schedTag = formatScheduleTag(bucket)}
 						<div class="bucket-card" class:expanded={isExpanded}>
 							<button
 								type="button"
@@ -2608,11 +2084,14 @@
 								onclick={() => toggleBucketDrilldown(bucket)}
 							>
 								<div class="row-between" style="gap: 8px;">
-									<div class="row" style="gap: 7px; min-width: 0;">
+									<div class="row" style="gap: 6px; min-width: 0; flex-wrap: wrap;">
 										<strong style="font-size: 14.5px;">{bucket.name}</strong>
 										<span class="dim num" style="font-size: 12px;">
 											({bucket.tx_count} {bucket.tx_count === 1 ? 'tx' : 'txs'})
 										</span>
+										{#if schedTag}
+											<span class="badge badge-sky">{schedTag}</span>
+										{/if}
 										{#if bucket.funding_account_name}
 											<span
 												class="badge"
@@ -2649,7 +2128,9 @@
 								<div class="row-between num" style="margin-top: 8px; font-size: 13px;">
 									<span>
 										<strong>{fmtMoney(bucket.spent)}</strong>
-										<span class="muted"> / {fmtMoney(bucket.expected_amount)}</span>
+										<span class="muted">
+											/ {fmtMoney(bucket.effective_budget || bucket.expected_amount)}
+										</span>
 									</span>
 									<span
 										class:pos={color === 'green'}
@@ -2676,25 +2157,162 @@
 
 							{#if isExpanded}
 								<div class="bucket-drill">
-									<div class="row-between" style="gap: 8px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border);">
-										<span class="dim" style="font-size: 12px;">Funding Account</span>
-										<select
-											class="inline-acct-select"
-											class:is-cc={bucket.funding_account_type === 'credit_card'}
-											aria-label="Funding account for {bucket.name}"
-											value={lineFundingValue(bucket)}
-											disabled={updatingFundingLineId === bucket.id}
-											onchange={(e) =>
-												quickSetFundingAccount(bucket, (e.currentTarget as HTMLSelectElement).value)}
-										>
-											<option value="">Primary Checking</option>
-											{#each accounts as a (a.id)}
-												<option value={String(a.id)}>
-													{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
-												</option>
-											{/each}
-										</select>
+									<div class="row-between" style="gap: 8px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border); flex-wrap: wrap;">
+										<div class="row" style="gap: 8px;">
+											<span class="dim" style="font-size: 12px;">Funding Account</span>
+											<select
+												class="inline-acct-select"
+												class:is-cc={bucket.funding_account_type === 'credit_card'}
+												aria-label="Funding account for {bucket.name}"
+												value={lineFundingValue(bucket)}
+												disabled={updatingFundingLineId === bucket.id}
+												onchange={(e) =>
+													quickSetFundingAccount(bucket, (e.currentTarget as HTMLSelectElement).value)}
+											>
+												<option value="">Primary Checking</option>
+												{#each accounts as a (a.id)}
+													<option value={String(a.id)}>
+														{a.name}{a.account_type === 'credit_card' ? ' (CC)' : ''}
+													</option>
+												{/each}
+											</select>
+										</div>
+										<div class="row" style="gap: 4px;">
+											<button
+												type="button"
+												class="btn btn-xs"
+												onclick={() => openLineLinkModal(bucket)}
+											>
+												+ Link Tx
+											</button>
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs"
+												onclick={() => openEditLineModal(bucket)}
+											>
+												Edit
+											</button>
+											<button
+												type="button"
+												class="btn btn-ghost btn-xs neg"
+												onclick={() => deleteMonthLine(bucket)}
+											>
+												Del
+											</button>
+										</div>
 									</div>
+
+									<!-- Inline Manual Paid & Est. Remaining Controls -->
+									<div class="prog-controls" style="margin-bottom: 8px;">
+										<div class="prog-metric-pill">
+											<span class="dim">Linked</span>
+											<strong class="num">{fmtMoney(bucket.linked_paid_total ?? 0)}</strong>
+											<span class="dim">({linkedList.length})</span>
+										</div>
+
+										<div class="prog-metric-pill">
+											<span class="dim">Manual Paid</span>
+											{#if editingManualPaidLineId === bucket.id}
+												<div class="inline-override">
+													<div style="width: 100px;">
+														<MoneyInput bind:value={manualPaidDraft} ariaLabel="Manual paid amount" />
+													</div>
+													<button
+														type="button"
+														class="btn btn-primary btn-xs"
+														disabled={savingManualPaidId === bucket.id}
+														onclick={() => saveManualPaid(bucket)}
+													>
+														Save
+													</button>
+													<button
+														type="button"
+														class="btn btn-ghost btn-xs"
+														onclick={() => (editingManualPaidLineId = null)}
+													>
+														×
+													</button>
+												</div>
+											{:else}
+												<strong class="num">{fmtMoney(bucket.manual_paid_amount ?? 0)}</strong>
+												<button
+													type="button"
+													class="btn btn-ghost btn-xs"
+													onclick={() => startEditManualPaid(bucket)}
+												>
+													Edit
+												</button>
+											{/if}
+										</div>
+
+										<div class="prog-metric-pill">
+											<span class="dim">Est. Remaining</span>
+											{#if editingRemainingLineId === bucket.id}
+												<div class="inline-override">
+													<div style="width: 100px;">
+														<MoneyInput bind:value={remainingDraft} ariaLabel="Estimated remaining override" />
+													</div>
+													<button
+														type="button"
+														class="btn btn-primary btn-xs"
+														disabled={savingRemainingId === bucket.id}
+														onclick={() => saveRemainingOverride(bucket, false)}
+													>
+														Save
+													</button>
+													<button
+														type="button"
+														class="btn btn-ghost btn-xs"
+														onclick={() => (editingRemainingLineId = null)}
+													>
+														×
+													</button>
+												</div>
+											{:else}
+												<strong class="num warn">{fmtMoney(bucket.remaining)}</strong>
+												<button
+													type="button"
+													class="btn btn-ghost btn-xs"
+													onclick={() => startEditRemaining(bucket)}
+												>
+													Adjust
+												</button>
+												{#if bucket.has_remaining_override}
+													<button
+														type="button"
+														class="btn btn-ghost btn-xs"
+														disabled={savingRemainingId === bucket.id}
+														onclick={() => saveRemainingOverride(bucket, true)}
+													>
+														Reset to Auto
+													</button>
+												{/if}
+											{/if}
+										</div>
+									</div>
+
+									{#if linkedList.length > 0}
+										<div class="prog-linked-list" style="margin-bottom: 8px;">
+											{#each linkedList as ltx (ltx.id)}
+												{@const uKey = `${bucket.id}:${ltx.id}`}
+												<div class="prog-linked-row">
+													<span class="dim num" style="font-size: 11.5px;">{fmtDate(ltx.posted_date)}</span>
+													<span class="prog-linked-merchant">{ltx.merchant_name || ltx.description}</span>
+													<strong class="num">{fmtMoney(Math.abs(ltx.amount))}</strong>
+													<button
+														type="button"
+														class="btn btn-ghost btn-xs neg"
+														title="Unlink transaction"
+														disabled={unlinkingKey === uKey}
+														onclick={() => unlinkLineTransaction(bucket, ltx)}
+													>
+														×
+													</button>
+												</div>
+											{/each}
+										</div>
+									{/if}
+
 									{#if bucketTxLoading}
 										<p class="muted" style="margin: 0; font-size: 12.5px;">Loading transactions…</p>
 									{:else if bucketTxError}
@@ -2702,7 +2320,7 @@
 									{:else if bucketTxs.length === 0}
 										<div class="row-between">
 											<span class="muted" style="font-size: 12.5px;">
-												No matching spending recorded yet in {monthLabel(appState.month)}.
+												No category-matched spending recorded yet in {monthLabel(appState.month)}.
 											</span>
 											<a class="btn btn-ghost btn-xs" href={bucketLedgerHref(bucket)}>
 												Open in Ledger →
@@ -2730,114 +2348,11 @@
 												</div>
 											{/each}
 										</div>
-										<div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border); gap: 8px;">
-											<div class="row" style="gap: 6px;">
-												{#if editingRemainingLineId === bucket.id}
-													<div class="inline-override">
-														<span class="dim" style="font-size: 11.5px;">Est. Rem:</span>
-														<div style="width: 100px;">
-															<MoneyInput bind:value={remainingDraft} ariaLabel="Bucket estimated remaining override" />
-														</div>
-														<button
-															type="button"
-															class="btn btn-primary btn-xs"
-															disabled={savingRemainingId === bucket.id}
-															onclick={() => saveRemainingOverride(bucket, false)}
-														>
-															Save
-														</button>
-														<button
-															type="button"
-															class="btn btn-ghost btn-xs"
-															onclick={() => (editingRemainingLineId = null)}
-														>
-															×
-														</button>
-													</div>
-												{:else}
-													<button
-														type="button"
-														class="btn btn-ghost btn-xs"
-														onclick={() => startEditRemaining(bucket)}
-													>
-														Set Est. Remaining
-													</button>
-													{#if bucket.has_remaining_override}
-														<button
-															type="button"
-															class="btn btn-ghost btn-xs"
-															disabled={savingRemainingId === bucket.id}
-															onclick={() => saveRemainingOverride(bucket, true)}
-														>
-															Reset to Auto
-														</button>
-													{/if}
-												{/if}
-												<button
-													type="button"
-													class="btn btn-ghost btn-xs"
-													onclick={() => openEditLineModal(bucket)}
-												>
-													Adjust Target
-												</button>
-											</div>
+										<div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border);">
+											<span class="dim" style="font-size: 11.5px;">Category Ledger Matches</span>
 											<a class="btn btn-ghost btn-xs" href={bucketLedgerHref(bucket)}>
 												Open in Ledger →
 											</a>
-										</div>
-									{/if}
-									{#if !bucketTxLoading && !bucketTxError && bucketTxs.length === 0}
-										<div class="row-between" style="padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--border); gap: 8px;">
-											<div class="row" style="gap: 6px;">
-												{#if editingRemainingLineId === bucket.id}
-													<div class="inline-override">
-														<span class="dim" style="font-size: 11.5px;">Est. Rem:</span>
-														<div style="width: 100px;">
-															<MoneyInput bind:value={remainingDraft} ariaLabel="Bucket estimated remaining override" />
-														</div>
-														<button
-															type="button"
-															class="btn btn-primary btn-xs"
-															disabled={savingRemainingId === bucket.id}
-															onclick={() => saveRemainingOverride(bucket, false)}
-														>
-															Save
-														</button>
-														<button
-															type="button"
-															class="btn btn-ghost btn-xs"
-															onclick={() => (editingRemainingLineId = null)}
-														>
-															×
-														</button>
-													</div>
-												{:else}
-													<button
-														type="button"
-														class="btn btn-ghost btn-xs"
-														onclick={() => startEditRemaining(bucket)}
-													>
-														Set Est. Remaining
-													</button>
-													{#if bucket.has_remaining_override}
-														<button
-															type="button"
-															class="btn btn-ghost btn-xs"
-															disabled={savingRemainingId === bucket.id}
-															onclick={() => saveRemainingOverride(bucket, true)}
-														>
-															Reset to Auto
-														</button>
-													{/if}
-												{/if}
-												<button
-													type="button"
-													class="btn btn-ghost btn-xs"
-													onclick={() => openEditLineModal(bucket)}
-												>
-													Adjust Target
-												</button>
-											</div>
 										</div>
 									{/if}
 								</div>
@@ -2848,12 +2363,12 @@
 			{/if}
 		</section>
 
-		<!-- Recurring Bills Checklist -->
+		<!-- Fixed Items Checklist -->
 		<section class="card">
 			<div class="card-header">
 				<div>
 					<h3 class="card-title">
-						Recurring Bills Checklist
+						Fixed Budget Items
 						<span class="badge badge-green num">
 							{paidBillsCount} / {monthData.recurring_bills.length} paid
 						</span>
@@ -2864,14 +2379,14 @@
 					</p>
 				</div>
 				<button type="button" class="btn btn-sm" onclick={() => openAddLineModal('bill')}>
-					+ Add One-Off Line
+					+ Add Fixed Item
 				</button>
 			</div>
 
 			{#if monthData.recurring_bills.length === 0}
 				<div class="empty-state">
-					No recurring bills in this month&rsquo;s sheet yet. Add bills in Main Budget or click
-					<strong>+ Add One-Off Line</strong>.
+					No fixed items in this month&rsquo;s sheet yet. Add bills in Main Budget or click
+					<strong>+ Add Fixed Item</strong>.
 				</div>
 			{:else}
 				<div class="bill-checklist">
@@ -2882,6 +2397,7 @@
 							bill.expected_amount > bill.previous_amount}
 						{@const linkedList = bill.linked_transactions ?? []}
 						{@const linkedCount = bill.linked_count ?? linkedList.length}
+						{@const schedTag = formatScheduleTag(bill)}
 						<div class="bill-row" class:paid={bill.is_paid} class:price-warn={bill.price_changed}>
 							<label class="bill-check-wrap" aria-label="Mark {bill.name} paid">
 								<input
@@ -2897,8 +2413,11 @@
 									{#if bill.recurring_bill_id == null}
 										<span class="badge badge-sky">One-Off</span>
 									{/if}
+									{#if schedTag}
+										<span class="badge badge-sky">{schedTag}</span>
+									{/if}
 									{#if bill.group_all_matches}
-										<span class="badge badge-sky">Grouped</span>
+										<span class="badge badge-sky">Multi-Match</span>
 									{/if}
 									{#if bill.price_changed && bill.previous_amount != null}
 										<span class="badge badge-amber num">
@@ -2928,9 +2447,6 @@
 											</option>
 										{/each}
 									</select>
-									{#if bill.due_day != null}
-										<span class="dim num">Due day {bill.due_day}</span>
-									{/if}
 									{#if bill.paid_date}
 										<span class="pos num">Paid {fmtDate(bill.paid_date)}</span>
 									{/if}
@@ -3031,203 +2547,6 @@
 				</div>
 			{/if}
 		</section>
-
-		<!-- Breakdown by Account Section -->
-		{#if (monthData.account_breakdown?.length ?? 0) > 0}
-			<section class="card" aria-label="Breakdown by Account">
-				<div class="card-header">
-					<div>
-						<h3 class="card-title">Breakdown by Account</h3>
-						<p class="card-subtitle">
-							Monthly budget grouped by funding account — Checking vs. Credit Card obligations
-						</p>
-					</div>
-				</div>
-
-				<div class="acct-breakdown-list">
-					{#each monthData.account_breakdown ?? [] as grp (`${grp.account_id ?? 'unassigned'}-${grp.account_name}`)}
-						{@const grpKey = `${grp.account_id ?? 'unassigned'}-${grp.account_name}`}
-						{@const isOpen = Boolean(expandedAccountKeys[grpKey])}
-						<div class="acct-breakdown-card">
-							<button
-								type="button"
-								class="acct-breakdown-btn"
-								aria-expanded={isOpen}
-								onclick={() => toggleAccountBreakdown(grpKey)}
-							>
-								<div class="row" style="gap: 8px; min-width: 0;">
-									<strong style="font-size: 14px;">{grp.account_name}</strong>
-									<span
-										class="badge"
-										class:badge-amber={grp.is_credit_card}
-										class:badge-green={!grp.is_credit_card}
-									>
-										{grp.is_credit_card ? 'Credit Card' : grp.account_type.replaceAll('_', ' ')}
-									</span>
-									<span class="dim num" style="font-size: 12px;">
-										{grp.item_count} {grp.item_count === 1 ? 'item' : 'items'}
-									</span>
-								</div>
-								<div class="acct-breakdown-totals num">
-									<div>
-										<span class="dim">Budgeted</span>
-										<strong>{fmtMoney(grp.budgeted_total)}</strong>
-									</div>
-									<div>
-										<span class="dim">Paid</span>
-										<strong class="pos">{fmtMoney(grp.paid_total)}</strong>
-									</div>
-									<div>
-										<span class="dim">Remaining</span>
-										<strong class:warn={grp.remaining_total > 0}>{fmtMoney(grp.remaining_total)}</strong>
-									</div>
-									<span class="chevron" class:open={isOpen} aria-hidden="true">›</span>
-								</div>
-							</button>
-
-							{#if isOpen}
-								<div class="acct-breakdown-items">
-									{#each grp.items as item (item.id)}
-										<div class="acct-breakdown-item-row">
-											<div class="row" style="gap: 6px; min-width: 0;">
-												<span>{item.name}</span>
-												<span class="badge">{kindLabel(item.item_kind)}</span>
-												{#if item.has_remaining_override}
-													<span class="badge badge-amber">Manual Est.</span>
-												{/if}
-											</div>
-											<div class="row num" style="gap: 12px; font-size: 12.5px; flex-shrink: 0;">
-												<span class="muted">Bud {fmtMoney(item.budgeted)}</span>
-												<span class="pos">Paid {fmtMoney(item.paid)}</span>
-												<strong class:warn={item.remaining > 0}>Rem {fmtMoney(item.remaining)}</strong>
-											</div>
-										</div>
-									{/each}
-								</div>
-							{/if}
-						</div>
-					{/each}
-				</div>
-			</section>
-		{/if}
-
-		<!-- Discretionary Spending & Monthly AI Review Grid -->
-		<div class="grid-2">
-			<!-- Discretionary Spending Card -->
-			<section class="card">
-				<div class="card-header">
-					<div>
-						<h3 class="card-title">Discretionary Spending</h3>
-						<p class="card-subtitle">Unbudgeted spending outside recurring bills &amp; variable buckets</p>
-					</div>
-					<strong class="num neg" style="font-size: 18px;">
-						{fmtMoney(monthData.discretionary_spending.total)}
-					</strong>
-				</div>
-
-				<div class="row-between" style="margin-bottom: 8px;">
-					<span class="muted num" style="font-size: 12.5px;">
-						{monthData.discretionary_spending.count}
-						{monthData.discretionary_spending.count === 1 ? 'transaction' : 'transactions'}
-					</span>
-					<div class="row" style="gap: 6px;">
-						{#if monthData.discretionary_spending.transactions.length > 0}
-							<button
-								type="button"
-								class="btn btn-ghost btn-xs"
-								aria-expanded={discretionaryOpen}
-								onclick={() => (discretionaryOpen = !discretionaryOpen)}
-							>
-								{discretionaryOpen ? 'Hide list' : 'Show transactions'}
-							</button>
-						{/if}
-						<a class="btn btn-ghost btn-xs" href="/ledger?month={encodeURIComponent(appState.month)}">
-							Ledger →
-						</a>
-					</div>
-				</div>
-
-				{#if discretionaryOpen && monthData.discretionary_spending.transactions.length > 0}
-					<div class="drill-list">
-						{#each monthData.discretionary_spending.transactions as tx (tx.id)}
-							<div class="drill-row">
-								<div style="min-width: 0; flex: 1;">
-									<div class="drill-merchant">{tx.merchant_name || tx.description}</div>
-									<div class="row" style="gap: 6px; margin-top: 2px;">
-										<span class="dim num" style="font-size: 11.5px;">{fmtDate(tx.posted_date)}</span>
-										<span class="badge" style="font-size: 10.5px; padding: 1px 6px;">
-											{tx.category_name}
-										</span>
-										{#if tx.account_name}
-											<span class="dim" style="font-size: 11.5px;">{tx.account_name}</span>
-										{/if}
-									</div>
-								</div>
-								<strong class="num neg" style="white-space: nowrap;">
-									{fmtMoney(Math.abs(tx.amount))}
-								</strong>
-							</div>
-						{/each}
-					</div>
-				{:else if monthData.discretionary_spending.count === 0}
-					<p class="muted" style="margin: 0; font-size: 13px;">
-						No unbudgeted discretionary spending detected this month.
-					</p>
-				{/if}
-			</section>
-
-			<!-- Monthly AI Budget Review Card -->
-			<section class="card">
-				<div class="card-header">
-					<div>
-						<h3 class="card-title">Monthly AI Budget Review</h3>
-						<p class="card-subtitle">Gemini review of pace, bill drift &amp; savings opportunities</p>
-					</div>
-					<button
-						type="button"
-						class="btn btn-primary btn-sm"
-						disabled={runningAiReview}
-						onclick={runAiReview}
-					>
-						{runningAiReview ? 'Analyzing…' : 'Run AI Monthly Review'}
-					</button>
-				</div>
-
-				{#if monthData.latest_ai_review}
-					{@const review = monthData.latest_ai_review}
-					<div class="ai-review-box">
-						<div class="row-between" style="margin-bottom: 6px;">
-							<span
-								class="badge"
-								class:badge-red={review.severity === 'alert'}
-								class:badge-amber={review.severity === 'warning'}
-								class:badge-green={review.severity === 'tip'}
-								class:badge-sky={review.severity === 'info'}
-							>
-								{review.kind.replaceAll('_', ' ')}
-							</span>
-							<div class="row" style="gap: 6px;">
-								{#if review.estimated_monthly_savings && review.estimated_monthly_savings > 0}
-									<span class="badge badge-green num">
-										Save {fmtMoney(review.estimated_monthly_savings, true)}/mo
-									</span>
-								{/if}
-								<span class="dim" style="font-size: 11.5px;">
-									{fmtDateTime(review.created_at)}
-								</span>
-							</div>
-						</div>
-						<h4 style="margin: 4px 0 6px; font-size: 14.5px;">{review.title}</h4>
-						<p class="muted ai-review-body">{review.body}</p>
-					</div>
-				{:else}
-					<div class="empty-state" style="padding: 20px 14px;">
-						No monthly AI review generated yet. Click <strong>Run AI Monthly Review</strong> to
-						analyze {monthLabel(appState.month)}.
-					</div>
-				{/if}
-			</section>
-		</div>
 	{/if}
 
 <!-- =========================================================================
@@ -3328,23 +2647,31 @@
 			</div>
 		{/if}
 
-		<!-- Section A: Monthly Recurring Bills -->
+		<!-- Section A: Fixed Budget Items -->
 		<section class="card">
 			<div class="card-header">
 				<div>
-					<h3 class="card-title">Monthly Recurring Bills</h3>
-					<p class="card-subtitle">Fixed &amp; recurring monthly obligations</p>
+					<h3 class="card-title">Fixed Budget Items</h3>
+					<p class="card-subtitle">Fixed recurring obligations (monthly, weekly, biweekly, or Nth-weekday)</p>
 				</div>
 				<button type="button" class="btn btn-sm" onclick={() => openAddMainModal('bill')}>
-					+ Add Bill
+					+ Add Fixed Item
 				</button>
 			</div>
 
 			{#if mainData.bills.length === 0}
-				<div class="empty-state">No monthly recurring bills configured yet.</div>
+				<div class="empty-state">No fixed budget items configured yet.</div>
 			{:else}
 				<div class="table-wrap">
 					<table>
+						<colgroup>
+							<col style="width: 28%;" />
+							<col style="width: 16%;" />
+							<col style="width: 12%;" />
+							<col style="width: 12%;" />
+							<col style="width: 18%;" />
+							<col style="width: 14%;" />
+						</colgroup>
 						<thead>
 							<tr>
 								<th>Item</th>
@@ -3357,21 +2684,22 @@
 						</thead>
 						<tbody>
 							{#each mainData.bills as item (item.id)}
+								{@const schedTag = formatScheduleTag(item)}
 								<tr class:row-amber={item.link_health === 'price_changed'}>
 									<td>
 										<div class="row" style="gap: 6px;">
 											<span style="font-weight: 600;">{item.name}</span>
 											{#if item.group_all_matches}
-												<span class="badge badge-sky">Grouped</span>
+												<span class="badge badge-sky">Multi-Match</span>
 											{/if}
 										</div>
-										<div class="row" style="gap: 6px; margin-top: 2px;">
+										<div class="row" style="gap: 5px; margin-top: 2px; flex-wrap: wrap;">
 											<span class="badge">{kindLabel(item.item_kind)}</span>
-											{#if item.due_day != null}
-												<span class="dim num" style="font-size: 11.5px;">Due {item.due_day}</span>
+											{#if schedTag}
+												<span class="badge badge-sky">{schedTag}</span>
 											{/if}
 											{#if item.is_autopay}
-												<span class="dim" style="font-size: 11.5px;">· Autopay</span>
+												<span class="dim" style="font-size: 11px;">· Autopay</span>
 											{/if}
 										</div>
 									</td>
@@ -3465,30 +2793,40 @@
 			{/if}
 		</section>
 
-		<!-- Section B: Variable Buckets -->
+		<!-- Section B: Variable Budget Items -->
 		<section class="card">
 			<div class="card-header">
 				<div>
-					<h3 class="card-title">Variable Buckets</h3>
-					<p class="card-subtitle">Monthly spending envelopes tracked automatically from Ledger categories</p>
+					<h3 class="card-title">Variable Budget Items</h3>
+					<p class="card-subtitle">
+						Weekly, biweekly, or monthly spending envelopes with multi-tx linking, 5-week/5-weekend scaling &amp; Est. Remaining overrides
+					</p>
 				</div>
 				<button
 					type="button"
 					class="btn btn-sm"
 					onclick={() => openAddMainModal('variable_bucket')}
 				>
-					+ Add Bucket
+					+ Add Variable Item
 				</button>
 			</div>
 
 			{#if mainData.variable_buckets.length === 0}
-				<div class="empty-state">No variable buckets configured yet.</div>
+				<div class="empty-state">No variable budget items configured yet.</div>
 			{:else}
 				<div class="table-wrap">
 					<table>
+						<colgroup>
+							<col style="width: 28%;" />
+							<col style="width: 18%;" />
+							<col style="width: 12%;" />
+							<col style="width: 12%;" />
+							<col style="width: 16%;" />
+							<col style="width: 14%;" />
+						</colgroup>
 						<thead>
 							<tr>
-								<th>Bucket</th>
+								<th>Item</th>
 								<th>Category / Account</th>
 								<th>Flexibility</th>
 								<th class="right">Monthly Target</th>
@@ -3498,15 +2836,18 @@
 						</thead>
 						<tbody>
 							{#each mainData.variable_buckets as item (item.id)}
+								{@const schedTag = formatScheduleTag(item)}
 								<tr>
 									<td>
 										<div class="row" style="gap: 6px;">
 											<span style="font-weight: 600;">{item.name}</span>
-											{#if item.group_all_matches}
-												<span class="badge badge-sky">Grouped</span>
+										</div>
+										<div class="row" style="gap: 5px; margin-top: 2px; flex-wrap: wrap;">
+											<span class="badge badge-sky">Variable</span>
+											{#if schedTag}
+												<span class="badge badge-sky">{schedTag}</span>
 											{/if}
 										</div>
-										<span class="badge badge-sky">Variable Bucket</span>
 									</td>
 									<td>
 										<div class="row" style="gap: 6px;">
@@ -3576,75 +2917,6 @@
 			{/if}
 		</section>
 
-		<!-- Section B2: Progressive Budget Templates -->
-		<section class="card">
-			<div class="card-header">
-				<div>
-					<h3 class="card-title">Progressive Budget Items</h3>
-					<p class="card-subtitle">
-						Multi-payment monthly budgets cloned into each month with multi-tx linking &amp; remaining overrides
-					</p>
-				</div>
-				<button
-					type="button"
-					class="btn btn-sm"
-					onclick={() => openAddMainModal('progressive')}
-				>
-					+ Add Progressive Item
-				</button>
-			</div>
-
-			{#if !mainData.progressive_items || mainData.progressive_items.length === 0}
-				<div class="empty-state">No recurring progressive items configured yet.</div>
-			{:else}
-				<div class="table-wrap">
-					<table>
-						<thead>
-							<tr>
-								<th>Name</th>
-								<th>Funding Account</th>
-								<th>Flexibility</th>
-								<th class="right">Monthly Target</th>
-								<th class="right">Actions</th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each mainData.progressive_items as item (item.id)}
-								<tr>
-									<td>
-										<strong>{item.name}</strong>
-										{#if item.notes}
-											<div class="dim" style="font-size: 11.5px;">{item.notes}</div>
-										{/if}
-									</td>
-									<td>{item.funding_account_name || item.account_name || 'Primary Checking'}</td>
-									<td><span class="badge">{flexLabel(item.cut_flexibility)}</span></td>
-									<td class="right num"><strong>{fmtMoney(item.expected_amount)}</strong></td>
-									<td class="right" style="white-space: nowrap;">
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs"
-											onclick={() => openEditMainModal(item)}
-										>
-											Edit
-										</button>
-										<button
-											type="button"
-											class="btn btn-ghost btn-xs neg"
-											disabled={busyBillId === item.id}
-											onclick={() => deleteMainItem(item)}
-										>
-											Del
-										</button>
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-		</section>
-
 		<!-- Section C: Annual / Sinking Funds -->
 		<section class="card">
 			<div class="card-header">
@@ -3666,6 +2938,15 @@
 			{:else}
 				<div class="table-wrap">
 					<table>
+						<colgroup>
+							<col style="width: 24%;" />
+							<col style="width: 14%;" />
+							<col style="width: 11%;" />
+							<col style="width: 11%;" />
+							<col style="width: 11%;" />
+							<col style="width: 15%;" />
+							<col style="width: 14%;" />
+						</colgroup>
 						<thead>
 							<tr>
 								<th>Item</th>
@@ -3813,6 +3094,13 @@
 			{:else}
 				<div class="table-wrap">
 					<table>
+						<colgroup>
+							<col style="width: 34%;" />
+							<col style="width: 21%;" />
+							<col style="width: 15%;" />
+							<col style="width: 15%;" />
+							<col style="width: 15%;" />
+						</colgroup>
 						<thead>
 							<tr>
 								<th>Earner &amp; Source</th>
@@ -4127,11 +3415,17 @@
 
 			<div class="form-row">
 				<div class="field">
-					<label for="line-kind">Type</label>
-					<select id="line-kind" bind:value={lineKind}>
-						<option value="bill">Bill / Expense</option>
-						<option value="progressive">Progressive (Multi-Payment)</option>
-						<option value="variable_bucket">Variable Bucket</option>
+					<label for="line-kind">Budget Section</label>
+					<select
+						id="line-kind"
+						bind:value={lineKind}
+						onchange={() => {
+							if (lineKind === 'variable_bucket') lineAmountType = 'variable';
+							else if (lineKind === 'bill') lineAmountType = 'fixed';
+						}}
+					>
+						<option value="bill">Fixed Bill / Expense</option>
+						<option value="variable_bucket">Variable Item</option>
 						<option value="sinking_fund">Sinking Fund</option>
 					</select>
 				</div>
@@ -4145,16 +3439,23 @@
 				</div>
 			</div>
 
-			<div class="form-row">
-				<div class="field">
-					<label for="line-expected">Expected Amount</label>
-					<MoneyInput id="line-expected" bind:value={lineExpected} />
-				</div>
-				<div class="field">
-					<label for="line-due">Due Day (1–31)</label>
-					<input id="line-due" type="number" min="1" max="31" placeholder="Optional" bind:value={lineDueDay} />
-				</div>
-			</div>
+			<ScheduleRuleEditor
+				idPrefix="line-sched"
+				monthIso={appState.month}
+				bind:amountType={lineAmountType}
+				bind:cadence={lineCadence}
+				bind:expectedAmount={lineExpected}
+				bind:perOccurrenceAmount={linePerOccurrence}
+				bind:dueDay={lineDueDay}
+				bind:scheduleMode={lineScheduleMode}
+				bind:scheduleWeekdays={lineScheduleWeekdays}
+				bind:scheduleNth={lineScheduleNth}
+				bind:scaleFiveWeekends={lineScaleFiveWeekends}
+				bind:matchPattern={lineMatchPattern}
+				bind:matchMinAmount={lineMatchMin}
+				bind:matchMaxAmount={lineMatchMax}
+				bind:matchDayTolerance={lineMatchDayTolerance}
+			/>
 
 			<div class="form-row">
 				<div class="field">
@@ -4189,7 +3490,7 @@
 				</div>
 			</div>
 
-			{#if lineKind === 'progressive' || lineKind === 'variable_bucket'}
+			{#if lineKind === 'variable_bucket' || lineAmountType === 'variable'}
 				<div class="form-row">
 					<div class="field">
 						<label for="line-manual-paid">Manual Paid Amount</label>
@@ -4275,24 +3576,20 @@
 				/>
 			</div>
 
-			<div class="form-row-3">
+			<div class="form-row">
 				<div class="field">
-					<label for="bill-kind">Kind</label>
-					<select id="bill-kind" bind:value={billKind}>
-						<option value="bill">Bill</option>
-						<option value="progressive">Progressive (Multi-Payment)</option>
-						<option value="variable_bucket">Variable Bucket</option>
+					<label for="bill-kind">Budget Section</label>
+					<select
+						id="bill-kind"
+						bind:value={billKind}
+						onchange={() => {
+							if (billKind === 'variable_bucket') billAmountType = 'variable';
+							else if (billKind === 'bill') billAmountType = 'fixed';
+						}}
+					>
+						<option value="bill">Fixed Bill / Expense</option>
+						<option value="variable_bucket">Variable Item</option>
 						<option value="sinking_fund">Sinking Fund</option>
-					</select>
-				</div>
-				<div class="field">
-					<label for="bill-cadence">Cadence</label>
-					<select id="bill-cadence" bind:value={billCadence}>
-						<option value="monthly">Monthly</option>
-						<option value="annual">Annual</option>
-						<option value="semi_annual">Semi-Annual</option>
-						<option value="quarterly">Quarterly</option>
-						<option value="weekly">Weekly</option>
 					</select>
 				</div>
 				<div class="field">
@@ -4305,16 +3602,23 @@
 				</div>
 			</div>
 
-			<div class="form-row">
-				<div class="field">
-					<label for="bill-amt">Expected Amount</label>
-					<MoneyInput id="bill-amt" bind:value={billExpected} />
-				</div>
-				<div class="field">
-					<label for="bill-due">Due Day (1–31)</label>
-					<input id="bill-due" type="number" min="1" max="31" placeholder="Optional" bind:value={billDueDay} />
-				</div>
-			</div>
+			<ScheduleRuleEditor
+				idPrefix="bill-sched"
+				monthIso={appState.month}
+				bind:amountType={billAmountType}
+				bind:cadence={billCadence}
+				bind:expectedAmount={billExpected}
+				bind:perOccurrenceAmount={billPerOccurrence}
+				bind:dueDay={billDueDay}
+				bind:scheduleMode={billScheduleMode}
+				bind:scheduleWeekdays={billScheduleWeekdays}
+				bind:scheduleNth={billScheduleNth}
+				bind:scaleFiveWeekends={billScaleFiveWeekends}
+				bind:matchPattern={billMatchPattern}
+				bind:matchMinAmount={billMatchMin}
+				bind:matchMaxAmount={billMatchMax}
+				bind:matchDayTolerance={billMatchDayTolerance}
+			/>
 
 			<div class="form-row">
 				<div class="field">
@@ -4349,24 +3653,10 @@
 				</div>
 			</div>
 
-			<div class="field">
-				<label for="bill-pattern">Ledger Match Pattern</label>
-				<input
-					id="bill-pattern"
-					type="text"
-					placeholder="Merchant substring to auto-match synced transactions"
-					bind:value={billMatchPattern}
-				/>
-			</div>
-
 			<div class="row" style="gap: 16px;">
 				<label class="checkbox-row">
 					<input type="checkbox" bind:checked={billIsAutopay} />
 					<span>Autopay</span>
-				</label>
-				<label class="checkbox-row">
-					<input type="checkbox" bind:checked={billIsVariable} />
-					<span>Variable amount</span>
 				</label>
 				<label class="checkbox-row">
 					<input type="checkbox" bind:checked={billGroupAllMatches} />
@@ -4825,21 +4115,22 @@
 
 			<div class="form-row-3">
 				<div class="field">
-					<label for="ai-kind">Kind</label>
+					<label for="ai-kind">Type</label>
 					<select id="ai-kind" bind:value={altItemKind}>
-						<option value="bill">Bill</option>
-						<option value="variable_bucket">Variable Bucket</option>
+						<option value="bill">Fixed</option>
+						<option value="variable_bucket">Variable</option>
 						<option value="sinking_fund">Sinking Fund</option>
 					</select>
 				</div>
 				<div class="field">
 					<label for="ai-cadence">Cadence</label>
 					<select id="ai-cadence" bind:value={altItemCadence}>
-						<option value="monthly">Monthly</option>
-						<option value="annual">Annual</option>
-						<option value="semi_annual">Semi-Annual</option>
-						<option value="quarterly">Quarterly</option>
 						<option value="weekly">Weekly</option>
+						<option value="biweekly">Biweekly</option>
+						<option value="monthly">Monthly</option>
+						<option value="quarterly">Quarterly</option>
+						<option value="semi_annual">Semi-Annual</option>
+						<option value="annual">Annual</option>
 					</select>
 				</div>
 				<div class="field">

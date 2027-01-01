@@ -1287,20 +1287,22 @@
 		font-size: 14.5px;
 	}
 	.sched-wrap {
-		overflow-x: auto;
+		overflow-x: hidden;
 		border-top: 1px solid var(--border);
 		padding-top: 8px;
 	}
 	.sched-table {
 		width: 100%;
+		table-layout: fixed;
 		border-collapse: collapse;
 		font-size: 12px;
 	}
 	.sched-table th,
 	.sched-table td {
-		padding: 5px 8px;
+		padding: 5px 6px;
 		border-bottom: 1px solid var(--border);
 		text-align: right;
+		overflow-wrap: anywhere;
 	}
 	.sched-table th:first-child,
 	.sched-table td:first-child,

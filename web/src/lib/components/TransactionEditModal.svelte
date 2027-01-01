@@ -14,7 +14,8 @@
 	interface BudgetLineOption {
 		id: number;
 		name: string;
-		item_kind: 'bill' | 'variable_bucket' | 'progressive' | 'sinking_fund' | string;
+		item_kind: 'bill' | 'variable_bucket' | 'sinking_fund' | string;
+		amount_type?: 'fixed' | 'variable' | string;
 		expected_amount: number;
 		actual_amount?: number | null;
 		is_paid?: boolean;
@@ -65,13 +66,11 @@
 			const res = await apiFetch<{
 				recurring_bills?: BudgetLineOption[];
 				variable_buckets?: BudgetLineOption[];
-				progressive_items?: BudgetLineOption[];
 				sinking_funds?: BudgetLineOption[];
 				lines?: BudgetLineOption[];
 			}>(`/api/budget/month?month=${encodeURIComponent(monthStr)}`);
 			const merged: BudgetLineOption[] = [
 				...(res.recurring_bills ?? []),
-				...(res.progressive_items ?? []),
 				...(res.variable_buckets ?? []),
 				...(res.sinking_funds ?? [])
 			];
@@ -111,10 +110,9 @@
 	});
 
 	function itemKindLabel(kind: string): string {
-		if (kind === 'progressive') return 'Progressive';
-		if (kind === 'variable_bucket') return 'Bucket';
+		if (kind === 'variable_bucket') return 'Variable';
 		if (kind === 'sinking_fund') return 'Sinking';
-		return 'Bill';
+		return 'Fixed';
 	}
 
 	async function handleSubmit(e: SubmitEvent) {

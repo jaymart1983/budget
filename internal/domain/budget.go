@@ -72,11 +72,15 @@ func (d *Domain) registerBudgetRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/budget/main/{bill_id}/revert-price", d.authWrap(d.handleRevertBillPrice))
 	mux.Handle("POST /api/budget/main/{bill_id}/link-transaction", d.authWrap(d.handleLinkBillTransaction))
 
-	// Budget Home & Persisting Month-End Settlements (/api/budget/home, /api/budget/settlements/*)
+	// Budget Home, Persisting Month-End Settlements & Visual Flow Rules (/api/budget/home, /settlements/*, /flow/*)
 	mux.Handle("GET /api/budget/home", d.authWrap(d.handleGetBudgetHome))
 	mux.Handle("POST /api/budget/settlements/{month}/lock", d.authWrap(d.handleLockBudgetSettlement))
 	mux.Handle("POST /api/budget/settlements/{month}/settle", d.authWrap(d.handleSettleBudgetSettlement))
 	mux.Handle("PATCH /api/budget/settlements/{month}", d.authWrap(d.handleUpdateBudgetSettlement))
+	mux.Handle("GET /api/budget/flow", d.authWrap(d.handleGetBudgetFlow))
+	mux.Handle("PUT /api/budget/flow", d.authWrap(d.handlePutBudgetFlow))
+	mux.Handle("POST /api/budget/flow/simulate", d.authWrap(d.handleSimulateBudgetFlow))
+	mux.Handle("POST /api/budget/flow/reset", d.authWrap(d.handleResetBudgetFlow))
 
 	// Monthly Working Sheet (/api/budget/month/*)
 	mux.Handle("GET /api/budget/month", d.authWrap(d.handleGetBudgetMonth))
@@ -2192,7 +2196,38 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 	if mb["cc_surplus_split_pct"] != nil {
 		ccSplitPct = toFloat(mb["cc_surplus_split_pct"])
 	}
-	ccPlan := ComputeSmartCCPaymentAndSurplus(totalCCBalance, ccBudgetTotal, rawSurplus, ccSplitPct)
+
+	// Live Flow & Rules evaluation: saved visual flow rules drive Checking Cushion,
+	// CC IF/THEN condition/cap, and custom destination allocations directly on Budget Home.
+	_, activeFlowGraph, flowRules, _ := d.loadActiveBudgetFlow(ctx)
+	flowEval := EvaluateBudgetFlow(activeFlowGraph, FlowLiveInputs{
+		CheckingBalance:        checkingBalance,
+		ExpectedFirstPaychecks: expectedFirstPaychecks,
+		RemainingThisMonth:     remainingThisMonth,
+		NextMonthBudgetTotal:   nextMonthBudgetTotal,
+		CreditCardBalance:      totalCCBalance,
+		CCBudgetTotal:          ccBudgetTotal,
+	})
+
+	// Apply Checking Cushion reserve from flow rules before splitting surplus
+	distributableSurplus := round2(rawSurplus - flowEval.CheckingCushion)
+	ccPlan := ComputeSmartCCPaymentAndSurplus(totalCCBalance, ccBudgetTotal, distributableSurplus, ccSplitPct)
+	// Honor Flow Engine CC condition disable/threshold & optional max dollar cap
+	if !flowRules.CCConditionEnabled || !flowEval.CCConditionMatched {
+		ccPlan.SurplusToCC = 0
+		ccPlan.EstCCPayment = 0
+		ccPlan.CanPayInFull = false
+		ccPlan.NetSurplus = distributableSurplus
+		ccPlan.SnowballSurplus = round2(math.Max(0, distributableSurplus))
+		ccPlan.RemainingCCBalance = totalCCBalance
+	} else if flowRules.CCMaxPaymentCap > 0 && ccPlan.EstCCPayment > flowRules.CCMaxPaymentCap {
+		ccPlan.EstCCPayment = round2(flowRules.CCMaxPaymentCap)
+		ccPlan.SurplusToCC = round2(math.Max(0, ccPlan.EstCCPayment-ccBudgetTotal))
+		ccPlan.CanPayInFull = ccPlan.EstCCPayment >= totalCCBalance
+		ccPlan.RemainingCCBalance = round2(math.Max(0, totalCCBalance-ccPlan.EstCCPayment))
+		ccPlan.NetSurplus = round2(distributableSurplus - ccPlan.SurplusToCC)
+		ccPlan.SnowballSurplus = round2(math.Max(0, ccPlan.NetSurplus))
+	}
 	projectedSurplus := rawSurplus
 
 	// Persist cached projected_surplus if changed
@@ -2267,10 +2302,14 @@ func (d *Domain) getMonthlyBudgetPayload(ctx context.Context, monthStart time.Ti
 		"next_month_budget_total":         nextMonthBudgetTotal,
 		"next_month_source":               nextMonthSource,
 		"raw_projected_surplus":           rawSurplus,
+		"checking_cushion":                flowEval.CheckingCushion,
+		"distributable_surplus":           distributableSurplus,
 		"projected_surplus":               projectedSurplus,
 		"net_surplus":                     ccPlan.NetSurplus,
 		"account_breakdown":               accountBreakdown,
 		"credit_card_plan":                ccPlan,
+		"flow_rules":                      flowRules,
+		"flow_evaluation":                 flowEval,
 		"discretionary_spending": map[string]any{
 			"total":        discTotal,
 			"count":        len(discTxs),

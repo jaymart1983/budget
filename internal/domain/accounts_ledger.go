@@ -1740,13 +1740,14 @@ func (d *Domain) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 			var existingRuleID int64
 			err := tx.QueryRow(ctx, `
 				SELECT id FROM fin.categorization_rules
-				WHERE LOWER(match_pattern) = LOWER($1) AND is_active = TRUE
+				WHERE LOWER(TRIM(match_pattern)) = LOWER(TRIM($1))
+				ORDER BY is_active DESC, id ASC
 				LIMIT 1
 			`, pat).Scan(&existingRuleID)
 			if err == nil && existingRuleID > 0 {
 				_, _ = tx.Exec(ctx, `
 					UPDATE fin.categorization_rules
-					SET category_id = $1, mark_transfer = $2
+					SET category_id = $1, mark_transfer = $2, is_active = TRUE
 					WHERE id = $3
 				`, catID, toBool(updated["is_transfer"]), existingRuleID)
 				ruleCreated = true

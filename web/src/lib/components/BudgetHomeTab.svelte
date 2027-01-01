@@ -9,6 +9,9 @@
 		monthLabel
 	} from '$lib/api';
 	import MoneyInput from '$lib/components/MoneyInput.svelte';
+	import AccountTotalTiles, {
+		type AccountTotalTileItem
+	} from '$lib/components/AccountTotalTiles.svelte';
 	import { appState } from '$lib/state.svelte';
 
 	export interface SettlementRecord {
@@ -59,6 +62,8 @@
 			next_month_source: string;
 			remaining_this_month: number;
 			raw_projected_surplus?: number;
+			checking_cushion?: number;
+			distributable_surplus?: number;
 			projected_surplus: number;
 			unpaid_bills_total?: number;
 			buckets_remaining_total?: number;
@@ -574,8 +579,41 @@
 						<strong class="num neg">−{fmtMoney(cm.next_month_budget_total)}</strong>
 					</div>
 				</div>
+
+				{#if (cm.checking_cushion ?? 0) > 0}
+					<div class="breakdown-row">
+						<div class="breakdown-left">
+							<span class="breakdown-label">− Checking Cushion / Reserve</span>
+							<button
+								type="button"
+								class="btn btn-ghost btn-xs"
+								onclick={() => onSwitchTab('flow')}
+							>
+								Edit in Flow &amp; Rules →
+							</button>
+						</div>
+						<div class="breakdown-right">
+							<strong class="num warn">−{fmtMoney(cm.checking_cushion ?? 0)}</strong>
+						</div>
+					</div>
+				{/if}
 			</div>
 		</section>
+
+		<!-- Dynamic Auto-Reflowing Account Total Tiles -->
+		{#if (cm.account_breakdown?.length ?? 0) > 0}
+			{@const homeAcctTiles: AccountTotalTileItem[] = (cm.account_breakdown ?? []).map((g) => ({
+				key: `${g.account_id ?? 'unassigned'}-${g.account_name}`,
+				accountName: g.account_name,
+				accountType: g.account_type,
+				isCreditCard: g.is_credit_card,
+				budgeted: g.budgeted_total,
+				paid: g.paid_total,
+				remaining: g.remaining_total,
+				itemCount: g.item_count
+			}))}
+			<AccountTotalTiles tiles={homeAcctTiles} showProgress={true} />
+		{/if}
 
 		<!-- Estimated Credit Card Payment & Snowball Allocation -->
 		{#if cm.credit_card_plan?.visible}

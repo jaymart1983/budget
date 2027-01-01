@@ -18,6 +18,10 @@
 	import CategoryQuickAdd from '$lib/components/CategoryQuickAdd.svelte';
 	import CategoryManager from '$lib/components/CategoryManager.svelte';
 	import BudgetHomeTab from '$lib/components/BudgetHomeTab.svelte';
+	import BudgetFlowTab from '$lib/components/BudgetFlowTab.svelte';
+	import AccountTotalTiles, {
+		type AccountTotalTileItem
+	} from '$lib/components/AccountTotalTiles.svelte';
 	import ScheduleRuleEditor, {
 		type AmountType,
 		type BudgetCadence,
@@ -175,6 +179,17 @@
 		recurring_bills: MonthLine[];
 		variable_buckets: VariableBucketLine[];
 		sinking_funds: MonthLine[];
+		account_breakdown?: {
+			account_id: number | null;
+			account_name: string;
+			account_code: string;
+			account_type: string;
+			is_credit_card: boolean;
+			budgeted_total: number;
+			paid_total: number;
+			remaining_total: number;
+			item_count: number;
+		}[];
 		preview?: {
 			recurring_bills: PreviewBillItem[];
 			variable_buckets: PreviewBillItem[];
@@ -537,6 +552,91 @@
 	let paidBillsCount = $derived.by(
 		() => (monthData?.recurring_bills ?? []).filter((b) => b.is_paid).length
 	);
+
+	// Dynamic auto-reflowing Account Total Tiles (zero hardcoded account names)
+	let monthAccountTiles = $derived.by<AccountTotalTileItem[]>(() =>
+		(monthData?.account_breakdown ?? []).map((g) => ({
+			key: `${g.account_id ?? 'unassigned'}-${g.account_name}`,
+			accountName: g.account_name,
+			accountType: g.account_type,
+			isCreditCard: g.is_credit_card,
+			budgeted: g.budgeted_total,
+			paid: g.paid_total,
+			remaining: g.remaining_total,
+			itemCount: g.item_count
+		}))
+	);
+
+	let mainAccountTiles = $derived.by<AccountTotalTileItem[]>(() => {
+		if (!mainData) return [];
+		const acctById = new Map<number, Account>();
+		for (const a of accounts) acctById.set(a.id, a);
+		const groups = new Map<string, AccountTotalTileItem>();
+		const allItems = [
+			...mainData.bills,
+			...mainData.variable_buckets,
+			...mainData.sinking_funds
+		];
+		for (const item of allItems) {
+			const fid = item.effective_funding_account_id ?? item.funding_account_id ?? item.account_id;
+			const acct = fid != null ? acctById.get(fid) : undefined;
+			const name =
+				acct?.name ||
+				item.funding_account_name ||
+				item.account_name ||
+				item.account_label ||
+				'Primary Checking';
+			const key = fid != null ? `id-${fid}` : `name-${name.toLowerCase()}`;
+			const amt =
+				item.item_kind === 'sinking_fund'
+					? Number(item.monthly_prorated ?? item.monthly_equivalent ?? 0)
+					: Number(item.monthly_equivalent || item.expected_amount || 0);
+			const existing = groups.get(key);
+			if (existing) {
+				existing.budgeted = Math.round((existing.budgeted + amt) * 100) / 100;
+				existing.itemCount += 1;
+			} else {
+				groups.set(key, {
+					key,
+					accountName: name,
+					accountType: acct?.account_type ?? 'checking',
+					isCreditCard: acct?.account_type === 'credit_card',
+					budgeted: Math.round(amt * 100) / 100,
+					itemCount: 1
+				});
+			}
+		}
+		return Array.from(groups.values()).sort((a, b) => b.budgeted - a.budgeted);
+	});
+
+	let altAccountTiles = $derived.by<AccountTotalTileItem[]>(() => {
+		if (!altDetail) return [];
+		const acctByName = new Map<string, Account>();
+		for (const a of accounts) acctByName.set(a.name.trim().toLowerCase(), a);
+		const groups = new Map<string, AccountTotalTileItem>();
+		for (const item of altDetail.items) {
+			if (!item.is_enabled) continue;
+			const name = (item.account_label || '').trim() || 'Primary Checking';
+			const acct = acctByName.get(name.toLowerCase());
+			const key = `alt-${name.toLowerCase()}`;
+			const amt = Number(item.monthly_equivalent || item.expected_amount || 0);
+			const existing = groups.get(key);
+			if (existing) {
+				existing.budgeted = Math.round((existing.budgeted + amt) * 100) / 100;
+				existing.itemCount += 1;
+			} else {
+				groups.set(key, {
+					key,
+					accountName: name,
+					accountType: acct?.account_type ?? 'checking',
+					isCreditCard: acct?.account_type === 'credit_card',
+					budgeted: Math.round(amt * 100) / 100,
+					itemCount: 1
+				});
+			}
+		}
+		return Array.from(groups.values()).sort((a, b) => b.budgeted - a.budgeted);
+	});
 
 	let nextMonthIso = $derived(shiftMonth(appState.month, 1));
 
@@ -1794,6 +1894,17 @@
 		{/if}
 	</button>
 
+	<button
+		type="button"
+		role="tab"
+		aria-selected={activeTab === 'flow'}
+		class="budget-tab"
+		class:active={activeTab === 'flow'}
+		onclick={() => (activeTab = 'flow')}
+	>
+		Flow &amp; Rules
+	</button>
+
 	{#each alternates as alt (alt.id)}
 		<button
 			type="button"
@@ -1903,6 +2014,16 @@
 		onRefreshAll={() => loadMonthBudget(appState.month, true)}
 		onCreateMonth={(m) => createMonthSheet(m, false)}
 		onSwitchTab={(t) => (activeTab = t)}
+	/>
+
+<!-- =========================================================================
+     TAB 4: FLOW & RULES (Interactive Node-RED Wire-Style IF/THEN Engine)
+     ========================================================================= -->
+{:else if activeTab === 'flow'}
+	<BudgetFlowTab
+		monthIso={appState.month}
+		{accounts}
+		onFlowSaved={() => loadMonthBudget(appState.month, true)}
 	/>
 
 <!-- =========================================================================
@@ -2027,6 +2148,8 @@
 				</div>
 			</div>
 		</section>
+
+		<AccountTotalTiles tiles={monthAccountTiles} showProgress={true} />
 
 		<!-- Variable Items Section (Supports Multi-Tx Link, Manual Paid, Est. Remaining Override & 5-Week Scaling) -->
 		<section class="card">
@@ -2629,6 +2752,8 @@
 				</div>
 			</div>
 		</section>
+
+		<AccountTotalTiles tiles={mainAccountTiles} />
 
 		<!-- Amber Price Review Banner -->
 		{#if mainData.price_review_count > 0}
@@ -3281,6 +3406,8 @@
 				</div>
 			</div>
 		</section>
+
+		<AccountTotalTiles tiles={altAccountTiles} title="Scenario Totals by Funding Account" />
 
 		<!-- Editable Alternate Items List -->
 		<section class="card">

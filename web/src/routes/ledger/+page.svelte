@@ -362,12 +362,19 @@
 	// Tab 1 actions
 	async function updateCategory(tx: LedgerTransaction, newCatIdStr: string) {
 		const catId = newCatIdStr ? Number(newCatIdStr) : null;
+		const pattern = (tx.merchant_name || tx.description || '').trim();
 		try {
 			await apiFetch(`/api/transactions/${tx.id}`, {
 				method: 'PATCH',
-				body: JSON.stringify({ category_id: catId })
+				body: JSON.stringify({
+					category_id: catId,
+					create_rule: Boolean(catId && pattern),
+					rule_pattern: pattern
+				})
 			});
-			appState.notify('Category updated');
+			appState.notify(
+				catId && pattern ? 'Category updated & rule remembered for future entries' : 'Category updated'
+			);
 			await loadTransactions();
 		} catch (err) {
 			appState.notify(err instanceof ApiError ? err.detail : 'Failed to update category', 'err');

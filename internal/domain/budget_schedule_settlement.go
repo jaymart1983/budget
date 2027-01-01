@@ -437,6 +437,10 @@ func FindAutoClearSettlementDebit(
 }
 
 func (d *Domain) resolveSettlementDebitThreshold(ctx context.Context) float64 {
+	_, _, rules, persisted := d.loadActiveBudgetFlow(ctx)
+	if persisted && rules.SettlementDebitThreshold >= 50 {
+		return round2(rules.SettlementDebitThreshold)
+	}
 	thresh := 1000.0
 	if raw, ok := d.getKVSetting(ctx, "budget_flow_config"); ok && strings.TrimSpace(raw) != "" {
 		var cfg map[string]any
@@ -531,13 +535,18 @@ func (d *Domain) evaluatePendingSettlementAutoClear(ctx context.Context, settlem
 		thresh = d.resolveSettlementDebitThreshold(ctx)
 	}
 
-	_, _, checkingAccounts, err := d.resolveCheckingBalance(ctx, d.db, nil)
-	if err != nil || len(checkingAccounts) == 0 {
-		return settlement, nil
-	}
-	chkIDs := make([]int64, 0, len(checkingAccounts))
-	for _, a := range checkingAccounts {
-		chkIDs = append(chkIDs, toInt64(a["id"]))
+	_, _, flowRules, _ := d.loadActiveBudgetFlow(ctx)
+	chkIDs := make([]int64, 0, 4)
+	if flowRules.SettlementAccountID != nil && *flowRules.SettlementAccountID > 0 {
+		chkIDs = append(chkIDs, *flowRules.SettlementAccountID)
+	} else {
+		_, _, checkingAccounts, err := d.resolveCheckingBalance(ctx, d.db, nil)
+		if err != nil || len(checkingAccounts) == 0 {
+			return settlement, nil
+		}
+		for _, a := range checkingAccounts {
+			chkIDs = append(chkIDs, toInt64(a["id"]))
+		}
 	}
 
 	rows, err := queryRowsMaps(ctx, d.db, `

@@ -547,11 +547,14 @@ func (d *Domain) evaluatePendingSettlementAutoClear(ctx context.Context, settlem
 		JOIN fin.accounts a ON a.id = t.account_id
 		WHERE t.account_id = ANY($1)
 		  AND t.posted_date >= $2
-		  AND t.amount <= -$3
+		  AND t.amount <= $3
 		ORDER BY t.posted_date ASC, t.id ASC
 		LIMIT 20
-	`, chkIDs, nextMonth, thresh)
-	if err != nil || len(rows) == 0 {
+	`, chkIDs, nextMonth, -thresh)
+	if err != nil {
+		return settlement, err
+	}
+	if len(rows) == 0 {
 		return settlement, nil
 	}
 

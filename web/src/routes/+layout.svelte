@@ -54,8 +54,15 @@
 			matchPrefixes: ['/accounts']
 		},
 		{
+			href: '/taxes',
+			label: 'Taxes',
+			shortLabel: 'Taxes',
+			icon: 'tax',
+			matchPrefixes: ['/taxes']
+		},
+		{
 			href: '/income-taxes',
-			label: 'Income & Taxes',
+			label: 'Income & W-4',
 			shortLabel: 'Income',
 			icon: 'tax',
 			matchPrefixes: ['/income-taxes']

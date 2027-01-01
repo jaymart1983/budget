@@ -1839,6 +1839,24 @@ func TestPostgresE2E(t *testing.T) {
 	if recExplorer.Code != http.StatusOK || !strings.Contains(recExplorer.Body.String(), `"simplefin"`) || !strings.Contains(recExplorer.Body.String(), `"pl-tx-e2e-1"`) {
 		t.Fatalf("GET /api/accounts/%d/explorer failed: %d %s", chkID, recExplorer.Code, recExplorer.Body.String())
 	}
+
+	// 15. Verify migration 0028 Taxes AI CPA Command Center (/api/taxes/*)
+	recTaxYears := doReq(http.MethodGet, "/api/taxes/years", "")
+	if recTaxYears.Code != http.StatusOK || !strings.Contains(recTaxYears.Body.String(), `"default_year":2026`) {
+		t.Fatalf("GET /api/taxes/years expected default_year 2026, got %d %s", recTaxYears.Code, recTaxYears.Body.String())
+	}
+	recTaxState := doReq(http.MethodPost, "/api/taxes/2026/states", `{"state_code":"CO","residency_type":"part_year","start_date":"2026-01-01","end_date":"2026-06-30","is_estimated_dates":true}`)
+	if recTaxState.Code != http.StatusOK || !strings.Contains(recTaxState.Body.String(), `"CO"`) {
+		t.Fatalf("POST /api/taxes/2026/states failed: %d %s", recTaxState.Code, recTaxState.Body.String())
+	}
+	recTaxScan := doReq(http.MethodPost, "/api/taxes/2026/documents/scan-accounts", `{}`)
+	if recTaxScan.Code != http.StatusOK {
+		t.Fatalf("POST /api/taxes/2026/documents/scan-accounts failed: %d %s", recTaxScan.Code, recTaxScan.Body.String())
+	}
+	recTaxTXF := doReq(http.MethodGet, "/api/taxes/2026/export/txf", "")
+	if recTaxTXF.Code != http.StatusOK || !strings.Contains(recTaxTXF.Body.String(), "V042") {
+		t.Fatalf("GET /api/taxes/2026/export/txf failed: %d %s", recTaxTXF.Code, recTaxTXF.Body.String())
+	}
 }
 
 func extractID(m map[string]any) int64 {

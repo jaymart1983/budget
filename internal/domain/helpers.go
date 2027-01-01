@@ -108,6 +108,7 @@ func (d *Domain) RegisterRoutes(mux *http.ServeMux) {
 	d.registerBudgetRoutes(mux)
 	d.registerWealthAndRetirementRoutes(mux)
 	d.registerIncomeAndTaxRoutes(mux)
+	d.registerTaxesCPARoutes(mux)
 	d.registerIntegrationAndSettingsRoutes(mux)
 	d.registerPlaidRoutes(mux)
 }

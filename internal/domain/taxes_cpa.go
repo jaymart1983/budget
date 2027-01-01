@@ -1042,7 +1042,7 @@ func (d *Domain) loadStatesForTaxYear(ctx context.Context, taxYearID int64) ([]T
 
 func (d *Domain) loadDocumentsForTaxYear(ctx context.Context, taxYearID int64) ([]TaxDocumentDTO, error) {
 	rows, err := queryRowsMaps(ctx, d.db, `
-		SELECT * FROM fin.tax_documents
+		SELECT * FROM fin.tax_cpa_documents
 		WHERE tax_year_id = $1
 		ORDER BY required DESC,
 		         (CASE status WHEN 'missing' THEN 0 WHEN 'uploaded' THEN 1 WHEN 'parsed' THEN 2 ELSE 3 END),
@@ -1546,7 +1546,7 @@ func (d *Domain) handleScanAccountsForTaxDocs(w http.ResponseWriter, r *http.Req
 	added := 0
 	for _, nd := range newDocs {
 		_, iErr := d.db.Exec(ctx, `
-			INSERT INTO fin.tax_documents (
+			INSERT INTO fin.tax_cpa_documents (
 				tax_year_id, household_id, doc_type, title, issuer_name,
 				account_id, scope, state_code, required, status, notes
 			)
@@ -1635,7 +1635,7 @@ func (d *Domain) handleCreateOrUploadTaxDoc(w http.ResponseWriter, r *http.Reque
 			}
 			var docID int64
 			err := d.db.QueryRow(ctx, `
-				INSERT INTO fin.tax_documents (
+				INSERT INTO fin.tax_cpa_documents (
 					tax_year_id, household_id, doc_type, title, issuer_name,
 					scope, state_code, required, status, file_name, mime_type, file_path
 				)
@@ -1688,7 +1688,7 @@ func (d *Domain) handleCreateOrUploadTaxDoc(w http.ResponseWriter, r *http.Reque
 		reqFlag = toBool(v)
 	}
 	_, err = d.db.Exec(ctx, `
-		INSERT INTO fin.tax_documents (
+		INSERT INTO fin.tax_cpa_documents (
 			tax_year_id, household_id, doc_type, title, issuer_name,
 			scope, state_code, required, status, notes
 		)
@@ -1754,7 +1754,7 @@ func (d *Domain) handleUploadExistingTaxDoc(w http.ResponseWriter, r *http.Reque
 	}
 
 	tag, err := d.db.Exec(ctx, `
-		UPDATE fin.tax_documents
+		UPDATE fin.tax_cpa_documents
 		SET status = 'uploaded', file_name = $1, mime_type = $2, file_path = $3, updated_at = NOW()
 		WHERE id = $4 AND tax_year_id = $5
 	`, safeName, mimeType, savedPath, docID, tid)
@@ -1836,7 +1836,7 @@ func (d *Domain) handleUpdateTaxDoc(w http.ResponseWriter, r *http.Request) {
 	sets = append(sets, "updated_at = NOW()")
 	args = append(args, docID, tid)
 	_, err = d.db.Exec(ctx,
-		fmt.Sprintf("UPDATE fin.tax_documents SET %s WHERE id = $%d AND tax_year_id = $%d", strings.Join(sets, ", "), len(args)-1, len(args)),
+		fmt.Sprintf("UPDATE fin.tax_cpa_documents SET %s WHERE id = $%d AND tax_year_id = $%d", strings.Join(sets, ", "), len(args)-1, len(args)),
 		args...,
 	)
 	if err != nil {
@@ -1869,7 +1869,7 @@ func (d *Domain) handleDeleteTaxDoc(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Tax year not found")
 		return
 	}
-	_, _ = d.db.Exec(ctx, `DELETE FROM fin.tax_documents WHERE id = $1 AND tax_year_id = $2`, docID, toInt64(yearRow["id"]))
+	_, _ = d.db.Exec(ctx, `DELETE FROM fin.tax_cpa_documents WHERE id = $1 AND tax_year_id = $2`, docID, toInt64(yearRow["id"]))
 	payload, err := d.buildTaxYearResponse(ctx, scope, yearRow)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1977,7 +1977,7 @@ Return STRICT JSON:
 		updateType = detectedType
 	}
 	_, _ = d.db.Exec(ctx, `
-		UPDATE fin.tax_documents
+		UPDATE fin.tax_cpa_documents
 		SET status = 'parsed',
 		    doc_type = COALESCE(NULLIF($1, ''), doc_type),
 		    issuer_name = COALESCE(NULLIF($2, ''), issuer_name),
@@ -2237,7 +2237,7 @@ func (d *Domain) persistWorkspaceBundle(ctx context.Context, scope HouseholdScop
 			continue
 		}
 		_, _ = tx.Exec(ctx, `
-			INSERT INTO fin.tax_documents (
+			INSERT INTO fin.tax_cpa_documents (
 				tax_year_id, household_id, doc_type, title, issuer_name,
 				scope, state_code, required, status, notes
 			)

@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS fin.tax_year_states (
 CREATE INDEX IF NOT EXISTS idx_fin_tax_year_states_year
     ON fin.tax_year_states(tax_year_id, sort_order, state_code);
 
-CREATE TABLE IF NOT EXISTS fin.tax_documents (
+CREATE TABLE IF NOT EXISTS fin.tax_cpa_documents (
     id BIGSERIAL PRIMARY KEY,
     tax_year_id BIGINT NOT NULL REFERENCES fin.tax_years(id) ON DELETE CASCADE,
     household_id BIGINT REFERENCES fin.households(id) ON DELETE CASCADE,
@@ -85,10 +85,10 @@ CREATE TABLE IF NOT EXISTS fin.tax_documents (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_fin_tax_documents_year_status
-    ON fin.tax_documents(tax_year_id, status, required);
-CREATE INDEX IF NOT EXISTS idx_fin_tax_documents_account
-    ON fin.tax_documents(account_id);
+CREATE INDEX IF NOT EXISTS idx_fin_tax_cpa_documents_year_status
+    ON fin.tax_cpa_documents(tax_year_id, status, required);
+CREATE INDEX IF NOT EXISTS idx_fin_tax_cpa_documents_account
+    ON fin.tax_cpa_documents(account_id);
 
 CREATE TABLE IF NOT EXISTS fin.tax_ai_messages (
     id BIGSERIAL PRIMARY KEY,
@@ -105,13 +105,13 @@ CREATE INDEX IF NOT EXISTS idx_fin_tax_ai_messages_year_created
 
 COMMENT ON TABLE fin.tax_years IS 'Multi-year household/independent tax workspace storing filing targets, life events, AI-configurable home cards, Federal Form 1040/schedules, and W-4 recommendations.';
 COMMENT ON TABLE fin.tax_year_states IS 'Multi-state tax return sub-tabs per tax year with residency dates, income split forms, and verification state.';
-COMMENT ON TABLE fin.tax_documents IS 'Required & uploaded tax documents (W-2, 1099s, 1098, 5498, 529, prior returns) with AI-extracted box values.';
+COMMENT ON TABLE fin.tax_cpa_documents IS 'Required & uploaded tax documents (W-2, 1099s, 1098, 5498, 529, prior returns) with AI-extracted box values.';
 COMMENT ON TABLE fin.tax_ai_messages IS 'Year-scoped AI CPA conversation history and applied structured mutations.';
 
 -- Strict 5-role least-privilege grants on fin schema (zero auth grants)
 ALTER TABLE fin.tax_years OWNER TO budget_owner;
 ALTER TABLE fin.tax_year_states OWNER TO budget_owner;
-ALTER TABLE fin.tax_documents OWNER TO budget_owner;
+ALTER TABLE fin.tax_cpa_documents OWNER TO budget_owner;
 ALTER TABLE fin.tax_ai_messages OWNER TO budget_owner;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA fin TO budget_app, budget_worker;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA fin TO budget_app, budget_worker;
@@ -119,6 +119,6 @@ GRANT SELECT ON ALL TABLES IN SCHEMA fin TO budget_readonly, budget_backup;
 
 -- migrate:down
 DROP TABLE IF EXISTS fin.tax_ai_messages CASCADE;
-DROP TABLE IF EXISTS fin.tax_documents CASCADE;
+DROP TABLE IF EXISTS fin.tax_cpa_documents CASCADE;
 DROP TABLE IF EXISTS fin.tax_year_states CASCADE;
 DROP TABLE IF EXISTS fin.tax_years CASCADE;

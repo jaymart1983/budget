@@ -179,3 +179,29 @@ func TestPlaidRecoveryBundleExportParseAndIdempotentDedupe(t *testing.T) {
 		t.Fatalf("expected error on missing access_token, got %v", err)
 	}
 }
+
+func TestPlaidRedirectURI(t *testing.T) {
+	// HTTPS APP_PUBLIC_ORIGIN -> <origin>/accounts
+	t.Setenv("APP_PUBLIC_ORIGIN", "https://budget.example.com/")
+	t.Setenv("PUBLIC_ORIGIN", "")
+	dom := &Domain{}
+	if got := dom.plaidRedirectURI(); got != "https://budget.example.com/accounts" {
+		t.Fatalf("expected https://budget.example.com/accounts, got %q", got)
+	}
+	if got := dom.plaidWebhookURL(); got != "https://budget.example.com/webhooks/plaid" {
+		t.Fatalf("expected https://budget.example.com/webhooks/plaid, got %q", got)
+	}
+
+	// PUBLIC_ORIGIN fallback when APP_PUBLIC_ORIGIN is unset
+	t.Setenv("APP_PUBLIC_ORIGIN", "")
+	t.Setenv("PUBLIC_ORIGIN", "https://finance.example.org")
+	if got := dom.plaidRedirectURI(); got != "https://finance.example.org/accounts" {
+		t.Fatalf("expected PUBLIC_ORIGIN fallback https://finance.example.org/accounts, got %q", got)
+	}
+
+	// HTTP localhost must return empty string (Plaid requires HTTPS redirect_uri)
+	t.Setenv("PUBLIC_ORIGIN", "http://localhost:8080")
+	if got := dom.plaidRedirectURI(); got != "" {
+		t.Fatalf("expected empty redirect_uri for http:// origin, got %q", got)
+	}
+}

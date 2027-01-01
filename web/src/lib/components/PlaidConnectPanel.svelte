@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { apiFetch, ApiError, fmtDateTime, fmtMoney, type Account } from '$lib/api';
+	import { apiFetch, ApiError, copyText, fmtDateTime, fmtMoney, type Account } from '$lib/api';
 	import { appState } from '$lib/state.svelte';
 
 	interface Props {
@@ -58,6 +58,7 @@
 		production_secret_from_env?: boolean;
 		backed_by_env?: boolean;
 		plaid_sync_interval_hours: number;
+		redirect_uri?: string;
 		items: PlaidItemRecord[];
 	}
 
@@ -75,6 +76,7 @@
 	let sandboxSecretInput = $state('');
 	let productionSecretInput = $state('');
 	let syncIntervalHours = $state(6);
+	let redirectUri = $state('');
 	let items = $state<PlaidItemRecord[]>([]);
 
 	// UI toggles & busy state
@@ -119,10 +121,14 @@
 	interface PlaidSDK {
 		create: (opts: {
 			token: string;
+			receivedRedirectUri?: string;
 			onSuccess: (publicToken: string, metadata: Record<string, unknown>) => void;
 			onExit?: (err: Record<string, unknown> | null, metadata: Record<string, unknown>) => void;
 		}) => { open: () => void; destroy?: () => void };
 	}
+
+	const OAUTH_TOKEN_STORAGE_KEY = 'plaid_oauth_link_token';
+	const OAUTH_UPDATE_ITEM_KEY = 'plaid_oauth_update_item_id';
 
 	function getPlaidSDK(): PlaidSDK | undefined {
 		if (typeof window === 'undefined') return undefined;
@@ -143,6 +149,11 @@
 			sandboxSecretFromEnv = Boolean(res.sandbox_secret_from_env);
 			productionSecretFromEnv = Boolean(res.production_secret_from_env);
 			syncIntervalHours = res.plaid_sync_interval_hours || 6;
+			redirectUri =
+				res.redirect_uri ||
+				(typeof window !== 'undefined' && window.location.protocol === 'https:'
+					? `${window.location.origin}/accounts`
+					: '');
 			items = Array.isArray(res.items) ? res.items : [];
 			if (!configured && compact) {
 				showSettings = true;
@@ -277,6 +288,112 @@
 		});
 	}
 
+	function cleanupOAuthState() {
+		if (typeof window === 'undefined') return;
+		try {
+			window.sessionStorage.removeItem(OAUTH_TOKEN_STORAGE_KEY);
+			window.sessionStorage.removeItem(OAUTH_UPDATE_ITEM_KEY);
+		} catch {
+			// Ignore storage restrictions
+		}
+		const url = new URL(window.location.href);
+		if (url.searchParams.has('oauth_state_id')) {
+			url.searchParams.delete('oauth_state_id');
+			const cleanUrl = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : '') + url.hash;
+			window.history.replaceState({}, '', cleanUrl);
+		}
+	}
+
+	async function openPlaidHandler(
+		linkToken: string,
+		updateItemId?: number,
+		receivedRedirectUri?: string
+	) {
+		await loadPlaidLinkScript();
+		const plaidSdk = getPlaidSDK();
+		if (!plaidSdk) {
+			throw new Error('Plaid Link SDK unavailable');
+		}
+		const createOpts: {
+			token: string;
+			receivedRedirectUri?: string;
+			onSuccess: (publicToken: string, metadata: Record<string, unknown>) => void;
+			onExit?: (err: Record<string, unknown> | null, metadata: Record<string, unknown>) => void;
+		} = {
+			token: linkToken,
+			onSuccess: async (publicToken: string, metadata: Record<string, unknown>) => {
+				cleanupOAuthState();
+				if (updateItemId) {
+					appState.notify('Bank connection refreshed via Plaid Update Mode');
+					await syncPlaid(updateItemId);
+					linking = false;
+					return;
+				}
+				try {
+					const instObj = (metadata?.institution ?? {}) as Record<string, unknown>;
+					const instName = String(instObj.name || 'Plaid Institution');
+					const instId = String(instObj.institution_id || '');
+					const exRes = await apiFetch<{
+						plaid_item_id: number;
+						institution_name: string;
+						accounts: PlaidDiscoveredAccount[];
+					}>('/api/plaid/exchange', {
+						method: 'POST',
+						body: JSON.stringify({
+							public_token: publicToken,
+							institution_name: instName,
+							institution_id: instId
+						})
+					});
+
+					mappingItemId = exRes.plaid_item_id;
+					mappingInstitution = exRes.institution_name || instName;
+					mappingRows = (exRes.accounts ?? []).map((pa) => {
+						// Auto-suggest matching existing account by last-4 mask if present
+						const match = pa.mask
+							? existingAccounts.find(
+									(ea) => ea.last_four && ea.last_four === pa.mask && !ea.plaid_item_id
+								)
+							: undefined;
+						return {
+							plaid_account_id: pa.plaid_account_id,
+							name: pa.name || pa.official_name || 'Account',
+							mask: pa.mask || '',
+							subtype: pa.subtype || '',
+							type: pa.type || '',
+							current_balance: Number(pa.current_balance || 0),
+							available_balance: pa.available_balance ?? null,
+							mode: match ? 'attach' : 'create',
+							existing_account_id: match ? String(match.id) : '',
+							visibility: 'full'
+						};
+					});
+					mappingModalOpen = true;
+					await loadPlaidConfig();
+				} catch (err) {
+					appState.notify(
+						err instanceof ApiError ? err.detail : 'Failed to exchange Plaid token',
+						'err'
+					);
+				} finally {
+					linking = false;
+				}
+			},
+			onExit: (err: Record<string, unknown> | null) => {
+				cleanupOAuthState();
+				linking = false;
+				if (err && err.display_message) {
+					appState.notify(String(err.display_message), 'err');
+				}
+			}
+		};
+		if (receivedRedirectUri) {
+			createOpts.receivedRedirectUri = receivedRedirectUri;
+		}
+		const handler = plaidSdk.create(createOpts);
+		handler.open();
+	}
+
 	async function startPlaidLink(updateItemId?: number) {
 		if (!configured) {
 			showSettings = true;
@@ -285,84 +402,28 @@
 		}
 		linking = true;
 		try {
-			await loadPlaidLinkScript();
-			const plaidSdk = getPlaidSDK();
-			if (!plaidSdk) {
-				throw new Error('Plaid Link SDK unavailable');
-			}
 			const tokRes = await apiFetch<{ link_token: string; env: string }>('/api/plaid/link-token', {
 				method: 'POST',
-				body: JSON.stringify(updateItemId ? { update_item_id: updateItemId } : {})
+				body: JSON.stringify(updateItemId ? { plaid_item_id: updateItemId } : {})
 			});
 
-			const handler = plaidSdk.create({
-				token: tokRes.link_token,
-				onSuccess: async (publicToken: string, metadata: Record<string, unknown>) => {
+			// Stash link_token so OAuth bank redirects back to /accounts?oauth_state_id=... resume seamlessly
+			if (typeof window !== 'undefined') {
+				try {
+					window.sessionStorage.setItem(OAUTH_TOKEN_STORAGE_KEY, tokRes.link_token);
 					if (updateItemId) {
-						appState.notify('Bank connection refreshed via Plaid Update Mode');
-						await syncPlaid(updateItemId);
-						linking = false;
-						return;
+						window.sessionStorage.setItem(OAUTH_UPDATE_ITEM_KEY, String(updateItemId));
+					} else {
+						window.sessionStorage.removeItem(OAUTH_UPDATE_ITEM_KEY);
 					}
-					try {
-						const instObj = (metadata?.institution ?? {}) as Record<string, unknown>;
-						const instName = String(instObj.name || 'Plaid Institution');
-						const instId = String(instObj.institution_id || '');
-						const exRes = await apiFetch<{
-							plaid_item_id: number;
-							institution_name: string;
-							accounts: PlaidDiscoveredAccount[];
-						}>('/api/plaid/exchange', {
-							method: 'POST',
-							body: JSON.stringify({
-								public_token: publicToken,
-								institution_name: instName,
-								institution_id: instId
-							})
-						});
-
-						mappingItemId = exRes.plaid_item_id;
-						mappingInstitution = exRes.institution_name || instName;
-						mappingRows = (exRes.accounts ?? []).map((pa) => {
-							// Auto-suggest matching existing account by last-4 mask if present
-							const match = pa.mask
-								? existingAccounts.find(
-										(ea) => ea.last_four && ea.last_four === pa.mask && !ea.plaid_item_id
-									)
-								: undefined;
-							return {
-								plaid_account_id: pa.plaid_account_id,
-								name: pa.name || pa.official_name || 'Account',
-								mask: pa.mask || '',
-								subtype: pa.subtype || '',
-								type: pa.type || '',
-								current_balance: Number(pa.current_balance || 0),
-								available_balance: pa.available_balance ?? null,
-								mode: match ? 'attach' : 'create',
-								existing_account_id: match ? String(match.id) : '',
-								visibility: 'full'
-							};
-						});
-						mappingModalOpen = true;
-						await loadPlaidConfig();
-					} catch (err) {
-						appState.notify(
-							err instanceof ApiError ? err.detail : 'Failed to exchange Plaid token',
-							'err'
-						);
-					} finally {
-						linking = false;
-					}
-				},
-				onExit: (err: Record<string, unknown> | null) => {
-					linking = false;
-					if (err && err.display_message) {
-						appState.notify(String(err.display_message), 'err');
-					}
+				} catch {
+					// Ignore storage restrictions
 				}
-			});
-			handler.open();
+			}
+
+			await openPlaidHandler(tokRes.link_token, updateItemId);
 		} catch (err) {
+			cleanupOAuthState();
 			linking = false;
 			appState.notify(
 				err instanceof ApiError
@@ -373,6 +434,45 @@
 				'err'
 			);
 		}
+	}
+
+	async function resumePlaidOAuthIfNeeded() {
+		if (typeof window === 'undefined') return;
+		const params = new URLSearchParams(window.location.search);
+		if (!params.has('oauth_state_id')) return;
+
+		let savedToken = '';
+		let savedUpdateItemId: number | undefined;
+		try {
+			savedToken = window.sessionStorage.getItem(OAUTH_TOKEN_STORAGE_KEY) || '';
+			const rawUpd = window.sessionStorage.getItem(OAUTH_UPDATE_ITEM_KEY);
+			if (rawUpd && Number(rawUpd) > 0) {
+				savedUpdateItemId = Number(rawUpd);
+			}
+		} catch {
+			// Ignore storage restrictions
+		}
+		if (!savedToken) {
+			cleanupOAuthState();
+			return;
+		}
+		linking = true;
+		try {
+			await openPlaidHandler(savedToken, savedUpdateItemId, window.location.href);
+		} catch (err) {
+			cleanupOAuthState();
+			linking = false;
+			appState.notify(
+				err instanceof Error ? err.message : 'Could not resume Plaid OAuth flow',
+				'err'
+			);
+		}
+	}
+
+	async function copyRedirectUri() {
+		if (!redirectUri) return;
+		const ok = await copyText(redirectUri);
+		appState.notify(ok ? 'Copied Plaid Allowed Redirect URI' : 'Clipboard copy blocked', ok ? 'ok' : 'err');
 	}
 
 	async function submitAccountMapping(e: SubmitEvent) {
@@ -503,6 +603,7 @@
 
 	onMount(() => {
 		void loadPlaidConfig();
+		void resumePlaidOAuthIfNeeded();
 	});
 </script>
 
@@ -688,6 +789,20 @@
 				</label>
 			</div>
 
+			{#if redirectUri}
+				<div class="plaid-redirect-hint row-between" style="flex-wrap: wrap; gap: 8px;">
+					<div class="stack" style="gap: 2px; min-width: 0;">
+						<span class="muted" style="font-size: 11.5px; font-weight: 600;">
+							Allowed OAuth Redirect URI (Plaid Dashboard → Team Settings → API → Allowed redirect URIs)
+						</span>
+						<code class="mono" style="font-size: 12px; word-break: break-all;">{redirectUri}</code>
+					</div>
+					<button type="button" class="btn btn-ghost btn-xs" onclick={copyRedirectUri}>
+						Copy URI
+					</button>
+				</div>
+			{/if}
+
 			<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
 				<span class="dim" style="font-size: 12px;">
 					Both Sandbox &amp; Production secrets are stored independently (AES-256-GCM encrypted in PostgreSQL, env-var backed, never exposed to MCP readonly SQL).
@@ -700,7 +815,21 @@
 
 		{#if isAdmin}
 			<div class="plaid-recovery-box stack" style="gap: 8px;">
-				<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
+				{#if redirectUri}
+				<div class="plaid-redirect-hint row-between" style="flex-wrap: wrap; gap: 8px;">
+					<div class="stack" style="gap: 2px; min-width: 0;">
+						<span class="muted" style="font-size: 11.5px; font-weight: 600;">
+							Allowed OAuth Redirect URI (Plaid Dashboard → Team Settings → API → Allowed redirect URIs)
+						</span>
+						<code class="mono" style="font-size: 12px; word-break: break-all;">{redirectUri}</code>
+					</div>
+					<button type="button" class="btn btn-ghost btn-xs" onclick={copyRedirectUri}>
+						Copy URI
+					</button>
+				</div>
+			{/if}
+
+			<div class="row-between" style="flex-wrap: wrap; gap: 8px;">
 					<div class="stack" style="gap: 2px;">
 						<strong style="font-size: 13px;">
 							Backup &amp; Restore Linked Plaid Items (Admin Only)
@@ -861,6 +990,12 @@
 		padding: 10px 12px;
 		border-radius: 8px;
 		border: 1px dashed var(--border);
+		background: var(--bg-subtle, rgba(128, 128, 128, 0.04));
+	}
+	.plaid-redirect-hint {
+		padding: 8px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border);
 		background: var(--bg-subtle, rgba(128, 128, 128, 0.04));
 	}
 	.plaid-grid {

@@ -304,14 +304,45 @@ func (d *Domain) handleGetPlaidConfig(w http.ResponseWriter, r *http.Request) {
 		"backed_by_env":              cfg.ClientIDFromEnv || cfg.SandboxSecretFromEnv || cfg.ProductionSecretFromEnv,
 		"plaid_sync_interval_hours":  cfg.SyncIntervalHours,
 		"webhook_url":                d.plaidWebhookURL(),
+		"redirect_uri":               d.plaidRedirectURI(),
 		"items":                      items,
 	})
 }
 
+func (d *Domain) plaidPublicOrigin() string {
+	candidates := []string{
+		func() string {
+			if d.cfg != nil {
+				return d.cfg.PublicOrigin
+			}
+			return ""
+		}(),
+		os.Getenv("APP_PUBLIC_ORIGIN"),
+		os.Getenv("PUBLIC_ORIGIN"),
+	}
+	for _, raw := range candidates {
+		origin := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if origin != "" {
+			return origin
+		}
+	}
+	return ""
+}
+
 func (d *Domain) plaidWebhookURL() string {
-	origin := strings.TrimRight(strings.TrimSpace(d.cfg.PublicOrigin), "/")
+	origin := d.plaidPublicOrigin()
 	if strings.HasPrefix(origin, "https://") {
 		return origin + "/webhooks/plaid"
+	}
+	return ""
+}
+
+// plaidRedirectURI returns the HTTPS OAuth redirect URI (<origin>/accounts) required by
+// major US OAuth banks in Plaid Link. Returns "" on non-HTTPS local origins.
+func (d *Domain) plaidRedirectURI() string {
+	origin := d.plaidPublicOrigin()
+	if strings.HasPrefix(origin, "https://") {
+		return origin + "/accounts"
 	}
 	return ""
 }
@@ -378,9 +409,16 @@ func (d *Domain) handlePlaidLinkToken(w http.ResponseWriter, r *http.Request) {
 	if wh := d.plaidWebhookURL(); wh != "" {
 		reqPayload["webhook"] = wh
 	}
+	if redir := d.plaidRedirectURI(); redir != "" {
+		reqPayload["redirect_uri"] = redir
+	}
 
 	// Optional update_mode for re-authenticating an existing Plaid item
-	if updateItemID := mapOptInt64(body, "plaid_item_id"); updateItemID != nil && *updateItemID > 0 {
+	updateItemID := mapOptInt64(body, "plaid_item_id")
+	if updateItemID == nil || *updateItemID <= 0 {
+		updateItemID = mapOptInt64(body, "update_item_id")
+	}
+	if updateItemID != nil && *updateItemID > 0 {
 		var encTok string
 		if err := d.db.QueryRow(ctx, `SELECT access_token_enc FROM fin.plaid_items WHERE id = $1`, *updateItemID).Scan(&encTok); err != nil {
 			writeErr(w, http.StatusNotFound, "Plaid item not found")
